@@ -21,4 +21,10 @@ quota_cache.json
 # OS files
 Thumbs.db
 [Dd]esktop.ini
-tickets
+
+# Tickets, Documentation & Agent Orchestration
+tickets/
+.agents/
+skills/
+TICKETS.md
+REVIEW_*.md
