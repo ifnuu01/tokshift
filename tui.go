@@ -111,6 +111,9 @@ func GetTerminalHeight() int {
 	return 25 // Default fallback height
 }
 
+// escSequenceWait is how long to wait for the rest of an escape sequence after ESC
+const escSequenceWait = 30 * time.Millisecond
+
 // ReadKeypress blocks until a single keystroke is detected on Windows console
 func ReadKeypress() (KeyAction, int) {
 	r1, _, _ := procGetch.Call()
@@ -121,9 +124,19 @@ func ReadKeypress() (KeyAction, int) {
 		return int(r)
 	}
 
+	// Bytes of an escape sequence can arrive a few ms apart; wait briefly instead of
+	// assuming a lone ESC, otherwise "\x1b[B" (Down) is misread as ESC + 'B' ([b] Best switch)
 	hasMore := func() bool {
-		r, _, _ := procKbhit.Call()
-		return r != 0
+		deadline := time.Now().Add(escSequenceWait)
+		for {
+			if r, _, _ := procKbhit.Call(); r != 0 {
+				return true
+			}
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	}
 
 	return ParseKeyWithLookup(char, getNext, hasMore)
@@ -181,21 +194,30 @@ func ParseKeyWithLookup(char int, getNext func() int, hasMore func() bool) (KeyA
 		return ActionNone, 0
 	}
 
-	// Escape or ANSI escape sequences (e.g. \x1b[A, \x1b[B)
+	// Escape or ANSI escape sequences (e.g. \x1b[A, \x1b[B, \x1b[3~)
 	if char == 27 { // 0x1B ESC
-		if hasMore != nil && hasMore() && getNext != nil {
-			seq1 := getNext()
-			if seq1 == '[' || seq1 == 'O' {
-				seq2 := getNext()
-				switch seq2 {
+		if hasMore == nil || getNext == nil || !hasMore() {
+			return ActionQuit, 0 // lone ESC key
+		}
+		seq1 := getNext()
+		if seq1 != '[' && seq1 != 'O' {
+			return ActionNone, 0 // Alt+key: never treat the trailing key as a hotkey
+		}
+		// Consume the whole CSI/SS3 sequence up to its final byte (0x40-0x7E) so parameter
+		// bytes like the '3' in "\x1b[3~" (Delete) can't leak out as a number-key switch
+		for i := 0; i < 16 && hasMore(); i++ {
+			b := getNext()
+			if b >= 0x40 && b <= 0x7E {
+				switch b {
 				case 'A': // Up arrow
 					return ActionUp, 0
 				case 'B': // Down arrow
 					return ActionDown, 0
 				}
+				return ActionNone, 0
 			}
 		}
-		return ActionQuit, 0
+		return ActionNone, 0
 	}
 
 	switch char {

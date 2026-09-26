@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -74,19 +75,19 @@ const Version = "1.0.0"
 
 // ANSI Color Tokens
 const (
-	ColorReset     = "\033[0m"
-	ColorBold      = "\033[1m"
-	ColorDim       = "\033[2m"
-	ColorGreen     = "\033[32m"
-	ColorBoldGreen = "\033[1;32m"
-	ColorCyan      = "\033[36m"
-	ColorBoldCyan  = "\033[1;36m"
-	ColorYellow    = "\033[33m"
-	ColorBoldYellow= "\033[1;33m"
-	ColorRed       = "\033[31m"
-	ColorBoldRed   = "\033[1;31m"
-	ColorGray      = "\033[90m"
-	ColorMagenta   = "\033[35m"
+	ColorReset      = "\033[0m"
+	ColorBold       = "\033[1m"
+	ColorDim        = "\033[2m"
+	ColorGreen      = "\033[32m"
+	ColorBoldGreen  = "\033[1;32m"
+	ColorCyan       = "\033[36m"
+	ColorBoldCyan   = "\033[1;36m"
+	ColorYellow     = "\033[33m"
+	ColorBoldYellow = "\033[1;33m"
+	ColorRed        = "\033[31m"
+	ColorBoldRed    = "\033[1;31m"
+	ColorGray       = "\033[90m"
+	ColorMagenta    = "\033[35m"
 )
 
 // enableANSI enables virtual terminal processing in Windows console host
@@ -370,6 +371,9 @@ func runCLIWithVault(args []string, vault *Vault, out io.Writer, errOut io.Write
 			return emitError(fmt.Sprintf("Failed to read accounts vault: %v", err), parseCLIArgs(args).IsJSON, out, errOut)
 		}
 
+		// Undo a quota-inspection swap left behind by a crashed or killed process
+		recoverInspectSwap(vault, errOut)
+
 		// Auto sync if vault has no accounts
 		if len(vault.Accounts) == 0 && syncFromIDEFunc != nil {
 			count, _ := syncFromIDEFunc(vault)
@@ -627,8 +631,29 @@ func printHeaderTo(out io.Writer) {
 }
 
 func getActiveCLIEmail() string {
+	// During a quota-inspection swap the credential temporarily belongs to another account;
+	// report the user's real account so observers (e.g. the IDE extension) don't follow the swap
+	if m := readInspectSwapMarker(); m.isLive() && m.OriginalEmail != "" {
+		return m.OriginalEmail
+	}
 	cred, err := readCurrentCredFunc()
 	if err != nil || cred == nil {
+		return ""
+	}
+	return emailFromCred(cred)
+}
+
+// userInfoEmailCache remembers the userinfo lookup for the current access token, so accounts
+// without an id_token (IDE-synced) don't cost a network request on every call
+var userInfoEmailCache struct {
+	sync.Mutex
+	accessToken string
+	email       string
+}
+
+// emailFromCred identifies the account behind a credential: id_token first, userinfo as fallback
+func emailFromCred(cred *TokenPayload) string {
+	if cred == nil {
 		return ""
 	}
 	if cred.IDToken != "" {
@@ -636,10 +661,18 @@ func getActiveCLIEmail() string {
 			return email
 		}
 	}
-	if cred.Token.AccessToken != "" {
-		if info, err := FetchUserInfo(cred.Token.AccessToken); err == nil && info != nil {
-			return info.Email
-		}
+	if cred.Token.AccessToken == "" {
+		return ""
+	}
+	userInfoEmailCache.Lock()
+	defer userInfoEmailCache.Unlock()
+	if userInfoEmailCache.accessToken == cred.Token.AccessToken {
+		return userInfoEmailCache.email
+	}
+	if info, err := FetchUserInfo(cred.Token.AccessToken); err == nil && info != nil {
+		userInfoEmailCache.accessToken = cred.Token.AccessToken
+		userInfoEmailCache.email = info.Email
+		return info.Email
 	}
 	return ""
 }
@@ -1038,6 +1071,9 @@ func runSwitchWithOptions(vault *Vault, identifier string, opts SwitchOptions) e
 		return err
 	}
 
+	// Keep a concurrent quota-inspection swap from reverting this switch when it restores
+	noteSwitchDuringInspectSwap(acc.Email)
+
 	// Emit active switch event for IDE session & model catalog resync (TICKET-07)
 	if err := EmitSwitchEvent(acc.Email, opts.Source); err != nil {
 		if !opts.IsJSON && !opts.IsSilent {
@@ -1146,13 +1182,20 @@ func getAllVaultQuotas(vault *Vault) map[string]*AccountQuota {
 	return res
 }
 
+// tuiBannerDuration is how long an action banner (switch, sync, remove...) stays visible
+const tuiBannerDuration = 4 * time.Second
+
 func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 	EnableVirtualTerminal()
 	// Enter alternate screen buffer & hide cursor for flicker-free TUI
-	fmt.Print("\033[?1049h\033[?25l\033[H\033[2J" )
-	defer fmt.Print("\033[?25h\033[?1049l" )
+	fmt.Print("\033[?1049h\033[?25l\033[H\033[2J")
+	defer fmt.Print("\033[?25h\033[?1049l")
 	focusedIdx := 0
 	bannerMsg := ""
+	var bannerUntil time.Time
+	pendingRemove := ""
+	activeEmail := ""
+	var lastStateRefresh time.Time
 
 	// Explicit --ascii forces ASCII; otherwise fall back to terminal auto-detection
 	asciiMode := ForceASCII || !IsUnicodeSupported()
@@ -1180,13 +1223,17 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 		}
 	EventsDrained:
 
-		// Reload vault to reflect any newly added/synced accounts
-		if v, err := LoadVault(); err == nil && v != nil {
-			vault = v
-			streamer.SetVault(vault)
+		// Reload vault and active account at most once per second (and right after any key action):
+		// both are expensive (DPAPI decrypt, Credential Manager, possibly a userinfo request)
+		if time.Since(lastStateRefresh) >= time.Second {
+			if v, err := LoadVault(); err == nil && v != nil {
+				vault = v
+				streamer.SetVault(vault)
+			}
+			activeEmail = getActiveCLIEmail()
+			lastStateRefresh = time.Now()
 		}
 
-		activeEmail := getActiveCLIEmail()
 		quotas := streamer.GetAllQuotas()
 		fetching := streamer.GetFetchingMap()
 
@@ -1201,19 +1248,27 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 			focusedIdx = 0
 		}
 
-		if bannerMsg == "" {
+		// Keep action banners (e.g. "Switched to ...") on screen for a few seconds instead of a single frame
+		if bannerMsg != "" {
+			if bannerUntil.IsZero() {
+				bannerUntil = time.Now().Add(tuiBannerDuration)
+			} else if time.Now().After(bannerUntil) {
+				bannerMsg, bannerUntil = "", time.Time{}
+			}
+		}
+		shownBanner := bannerMsg
+		if shownBanner == "" {
 			if q := quotas[activeEmail]; q != nil && IsQuotaCritical(q, DefaultCriticalQuotaThreshold) {
-				bannerMsg = fmt.Sprintf("%s⚠️  ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Press [b] to switch to best available%s",
+				shownBanner = fmt.Sprintf("%s⚠ ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Press [b] to switch to best available%s",
 					ColorBoldRed, q.LowestLimit, ColorReset)
 			}
 		}
 
-		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, bannerMsg, TUIRenderOptions{
+		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, shownBanner, TUIRenderOptions{
 			Fetching:     fetching,
 			SpinnerFrame: spinnerFrame,
 			ASCII:        asciiMode,
 		})
-		bannerMsg = "" // Reset banner after render
 
 		isFetchingAny := streamer.IsFetchingAny()
 
@@ -1228,6 +1283,12 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				spinnerFrame++
 			}
 			continue
+		}
+		// A new keypress replaces the current banner and forces a fresh vault/active-account read
+		bannerMsg, bannerUntil = "", time.Time{}
+		lastStateRefresh = time.Time{}
+		if action != ActionRemove {
+			pendingRemove = ""
 		}
 		switch action {
 		case ActionUp:
@@ -1292,6 +1353,13 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 		case ActionRemove:
 			if len(vault.Accounts) > 0 && focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
 				target := vault.Accounts[focusedIdx].Email
+				// A single stray keypress must never delete an account: require [d] twice on the same account
+				if !strings.EqualFold(pendingRemove, target) {
+					pendingRemove = target
+					bannerMsg = fmt.Sprintf("%s⚠ Press [d] again to remove %s (any other key cancels)%s", ColorBoldYellow, target, ColorReset)
+					break
+				}
+				pendingRemove = ""
 				runRemove(vault, target)
 				bannerMsg = fmt.Sprintf("%s✔ Removed %s!%s", ColorBoldYellow, target, ColorReset)
 				if focusedIdx >= len(vault.Accounts)-1 && focusedIdx > 0 {

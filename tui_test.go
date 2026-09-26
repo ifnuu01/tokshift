@@ -93,6 +93,40 @@ func TestParseKeyWithLookup_ANSIEscapes(t *testing.T) {
 	}
 }
 
+// feedKeys returns getNext/hasMore closures over a byte sequence
+func feedKeys(seq ...int) (func() int, func() bool) {
+	i := 0
+	return func() int {
+			r := seq[i]
+			i++
+			return r
+		}, func() bool {
+			return i < len(seq)
+		}
+}
+
+func TestParseKeyWithLookup_EscapeSequencesNeverTriggerActions(t *testing.T) {
+	cases := []struct {
+		name string
+		seq  []int
+		want KeyAction
+	}{
+		{"Down arrow", []int{'[', 'B'}, ActionDown},
+		{"Up arrow SS3", []int{'O', 'A'}, ActionUp},
+		{"Delete key must not become number 3", []int{'[', '3', '~'}, ActionNone},
+		{"PageDown must not become number 6", []int{'[', '6', '~'}, ActionNone},
+		{"Right arrow", []int{'[', 'C'}, ActionNone},
+		{"Alt+b must not trigger Best switch", []int{'b'}, ActionNone},
+		{"Alt+a must not open Add/OAuth", []int{'a'}, ActionNone},
+	}
+	for _, c := range cases {
+		getNext, hasMore := feedKeys(c.seq...)
+		if got, _ := ParseKeyWithLookup(27, getNext, hasMore); got != c.want {
+			t.Errorf("%s: expected %v, got %v", c.name, c.want, got)
+		}
+	}
+}
+
 func TestParseKeyWithLookup_Hotkeys(t *testing.T) {
 	cases := []struct {
 		char       int

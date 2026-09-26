@@ -305,24 +305,27 @@ func (qi *QuotaInspector) InspectAccountQuota(vault *Vault, email string) (*Acco
 		origCred, _ = qi.ReadCred()
 	}
 
-	isAlreadyActive := false
-	if origCred != nil {
-		origEmail := ""
-		if origCred.IDToken != "" {
-			origEmail = ExtractEmailFromIDToken(origCred.IDToken)
-		}
-		if origEmail != "" && strings.EqualFold(origEmail, targetAcc.Email) {
-			isAlreadyActive = true
-		}
-	}
+	origEmail := emailFromCred(origCred)
+	isAlreadyActive := origEmail != "" && strings.EqualFold(origEmail, targetAcc.Email)
 
 	// If target account is not already active, perform credential rotation with guaranteed defer restore
 	if !isAlreadyActive {
-		if origCred != nil && qi.WriteCred != nil {
-			defer func() {
-				_ = qi.WriteCred(origCred)
-			}()
+		// Without an identifiable active account there is nothing to restore afterwards, and the
+		// inspected account would silently stay active
+		if origCred == nil || origEmail == "" {
+			return nil, fmt.Errorf("cannot inspect %s: no identifiable active account to restore afterwards", targetAcc.Email)
 		}
+		// The marker hides the temporary swap from other processes and lets a crashed swap be undone
+		if err := claimInspectSwap(origEmail); err != nil {
+			return nil, err
+		}
+		defer func() {
+			// Skip the restore if the user switched accounts meanwhile; their choice already holds
+			if qi.WriteCred != nil && shouldRestoreAfterInspect(origEmail) {
+				_ = qi.WriteCred(origCred)
+			}
+			releaseInspectSwap() // only after the real account is back
+		}()
 
 		// Refresh token if expired or about to expire
 		needsRefresh := targetAcc.AccessToken == "" || targetAcc.Expiry.Before(time.Now().Add(2*time.Minute))
