@@ -161,7 +161,7 @@ func parseCLIArgs(args []string) CLIOptions {
 		if len(positional) > 0 {
 			first := strings.ToLower(positional[0])
 			switch first {
-			case "best":
+			case "best", "switch-best":
 				opts.Command = "best"
 				opts.Remaining = positional[1:]
 			case "next":
@@ -664,6 +664,11 @@ func showStatusTo(vault *Vault, out io.Writer) {
 	activeEmail := getActiveCLIEmail()
 	activeQuota := getCachedQuota(activeEmail)
 	printHeaderTo(out)
+
+	if activeQuota != nil && IsQuotaCritical(activeQuota, DefaultCriticalQuotaThreshold) {
+		fmt.Fprintf(out, "  %s⚠️  ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Run 'agy-switch best' to switch to best available%s\n\n",
+			ColorBoldRed, activeQuota.LowestLimit, ColorReset)
+	}
 
 	if activeEmail != "" {
 		quotaSuffix := ""
@@ -1177,6 +1182,13 @@ func runInteractiveMenu(vault *Vault) {
 			}
 		} else {
 			focusedIdx = 0
+		}
+
+		if bannerMsg == "" {
+			if q := quotas[activeEmail]; q != nil && IsQuotaCritical(q, DefaultCriticalQuotaThreshold) {
+				bannerMsg = fmt.Sprintf("%s⚠️  ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Press [b] to switch to best available%s",
+					ColorBoldRed, q.LowestLimit, ColorReset)
+			}
 		}
 
 		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, bannerMsg, TUIRenderOptions{
