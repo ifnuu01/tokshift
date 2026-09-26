@@ -126,6 +126,8 @@ func main() {
 		runSwitch(vault, args[1], isJSON)
 	case "guard":
 		RunGuardCommand(vault, args[1:])
+	case "watch":
+		RunWatchCommand(vault, args[1:])
 	default:
 		// Attempt direct switch: agy-switch 1 or agy-switch email@gmail.com
 		isJSON := hasFlag(args, "--json")
@@ -430,6 +432,7 @@ func runInteractiveMenu(vault *Vault) {
 	}
 
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
+	fmt.Printf("  %s[w]%s  Start Background Quota Watcher Daemon\n", ColorCyan, ColorReset)
 	fmt.Printf("  %s[a]%s  Add Account (Browser Login)\n", ColorCyan, ColorReset)
 	fmt.Printf("  %s[s]%s  Sync Accounts from Antigravity IDE\n", ColorCyan, ColorReset)
 	fmt.Printf("  %s[r]%s  Remove Account\n", ColorCyan, ColorReset)
@@ -437,9 +440,9 @@ func runInteractiveMenu(vault *Vault) {
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
 
 	maxIdx := len(vault.Accounts)
-	prompt := fmt.Sprintf("Select an option [1-%d, a, s, r, q]: ", maxIdx)
+	prompt := fmt.Sprintf("Select an option [1-%d, w, a, s, r, q]: ", maxIdx)
 	if maxIdx == 0 {
-		prompt = "Select an option [a, s, q]: "
+		prompt = "Select an option [w, a, s, q]: "
 	}
 	fmt.Printf("%s%s%s", ColorBold, prompt, ColorReset)
 
@@ -449,6 +452,10 @@ func runInteractiveMenu(vault *Vault) {
 		choiceLower := strings.ToLower(choice)
 
 		if choiceLower == "q" || choiceLower == "0" || choiceLower == "" {
+			return
+		}
+		if choiceLower == "w" {
+			RunWatchCommand(vault, nil)
 			return
 		}
 		if choiceLower == "a" {
@@ -493,6 +500,11 @@ func showHelp() {
   agy-switch guard [--threshold 5]   Check quota & auto-switch if lowest limit <= threshold
   agy-switch guard --dry-run         Simulate auto-switch guard without changing credentials
   agy-switch guard --json            Output guard evaluation in JSON format
+  agy-switch watch [--interval 3m] [--threshold 5]
+                                     Run background daemon with native Windows toasts
+  agy-switch watch --dry-run         Simulate watcher daemon without changing credentials
+  agy-switch watch --once            Run single watch check and exit
+  agy-switch watch --json            Output watcher events in JSON format
   agy-switch --version               Show version info
 
 %sORCA INTEGRATION:%s
