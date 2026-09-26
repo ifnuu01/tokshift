@@ -124,6 +124,8 @@ func main() {
 		}
 		isJSON := hasFlag(args, "--json")
 		runSwitch(vault, args[1], isJSON)
+	case "guard":
+		RunGuardCommand(vault, args[1:])
 	default:
 		// Attempt direct switch: agy-switch 1 or agy-switch email@gmail.com
 		isJSON := hasFlag(args, "--json")
@@ -488,6 +490,9 @@ func showHelp() {
   agy-switch add                     Add new Google account via browser OAuth
   agy-switch add --token <token>     Add new account by pasting refresh token
   agy-switch remove <1 | email>      Remove account from switcher vault
+  agy-switch guard [--threshold 5]   Check quota & auto-switch if lowest limit <= threshold
+  agy-switch guard --dry-run         Simulate auto-switch guard without changing credentials
+  agy-switch guard --json            Output guard evaluation in JSON format
   agy-switch --version               Show version info
 
 %sORCA INTEGRATION:%s
