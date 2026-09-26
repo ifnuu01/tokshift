@@ -996,6 +996,9 @@ func getAllVaultQuotas(vault *Vault) map[string]*AccountQuota {
 
 func runInteractiveMenu(vault *Vault) {
 	EnableVirtualTerminal()
+	// Enter alternate screen buffer & hide cursor for flicker-free TUI
+	fmt.Print("\033[?1049h\033[?25l\033[H\033[2J" )
+	defer fmt.Print("\033[?25h\033[?1049l" )
 	focusedIdx := 0
 	bannerMsg := ""
 
@@ -1057,12 +1060,9 @@ func runInteractiveMenu(vault *Vault) {
 		if !hasKey {
 			if isFetchingAny {
 				spinnerFrame++
-				clearScreen()
 			}
 			continue
 		}
-
-		clearScreen()
 		switch action {
 		case ActionUp:
 			if len(vault.Accounts) > 0 {

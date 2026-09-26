@@ -14,6 +14,10 @@ func TestEmitSwitchEvent_FileCreated(t *testing.T) {
 	activeSwitchPathOverride = targetPath
 	defer func() { activeSwitchPathOverride = "" }()
 
+	origVaultPath := vaultPathOverride
+	vaultPathOverride = filepath.Join(tempDir, "accounts.json")
+	defer func() { vaultPathOverride = origVaultPath }()
+
 	email := "testuser@gmail.com"
 	source := "cli"
 	start := time.Now().UnixMilli()
@@ -49,6 +53,10 @@ func TestEmitSwitchEvent_DefaultSource(t *testing.T) {
 	activeSwitchPathOverride = targetPath
 	defer func() { activeSwitchPathOverride = "" }()
 
+	origVaultPath := vaultPathOverride
+	vaultPathOverride = filepath.Join(tempDir, "accounts.json")
+	defer func() { vaultPathOverride = origVaultPath }()
+
 	if err := EmitSwitchEvent("user2@gmail.com", ""); err != nil {
 		t.Fatalf("EmitSwitchEvent failed: %v", err)
 	}
@@ -73,6 +81,10 @@ func TestRunSwitchWithSource_EmitsEvent(t *testing.T) {
 	targetPath := filepath.Join(tempDir, "active_switch.json")
 	activeSwitchPathOverride = targetPath
 	defer func() { activeSwitchPathOverride = "" }()
+
+	origVaultPath := vaultPathOverride
+	vaultPathOverride = filepath.Join(tempDir, "accounts.json")
+	defer func() { vaultPathOverride = origVaultPath }()
 
 	origWrite := writeCurrentCred
 	var writtenPayload *TokenPayload

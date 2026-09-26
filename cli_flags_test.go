@@ -175,12 +175,14 @@ func setupTestEnvironment(t *testing.T) (*Vault, *TokenPayload, func()) {
 
 	origActiveSwitchPath := activeSwitchPathOverride
 	origQuotaCachePath := quotaCachePathOverride
+	origVaultPath := vaultPathOverride
 	origWriteCred := writeCurrentCred
 	origReadCred := readCurrentCredFunc
 	origSyncIDE := syncFromIDEFunc
 
 	activeSwitchPathOverride = filepath.Join(tempDir, "active_switch.json")
 	quotaCachePathOverride = filepath.Join(tempDir, "quota_cache.json")
+	vaultPathOverride = filepath.Join(tempDir, "accounts.json")
 
 	writeCurrentCred = func(payload *TokenPayload) error {
 		return nil
@@ -257,6 +259,7 @@ func setupTestEnvironment(t *testing.T) (*Vault, *TokenPayload, func()) {
 	cleanup := func() {
 		activeSwitchPathOverride = origActiveSwitchPath
 		quotaCachePathOverride = origQuotaCachePath
+		vaultPathOverride = origVaultPath
 		writeCurrentCred = origWriteCred
 		readCurrentCredFunc = origReadCred
 		syncFromIDEFunc = origSyncIDE

@@ -424,9 +424,12 @@ type TUIRenderOptions struct {
 
 // RenderTUIDashboard renders responsive dashboard directly to stdout
 func RenderTUIDashboard(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, opts ...TUIRenderOptions) {
-	clearScreen()
 	termWidth := GetTerminalWidth()
-	RenderTUIDashboardToWriter(os.Stdout, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opts...)
+	var sb strings.Builder
+	sb.WriteString("\033[H" )
+	RenderTUIDashboardToWriter(&sb, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opts...)
+	sb.WriteString("\033[J" )
+	os.Stdout.WriteString(sb.String())
 }
 
 // RenderTUIDashboardString renders the dashboard to string for unit tests

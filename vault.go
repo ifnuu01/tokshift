@@ -32,7 +32,12 @@ type EncryptedVaultFile struct {
 	Protected string `json:"protected"` // Base64-encoded DPAPI blob
 }
 
+var vaultPathOverride string
+
 func getVaultPath() string {
+	if vaultPathOverride != "" {
+		return vaultPathOverride
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.Getenv("USERPROFILE")
