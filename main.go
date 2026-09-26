@@ -107,6 +107,7 @@ type CLIOptions struct {
 	Target    string
 	IsSilent  bool
 	IsJSON    bool
+	IsASCII   bool
 	Source    string
 	Remaining []string
 }
@@ -126,6 +127,8 @@ func parseCLIArgs(args []string) CLIOptions {
 			opts.IsSilent = true
 		} else if lower == "--json" || lower == "-j" {
 			opts.IsJSON = true
+		} else if lower == "--ascii" {
+			opts.IsASCII = true
 		} else if lower == "--best" {
 			opts.Command = "best"
 		} else if lower == "--next" {
@@ -404,14 +407,22 @@ func runCLIWithVault(args []string, vault *Vault, out io.Writer, errOut io.Write
 	}
 
 	if len(args) == 0 {
-		runInteractiveMenu(vault)
+		runInteractiveMenu(vault, false)
 		return 0
 	}
 
 	opts := parseCLIArgs(args)
 
+	if opts.IsASCII {
+		ForceASCII = true
+	}
+
 	if opts.Command == "" {
-		return emitError("No command or target specified with --silent. Usage: agy-switch [--best] [--next] [--to <index|email>] [--silent] [--json]", opts.IsJSON, out, errOut)
+		if opts.IsSilent {
+			return emitError("No command or target specified with --silent. Usage: agy-switch [--best] [--next] [--to <index|email>] [--silent] [--json] [--ascii]", opts.IsJSON, out, errOut)
+		}
+		runInteractiveMenu(vault, opts.IsASCII)
+		return 0
 	}
 
 	switch opts.Command {
@@ -1135,13 +1146,19 @@ func getAllVaultQuotas(vault *Vault) map[string]*AccountQuota {
 	return res
 }
 
-func runInteractiveMenu(vault *Vault) {
+func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 	EnableVirtualTerminal()
 	// Enter alternate screen buffer & hide cursor for flicker-free TUI
 	fmt.Print("\033[?1049h\033[?25l\033[H\033[2J" )
 	defer fmt.Print("\033[?25h\033[?1049l" )
 	focusedIdx := 0
 	bannerMsg := ""
+
+	// Explicit --ascii forces ASCII; otherwise fall back to terminal auto-detection
+	asciiMode := ForceASCII || !IsUnicodeSupported()
+	if len(isASCII) > 0 && isASCII[0] {
+		asciiMode = true
+	}
 
 	streamer := NewQuotaStreamer(vault, nil, DefaultMaxConcurrentWorkers)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1194,6 +1211,7 @@ func runInteractiveMenu(vault *Vault) {
 		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, bannerMsg, TUIRenderOptions{
 			Fetching:     fetching,
 			SpinnerFrame: spinnerFrame,
+			ASCII:        asciiMode,
 		})
 		bannerMsg = "" // Reset banner after render
 
@@ -1474,6 +1492,7 @@ func showHelpTo(out io.Writer) {
   agy-switch --json, -j              Output structured JSON
   agy-switch vault check             Check vault integrity, backups, duplicates & timestamps
   agy-switch vault check --json      Output vault integrity check in JSON format
+  agy-switch --ascii                 Force plain ASCII charset in TUI (CMD/PowerShell safe)
   agy-switch --version               Show version info
 
 %sORCA INTEGRATION:%s
