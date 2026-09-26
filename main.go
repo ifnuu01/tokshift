@@ -579,139 +579,127 @@ func getRunningAGYProcesses() []int {
 	return pids
 }
 
+func clearScreen() {
+	// Virtual Terminal ANSI clear
+	fmt.Print("\033[H\033[2J")
+}
+
+func getAllVaultQuotas(vault *Vault) map[string]*AccountQuota {
+	res := make(map[string]*AccountQuota)
+	if vault == nil {
+		return res
+	}
+	for _, acc := range vault.Accounts {
+		if q := getCachedQuota(acc.Email); q != nil {
+			res[acc.Email] = q
+		}
+	}
+	return res
+}
+
 func runInteractiveMenu(vault *Vault) {
-	scanner := bufio.NewScanner(os.Stdin)
+	EnableVirtualTerminal()
+	focusedIdx := 0
+	bannerMsg := ""
 
 	for {
-		clearScreen()
 		// Reload vault to reflect any newly added/synced accounts
 		if v, err := LoadVault(); err == nil && v != nil {
 			vault = v
 		}
+
 		activeEmail := getActiveCLIEmail()
-		activeQuota := getCachedQuota(activeEmail)
-		printHeader()
+		quotas := getAllVaultQuotas(vault)
 
-		if len(vault.Accounts) == 0 {
-			fmt.Printf("  %s(No accounts found. Press 's' to sync from Antigravity IDE)%s\n\n", ColorYellow, ColorReset)
+		if len(vault.Accounts) > 0 {
+			if focusedIdx >= len(vault.Accounts) {
+				focusedIdx = len(vault.Accounts) - 1
+			}
+			if focusedIdx < 0 {
+				focusedIdx = 0
+			}
+		} else {
+			focusedIdx = 0
 		}
 
-		for i, acc := range vault.Accounts {
-			isActive := strings.EqualFold(acc.Email, activeEmail)
-			bullet := fmt.Sprintf("%s⚪%s", ColorGray, ColorReset)
-			tag := ""
-			if isActive {
-				bullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
-				tag = fmt.Sprintf(" %s[ACTIVE (IDE & CLI)]%s", ColorBoldGreen, ColorReset)
-				if activeQuota != nil {
-					tag += " " + FormatCompactQuota(activeQuota, true)
+		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, bannerMsg)
+		bannerMsg = "" // Reset banner after render
+
+		action, num := ReadKeypress()
+
+		switch action {
+		case ActionUp:
+			if len(vault.Accounts) > 0 {
+				focusedIdx = (focusedIdx - 1 + len(vault.Accounts)) % len(vault.Accounts)
+			}
+		case ActionDown:
+			if len(vault.Accounts) > 0 {
+				focusedIdx = (focusedIdx + 1) % len(vault.Accounts)
+			}
+		case ActionEnter:
+			if len(vault.Accounts) > 0 && focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
+				target := vault.Accounts[focusedIdx]
+				_ = EnsureAccountTokenValid(&target, vault)
+				runSwitch(vault, target.Email, false)
+				bannerMsg = fmt.Sprintf("%s✔ Switched to %s!%s", ColorBoldGreen, target.Email, ColorReset)
+			}
+		case ActionNumber:
+			if num >= 0 && num < len(vault.Accounts) {
+				focusedIdx = num
+				target := vault.Accounts[num]
+				_ = EnsureAccountTokenValid(&target, vault)
+				runSwitch(vault, target.Email, false)
+				bannerMsg = fmt.Sprintf("%s✔ Switched to %s!%s", ColorBoldGreen, target.Email, ColorReset)
+			}
+		case ActionBest:
+			best, score, err := FindBestAccount(vault, quotas, activeEmail)
+			if err != nil {
+				bannerMsg = fmt.Sprintf("%s[WARN] %v%s", ColorBoldYellow, err, ColorReset)
+			} else {
+				_ = EnsureAccountTokenValid(best, vault)
+				runSwitch(vault, best.Email, false)
+				for idx, a := range vault.Accounts {
+					if strings.EqualFold(a.Email, best.Email) {
+						focusedIdx = idx
+						break
+					}
 				}
+				bannerMsg = fmt.Sprintf("%s✔ Switched to BEST account %s (Score: %.1f%%)!%s", ColorBoldGreen, best.Email, score, ColorReset)
 			}
-			sourceLabel := "oauth"
-			if acc.Source == "ide" {
-				sourceLabel = "ide-sync"
-			}
-			sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
-			fmt.Printf("  %s[%d]%s  %s  %-32s %-12s%s\n", ColorBold, i+1, ColorReset, bullet, acc.Email, sourceTag, tag)
-		}
-
-		fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
-		fmt.Printf("  %s[u]%s  Check Usage & Quotas\n", ColorCyan, ColorReset)
-		fmt.Printf("  %s[w]%s  Start Background Quota Watcher Daemon\n", ColorCyan, ColorReset)
-		fmt.Printf("  %s[a]%s  Add Account (Browser Login)\n", ColorCyan, ColorReset)
-		fmt.Printf("  %s[s]%s  Sync Accounts from Antigravity IDE\n", ColorCyan, ColorReset)
-		fmt.Printf("  %s[r]%s  Remove Account\n", ColorCyan, ColorReset)
-		fmt.Printf("  %s[q]%s  Quit\n", ColorCyan, ColorReset)
-		fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
-
-		maxIdx := len(vault.Accounts)
-		prompt := fmt.Sprintf("Select an option [1-%d, u, w, a, s, r, q]: ", maxIdx)
-		if maxIdx == 0 {
-			prompt = "Select an option [u, w, a, s, q]: "
-		}
-		fmt.Printf("%s%s%s", ColorBold, prompt, ColorReset)
-
-		if !scanner.Scan() {
-			break
-		}
-
-		choice := strings.TrimSpace(scanner.Text())
-		choiceLower := strings.ToLower(choice)
-
-		if choiceLower == "q" || choiceLower == "quit" || choiceLower == "exit" {
+		case ActionRefresh:
 			clearScreen()
-			fmt.Printf("%s✦ agy-switch session ended. Happy coding!%s\n\n", ColorBoldGreen, ColorReset)
-			return
-		}
-		if choiceLower == "" {
-			continue
-		}
-		if choiceLower == "u" {
-			clearScreen()
-			RunUsageCommand(vault, nil)
-			pausePrompt(scanner)
-			continue
-		}
-		if choiceLower == "w" {
-			clearScreen()
-			RunWatchCommand(vault, nil)
-			pausePrompt(scanner)
-			continue
-		}
-		if choiceLower == "a" {
-			clearScreen()
-			runAdd(vault, nil)
-			pausePrompt(scanner)
-			continue
-		}
-		if choiceLower == "s" {
+			fmt.Printf("%s[REFRESH]%s Fetching live quotas for all accounts...\n", ColorCyan, ColorReset)
+			_, _ = InspectAllAccountQuotas(vault)
+			bannerMsg = fmt.Sprintf("%s✔ Quotas refreshed successfully!%s", ColorBoldGreen, ColorReset)
+		case ActionSync:
 			clearScreen()
 			runSync(vault)
-			pausePrompt(scanner)
-			continue
-		}
-		if choiceLower == "r" {
+			bannerMsg = fmt.Sprintf("%s✔ Synced accounts from IDE!%s", ColorBoldGreen, ColorReset)
+		case ActionAdd:
 			clearScreen()
-			fmt.Printf("Enter account number [1-%d] or email to remove (or 'c' to cancel): ", maxIdx)
-			if scanner.Scan() {
-				txt := strings.TrimSpace(scanner.Text())
-				if txt != "" && strings.ToLower(txt) != "c" {
-					runRemove(vault, txt)
+			runAdd(vault, nil)
+			bannerMsg = fmt.Sprintf("%s✔ Added account successfully!%s", ColorBoldGreen, ColorReset)
+		case ActionWatcher:
+			clearScreen()
+			RunWatchCommand(vault, nil)
+		case ActionRemove:
+			if len(vault.Accounts) > 0 && focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
+				target := vault.Accounts[focusedIdx].Email
+				runRemove(vault, target)
+				bannerMsg = fmt.Sprintf("%s✔ Removed %s!%s", ColorBoldYellow, target, ColorReset)
+				if focusedIdx >= len(vault.Accounts)-1 && focusedIdx > 0 {
+					focusedIdx--
 				}
 			}
-			pausePrompt(scanner)
-			continue
-		}
-
-		if num, err := strconv.Atoi(choice); err == nil && num >= 1 && num <= maxIdx {
+		case ActionUsage:
+			bannerMsg = fmt.Sprintf("%s💡 All quotas are displayed live on the dashboard! Press 'r' to refresh.%s", ColorBoldCyan, ColorReset)
+		case ActionQuit:
 			clearScreen()
-			runSwitch(vault, choice, false)
-			pausePrompt(scanner)
-			continue
+			fmt.Printf("%s🚀 agy-switch session ended. Happy coding!%s\n\n", ColorBoldGreen, ColorReset)
+			return
 		}
-
-		// Try by email
-		clearScreen()
-		runSwitch(vault, choice, false)
-		pausePrompt(scanner)
 	}
 }
-
-func clearScreen() {
-	cmd := exec.Command("cmd", "/c", "cls")
-	cmd.Stdout = os.Stdout
-	if err := cmd.Run(); err != nil {
-		fmt.Print("\033[H\033[2J\033[3J")
-	} else {
-		fmt.Print("\033[H")
-	}
-}
-
-func pausePrompt(scanner *bufio.Scanner) {
-	fmt.Printf("\n%sTekan [Enter] untuk kembali ke menu utama...%s", ColorDim, ColorReset)
-	scanner.Scan()
-}
-
 func RunUsageCommand(vault *Vault, args []string) {
 	opts := parseUsageFlags(args)
 
