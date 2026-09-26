@@ -106,6 +106,58 @@ require.cache['vscode'] = {
 const ext = require('../extension');
 const pkg = require('../package.json');
 
+// Hermetic agy-switch: tests must never run the real binary, which would switch the developer's
+// real account (it previously did, via handleResyncSession)
+let fakeRuns = [];
+function fakeRunAgySwitch(args) {
+  fakeRuns.push(args);
+  switch (args[0]) {
+    case 'status':
+      return Promise.resolve({
+        status: 'ok',
+        active: 'alpha@example.com',
+        total: 2,
+        accounts: [
+          { index: 1, email: 'alpha@example.com', source: 'cli', active: true },
+          { index: 2, email: 'beta@example.com', source: 'ide', active: false }
+        ]
+      });
+    case 'switch': {
+      const email = args[1];
+      return Promise.resolve({
+        status: 'ok',
+        email,
+        access_token: `at-${email}`,
+        refresh_token: `rt-${email}`,
+        expiry_timestamp: Math.floor(Date.now() / 1000) + 3600
+      });
+    }
+    case 'usage':
+      return Promise.resolve({
+        status: 'ok',
+        active: 'alpha@example.com',
+        quota: { email: 'alpha@example.com', gemini_5h: 80, lowest_limit: 60, last_checked: new Date().toISOString() }
+      });
+    case 'guard':
+      return Promise.resolve({ status: 'ok', current_lowest_limit: 60 });
+    default:
+      return Promise.resolve({ status: 'ok' });
+  }
+}
+ext._setRunAgySwitchForTest(fakeRunAgySwitch);
+
+// Minimal Antigravity IDE session API (vscode.antigravityUnifiedStateSync)
+function mockIDESession(refreshToken) {
+  const applied = [];
+  mockVscode.antigravityUnifiedStateSync = {
+    OAuthPreferences: {
+      getOAuthTokenInfo: async () => (refreshToken ? { refreshToken } : null),
+      setOAuthTokenInfo: async (info) => { applied.push(info); }
+    }
+  };
+  return applied;
+}
+
 describe('TICKET-06: Extension Integration Tests', () => {
 
   beforeEach(() => {
@@ -163,10 +215,10 @@ describe('TICKET-06: Extension Integration Tests', () => {
   });
 
   test('fetchQuotas returns quota map populated from disk cache or CLI', async () => {
-    const quotas = await ext.fetchQuotas({ active: 'hayugasken310@gmail.com' });
+    const quotas = await ext.fetchQuotas({ active: 'alpha@example.com' });
     assert.ok(quotas && typeof quotas === 'object', 'Quotas must be returned as an object');
-    if (quotas['hayugasken310@gmail.com']) {
-      const q = quotas['hayugasken310@gmail.com'];
+    if (quotas['alpha@example.com']) {
+      const q = quotas['alpha@example.com'];
       assert.equal(typeof q.gemini_5h, 'number');
     }
   });
@@ -360,4 +412,47 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
     }
   });
 
+});
+
+describe('IDE profile sync with agy-switch active account', () => {
+
+  beforeEach(() => {
+    registeredCommands = {};
+    executedCommands = [];
+    mockConfig = {};
+    mockInfoMessage = null;
+    fakeRuns = [];
+  });
+
+  afterEach(() => {
+    ext.deactivate();
+    delete mockVscode.antigravityUnifiedStateSync;
+  });
+
+  test('activate applies the active account when the IDE runs on a different one', async () => {
+    const applied = mockIDESession('rt-someone-else@example.com');
+
+    await ext.activate({ subscriptions: [] });
+
+    assert.equal(applied.length, 1, 'IDE session must be updated to the active account');
+    assert.equal(applied[0].refreshToken, 'rt-alpha@example.com');
+    assert.ok(executedCommands.some(c => c.cmd === 'antigravity.handleAuthRefresh'), 'IDE auth refresh must be triggered');
+    const switchRun = fakeRuns.find(a => a[0] === 'switch');
+    assert.ok(switchRun && switchRun.includes('--source') && switchRun.includes('ide'),
+      'background switch must be tagged as ide so other windows ignore it');
+  });
+
+  test('activate leaves the IDE alone when it already uses the active account', async () => {
+    const applied = mockIDESession('rt-alpha@example.com');
+
+    await ext.activate({ subscriptions: [] });
+
+    assert.equal(applied.length, 0, 'IDE session must not be touched when already in sync');
+  });
+
+  test('reload never kills language server processes', async () => {
+    await ext.killLanguageServerAndReload();
+
+    assert.deepEqual(executedCommands.map(c => c.cmd), ['workbench.action.reloadWindow']);
+  });
 });

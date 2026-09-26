@@ -25,6 +25,12 @@ let switchFileWatcher = null;
 let lastSwitchTimestamp = 0;
 let switchDebounceTimer = null;
 let customActiveSwitchPath = null;
+// Tests replace the agy-switch runner so they never touch the real binary, vault or credentials
+let runAgySwitchOverride = null;
+
+function _setRunAgySwitchForTest(fn) {
+  runAgySwitchOverride = fn;
+}
 
 function _setActiveSwitchPathForTest(p) {
   customActiveSwitchPath = p;
@@ -46,6 +52,7 @@ function getSwitchDir() {
  * @returns {Promise<any>}
  */
 function runAgySwitch(args) {
+  if (runAgySwitchOverride) return runAgySwitchOverride(args);
   return new Promise((resolve, reject) => {
     const bin = getBinaryPath(__dirname);
     execFile(bin, args, { windowsHide: true }, (err, stdout, stderr) => {
@@ -65,23 +72,16 @@ function runAgySwitch(args) {
 // ==================== IDE Runtime Integration ====================
 
 /**
- * Safely terminate language server daemon and reload window to restore fresh credentials and model catalog
+ * Reload the window so the IDE brings up this window's language server with the fresh session
+ * and model catalog.
+ *
+ * Never kill language server processes directly: `taskkill /IM language_server_windows_x64.exe`
+ * also killed the IDE main process's persistent language server, which the IDE does not restart.
+ * The IDE then kept calling the dead port, so the profile stayed stale and "Models & Usage" never
+ * loaded until the whole IDE process was quit.
  */
 async function killLanguageServerAndReload() {
-  try {
-    await vscode.commands.executeCommand('antigravity.killLanguageServerAndReloadWindow');
-    return;
-  } catch (e) {
-    // If antigravity-specific command is not found, use fallback
-  }
-
-  try {
-    execFile('taskkill', ['/F', '/IM', 'language_server_windows_x64.exe'], { windowsHide: true }, () => {
-      vscode.commands.executeCommand('workbench.action.reloadWindow');
-    });
-  } catch {
-    await vscode.commands.executeCommand('workbench.action.reloadWindow');
-  }
+  await vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
 /**
@@ -108,18 +108,48 @@ async function applyToIDERuntime(data) {
     }
   }
 
-  // Trigger IDE Session Event Handlers
+  // The IDE's own auth refresh path picks up the new token in place (no language server restart)
   try {
     await vscode.commands.executeCommand('antigravity.handleAuthRefresh');
   } catch {}
 
-  // Attempt in-place language server restart if available
-  try {
-    await vscode.commands.executeCommand('antigravity.restartLanguageServer');
-  } catch {}
-
   currentAppliedEmail = data.email.toLowerCase();
   lastAlertLevel = null; // Reset alert state on account switch
+}
+
+/**
+ * Make the IDE use agy-switch's active account. The IDE persists its own OAuth session, so after a
+ * restart (or a sign-in from the IDE's account menu) it can run on a different account than the
+ * CLI while the status bar shows the CLI one. Compares the IDE's current refresh token with the
+ * active account's and applies the account only when they differ.
+ * @param {string} activeEmail
+ * @returns {Promise<boolean>} true when the IDE session was changed
+ */
+async function reconcileIDEWithActiveAccount(activeEmail) {
+  const prefs = vscode.antigravityUnifiedStateSync && vscode.antigravityUnifiedStateSync.OAuthPreferences;
+  if (!activeEmail || !prefs || typeof prefs.getOAuthTokenInfo !== 'function') {
+    return false;
+  }
+
+  let ideToken = null;
+  try {
+    ideToken = await prefs.getOAuthTokenInfo();
+  } catch {}
+
+  // Re-activating the already-active account is idempotent and returns its tokens.
+  // Source 'ide' keeps other IDE windows from treating this as an external switch.
+  const switchRes = await runAgySwitch(['switch', activeEmail, '--json', '--source', 'ide']);
+  if (!switchRes || switchRes.status !== 'ok') {
+    return false;
+  }
+
+  if (ideToken && ideToken.refreshToken && ideToken.refreshToken === switchRes.refresh_token) {
+    currentAppliedEmail = activeEmail.toLowerCase();
+    return false; // already in sync
+  }
+
+  await applyToIDERuntime(switchRes);
+  return true;
 }
 
 // ==================== Quota Engine & Status Bar ====================
@@ -261,7 +291,7 @@ async function updateStatusBar(autoSyncIDE = false) {
       // 5. Auto sync IDE runtime if CLI account changed externally in terminal or Orca pane
       if (autoSyncIDE && currentAppliedEmail && activeEmail.toLowerCase() !== currentAppliedEmail) {
         try {
-          const switchRes = await runAgySwitch(['switch', activeEmail, '--json']);
+          const switchRes = await runAgySwitch(['switch', activeEmail, '--json', '--source', 'ide']);
           if (switchRes && switchRes.status === 'ok') {
             await applyToIDERuntime(switchRes);
           }
@@ -426,7 +456,7 @@ async function handleResyncSession() {
       const statusData = await runAgySwitch(['status', '--json']);
       if (statusData && statusData.active) {
         try {
-          const switchRes = await runAgySwitch(['switch', statusData.active, '--json']);
+          const switchRes = await runAgySwitch(['switch', statusData.active, '--json', '--source', 'ide']);
           if (switchRes && switchRes.status === 'ok') {
             await applyToIDERuntime(switchRes);
           }
@@ -624,11 +654,18 @@ async function activate(context) {
   // Initial status bar update
   await updateStatusBar(false);
 
-  // Read active account and initialize currentAppliedEmail
+  // Bring the IDE session in line with agy-switch's active account. Previously this only assumed
+  // the IDE already used it, so after a restart the IDE kept its own account while the status bar
+  // showed another one.
   try {
     const data = await runAgySwitch(['status', '--json']);
     if (data && data.active) {
+      const changed = await reconcileIDEWithActiveAccount(data.active);
       currentAppliedEmail = data.active.toLowerCase();
+      if (changed) {
+        vscode.window.showInformationMessage(`Antigravity IDE session synced to ${data.active} (agy-switch active account).`);
+        await updateStatusBar(false);
+      }
     }
   } catch {}
 
@@ -673,5 +710,7 @@ module.exports = {
   setupSwitchWatcher,
   fetchQuotas,
   getActiveSwitchPath,
-  _setActiveSwitchPathForTest
+  reconcileIDEWithActiveAccount,
+  _setActiveSwitchPathForTest,
+  _setRunAgySwitchForTest
 };
