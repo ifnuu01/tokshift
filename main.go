@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +18,10 @@ import (
 
 var (
 	writeCurrentCred         = WriteCurrentCred
+	readCurrentCredFunc      = ReadCurrentCred
+	syncFromIDEFunc          = SyncFromIDE
 	activeSwitchPathOverride string
+	quotaCachePathOverride   string
 )
 
 type SwitchEvent struct {
@@ -98,115 +102,403 @@ func enableANSI() {
 	}
 }
 
-func main() {
-	enableANSI()
-	args := os.Args[1:]
+type CLIOptions struct {
+	Command   string
+	Target    string
+	IsSilent  bool
+	IsJSON    bool
+	Source    string
+	Remaining []string
+}
 
-	vault, err := LoadVault()
+func parseCLIArgs(args []string) CLIOptions {
+	opts := CLIOptions{
+		Source: "cli",
+	}
+
+	var positional []string
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		lower := strings.ToLower(a)
+
+		if lower == "--silent" || lower == "-s" {
+			opts.IsSilent = true
+		} else if lower == "--json" || lower == "-j" {
+			opts.IsJSON = true
+		} else if lower == "--best" {
+			opts.Command = "best"
+		} else if lower == "--next" {
+			opts.Command = "next"
+		} else if lower == "--to" {
+			opts.Command = "to"
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				opts.Target = args[i+1]
+				i++
+			}
+		} else if strings.HasPrefix(lower, "--to=") {
+			opts.Command = "to"
+			parts := strings.SplitN(a, "=", 2)
+			if len(parts) == 2 {
+				opts.Target = parts[1]
+			}
+		} else if lower == "--source" {
+			if i+1 < len(args) {
+				opts.Source = args[i+1]
+				i++
+			}
+		} else if strings.HasPrefix(lower, "--source=") {
+			parts := strings.SplitN(a, "=", 2)
+			if len(parts) == 2 {
+				opts.Source = parts[1]
+			}
+		} else {
+			positional = append(positional, a)
+		}
+	}
+
+	if opts.Command == "" {
+		if len(positional) > 0 {
+			first := strings.ToLower(positional[0])
+			switch first {
+			case "best":
+				opts.Command = "best"
+				opts.Remaining = positional[1:]
+			case "next":
+				opts.Command = "next"
+				opts.Remaining = positional[1:]
+			case "to":
+				opts.Command = "to"
+				if len(positional) > 1 {
+					opts.Target = positional[1]
+					opts.Remaining = positional[2:]
+				}
+			case "status", "list", "ls":
+				opts.Command = "status"
+				opts.Remaining = positional[1:]
+			case "usage", "quota":
+				opts.Command = "usage"
+				opts.Remaining = positional[1:]
+			case "sync":
+				opts.Command = "sync"
+				opts.Remaining = positional[1:]
+			case "add":
+				opts.Command = "add"
+				opts.Remaining = positional[1:]
+			case "remove", "rm", "del", "delete":
+				opts.Command = "remove"
+				if len(positional) > 1 {
+					opts.Target = positional[1]
+					opts.Remaining = positional[2:]
+				}
+			case "switch":
+				opts.Command = "switch"
+				if len(positional) > 1 {
+					opts.Target = positional[1]
+					opts.Remaining = positional[2:]
+				}
+			case "guard":
+				opts.Command = "guard"
+				opts.Remaining = positional[1:]
+			case "watch":
+				opts.Command = "watch"
+				opts.Remaining = positional[1:]
+			case "help", "-h", "--help", "/?":
+				opts.Command = "help"
+				opts.Remaining = positional[1:]
+			case "version", "-v", "--version":
+				opts.Command = "version"
+				opts.Remaining = positional[1:]
+			default:
+				opts.Command = "direct"
+				opts.Target = positional[0]
+				opts.Remaining = positional[1:]
+			}
+		} else if opts.IsJSON {
+			opts.Command = "status"
+		}
+	} else if opts.Command == "to" && opts.Target == "" && len(positional) > 0 {
+		opts.Target = positional[0]
+		opts.Remaining = positional[1:]
+	}
+
+	return opts
+}
+
+func getSubcommandArgs(args []string, cmd string) []string {
+	for i, a := range args {
+		if strings.EqualFold(a, cmd) {
+			return args[i+1:]
+		}
+	}
+	return nil
+}
+
+func emitError(msg string, isJSON bool, out, errOut io.Writer) int {
+	if isJSON {
+		res := map[string]string{
+			"status":  "error",
+			"message": msg,
+		}
+		data, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Fprintln(out, string(data))
+	} else {
+		fmt.Fprintf(errOut, "%s[ERROR]%s %s\n", ColorBoldRed, ColorReset, msg)
+	}
+	return 1
+}
+
+func handleBest(vault *Vault, isJSON bool, isSilent bool, out, errOut io.Writer) int {
+	if vault == nil || len(vault.Accounts) == 0 {
+		return emitError("No accounts found in vault", isJSON, out, errOut)
+	}
+
+	quotas := getAllVaultQuotas(vault)
+	activeEmail := getActiveCLIEmail()
+	best, _, err := FindBestAccount(vault, quotas, activeEmail)
+	if err != nil || best == nil {
+		if err == nil {
+			err = fmt.Errorf("no suitable account found")
+		}
+		return emitError(fmt.Sprintf("Failed to find best account: %v", err), isJSON, out, errOut)
+	}
+
+	_ = EnsureAccountTokenValid(best, vault)
+
+	err = runSwitchWithOptions(vault, best.Email, SwitchOptions{
+		IsJSON:   isJSON,
+		IsSilent: isSilent,
+		Source:   "headless-best",
+		Out:      out,
+		ErrOut:   errOut,
+	})
 	if err != nil {
-		fmt.Printf("%s[WARN]%s Failed to read accounts vault: %v\n", ColorYellow, ColorReset, err)
-		vault = &Vault{Accounts: []Account{}}
+		return 1
+	}
+	return 0
+}
+
+func handleNext(vault *Vault, isJSON bool, isSilent bool, out, errOut io.Writer) int {
+	if vault == nil || len(vault.Accounts) == 0 {
+		return emitError("No accounts found in vault", isJSON, out, errOut)
 	}
 
-	// Auto sync if vault has no accounts
-	if len(vault.Accounts) == 0 {
-		count, _ := SyncFromIDE(vault)
-		if count > 0 {
-			vault.Save()
+	activeEmail := getActiveCLIEmail()
+	currIdx := -1
+	for i, acc := range vault.Accounts {
+		if strings.EqualFold(acc.Email, activeEmail) {
+			currIdx = i
+			break
 		}
 	}
 
-	// Auto import currently active CLI credential if valid and not already in vault
-	if cred, err := ReadCurrentCred(); err == nil && cred != nil && cred.Token.RefreshToken != "" {
-		email := ""
-		if cred.IDToken != "" {
-			email = ExtractEmailFromIDToken(cred.IDToken)
+	nextIdx := 0
+	if currIdx != -1 {
+		nextIdx = (currIdx + 1) % len(vault.Accounts)
+	}
+
+	target := vault.Accounts[nextIdx]
+	_ = EnsureAccountTokenValid(&target, vault)
+
+	err := runSwitchWithOptions(vault, target.Email, SwitchOptions{
+		IsJSON:   isJSON,
+		IsSilent: isSilent,
+		Source:   "headless-next",
+		Out:      out,
+		ErrOut:   errOut,
+	})
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func handleTo(vault *Vault, target string, isJSON bool, isSilent bool, out, errOut io.Writer) int {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return emitError("Missing target account. Usage: agy-switch to <index|email> [--silent] [--json]", isJSON, out, errOut)
+	}
+
+	if vault == nil || len(vault.Accounts) == 0 {
+		return emitError("No accounts found in vault", isJSON, out, errOut)
+	}
+
+	targetEmail := target
+	if idx, err := strconv.Atoi(target); err == nil {
+		if idx < 1 || idx > len(vault.Accounts) {
+			return emitError(fmt.Sprintf("Account index %d out of range (1-%d)", idx, len(vault.Accounts)), isJSON, out, errOut)
 		}
-		if email == "" && cred.Token.AccessToken != "" {
-			if info, err := FetchUserInfo(cred.Token.AccessToken); err == nil && info != nil {
-				email = info.Email
+		targetEmail = vault.Accounts[idx-1].Email
+	}
+
+	err := runSwitchWithOptions(vault, targetEmail, SwitchOptions{
+		IsJSON:   isJSON,
+		IsSilent: isSilent,
+		Source:   "headless-to",
+		Out:      out,
+		ErrOut:   errOut,
+	})
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func runCLI(args []string, out io.Writer, errOut io.Writer) int {
+	return runCLIWithVault(args, nil, out, errOut)
+}
+
+func runCLIWithVault(args []string, vault *Vault, out io.Writer, errOut io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+
+	if vault == nil {
+		var err error
+		vault, err = LoadVault()
+		if err != nil {
+			fmt.Fprintf(errOut, "%s[WARN]%s Failed to read accounts vault: %v\n", ColorYellow, ColorReset, err)
+			vault = &Vault{Accounts: []Account{}}
+		}
+
+		// Auto sync if vault has no accounts
+		if len(vault.Accounts) == 0 && syncFromIDEFunc != nil {
+			count, _ := syncFromIDEFunc(vault)
+			if count > 0 {
+				vault.Save()
 			}
 		}
-		if email != "" {
-			if _, err := vault.Find(email); err != nil {
-				vault.Upsert(Account{
-					Email:        email,
-					RefreshToken: cred.Token.RefreshToken,
-					AccessToken:  cred.Token.AccessToken,
-					IDToken:      cred.IDToken,
-					Expiry:       cred.Token.Expiry,
-					Source:       "cli",
-					LastUpdated:  time.Now(),
-				})
-				vault.Save()
+
+		// Auto import currently active CLI credential if valid and not already in vault
+		if cred, err := readCurrentCredFunc(); err == nil && cred != nil && cred.Token.RefreshToken != "" {
+			email := ""
+			if cred.IDToken != "" {
+				email = ExtractEmailFromIDToken(cred.IDToken)
+			}
+			if email == "" && cred.Token.AccessToken != "" {
+				if info, err := FetchUserInfo(cred.Token.AccessToken); err == nil && info != nil {
+					email = info.Email
+				}
+			}
+			if email != "" {
+				if _, err := vault.Find(email); err != nil {
+					vault.Upsert(Account{
+						Email:        email,
+						RefreshToken: cred.Token.RefreshToken,
+						AccessToken:  cred.Token.AccessToken,
+						IDToken:      cred.IDToken,
+						Expiry:       cred.Token.Expiry,
+						Source:       "cli",
+						LastUpdated:  time.Now(),
+					})
+					vault.Save()
+				}
 			}
 		}
 	}
 
 	if len(args) == 0 {
 		runInteractiveMenu(vault)
-		return
+		return 0
 	}
 
-	cmd := strings.ToLower(args[0])
+	opts := parseCLIArgs(args)
 
-	switch cmd {
-	case "status", "list", "ls":
-		if hasFlag(args, "--json") {
-			showStatusJSON(vault)
-			return
+	if opts.Command == "" {
+		return emitError("No command or target specified with --silent. Usage: agy-switch [--best] [--next] [--to <index|email>] [--silent] [--json]", opts.IsJSON, out, errOut)
+	}
+
+	switch opts.Command {
+	case "best":
+		return handleBest(vault, opts.IsJSON, opts.IsSilent, out, errOut)
+	case "next":
+		return handleNext(vault, opts.IsJSON, opts.IsSilent, out, errOut)
+	case "to":
+		return handleTo(vault, opts.Target, opts.IsJSON, opts.IsSilent, out, errOut)
+	case "status":
+		if opts.IsJSON {
+			showStatusJSONTo(vault, out)
+			return 0
 		}
-		showStatus(vault)
-	case "usage", "quota":
-		RunUsageCommand(vault, args[1:])
+		if opts.IsSilent {
+			return 0
+		}
+		showStatusTo(vault, out)
+		return 0
+	case "usage":
+		subArgs := getSubcommandArgs(args, "usage")
+		if subArgs == nil {
+			subArgs = getSubcommandArgs(args, "quota")
+		}
+		RunUsageCommand(vault, subArgs)
+		return 0
 	case "sync":
 		runSync(vault)
+		return 0
 	case "add":
-		runAdd(vault, args[1:])
-	case "remove", "rm", "del", "delete":
-		if len(args) < 2 {
-			fmt.Printf("%sUsage:%s agy-switch remove <number or email>\n", ColorYellow, ColorReset)
-			return
+		subArgs := getSubcommandArgs(args, "add")
+		runAdd(vault, subArgs)
+		return 0
+	case "remove":
+		if opts.Target == "" {
+			return emitError("Usage: agy-switch remove <number or email>", opts.IsJSON, out, errOut)
 		}
-		runRemove(vault, args[1])
-	case "help", "-h", "--help", "/?":
-		showHelp()
-	case "version", "-v", "--version":
-		fmt.Printf("agy-switch %sv%s%s (Windows x86/x64)\n", ColorBoldCyan, Version, ColorReset)
+		runRemove(vault, opts.Target)
+		return 0
 	case "switch":
-		if len(args) < 2 {
-			fmt.Printf("%sUsage:%s agy-switch switch <number or email> [--json] [--source <name>]\n", ColorYellow, ColorReset)
-			return
+		if opts.Target == "" {
+			return emitError("Usage: agy-switch switch <number or email> [--silent] [--json] [--source <name>]", opts.IsJSON, out, errOut)
 		}
-		isJSON := hasFlag(args, "--json")
-		source := "cli"
-		var targetIdentifier string
-		for i := 1; i < len(args); i++ {
-			a := args[i]
-			if strings.EqualFold(a, "--source") && i+1 < len(args) {
-				source = args[i+1]
-				i++
-			} else if strings.HasPrefix(strings.ToLower(a), "--source=") {
-				parts := strings.SplitN(a, "=", 2)
-				if len(parts) == 2 {
-					source = parts[1]
-				}
-			} else if !strings.HasPrefix(a, "-") && targetIdentifier == "" {
-				targetIdentifier = a
-			}
+		err := runSwitchWithOptions(vault, opts.Target, SwitchOptions{
+			IsJSON:   opts.IsJSON,
+			IsSilent: opts.IsSilent,
+			Source:   opts.Source,
+			Out:      out,
+			ErrOut:   errOut,
+		})
+		if err != nil {
+			return 1
 		}
-		if targetIdentifier == "" {
-			targetIdentifier = args[1]
-		}
-		runSwitchWithSource(vault, targetIdentifier, isJSON, source)
+		return 0
 	case "guard":
-		RunGuardCommand(vault, args[1:])
+		subArgs := getSubcommandArgs(args, "guard")
+		RunGuardCommand(vault, subArgs)
+		return 0
 	case "watch":
-		RunWatchCommand(vault, args[1:])
+		subArgs := getSubcommandArgs(args, "watch")
+		RunWatchCommand(vault, subArgs)
+		return 0
+	case "help":
+		showHelpTo(out)
+		return 0
+	case "version":
+		fmt.Fprintf(out, "agy-switch %sv%s%s (Windows x86/x64)\n", ColorBoldCyan, Version, ColorReset)
+		return 0
+	case "direct":
+		err := runSwitchWithOptions(vault, opts.Target, SwitchOptions{
+			IsJSON:   opts.IsJSON,
+			IsSilent: opts.IsSilent,
+			Source:   opts.Source,
+			Out:      out,
+			ErrOut:   errOut,
+		})
+		if err != nil {
+			return 1
+		}
+		return 0
 	default:
-		// Attempt direct switch: agy-switch 1 or agy-switch email@gmail.com
-		isJSON := hasFlag(args, "--json")
-		runSwitch(vault, args[0], isJSON)
+		return emitError(fmt.Sprintf("Unknown command: %s", opts.Command), opts.IsJSON, out, errOut)
+	}
+}
+
+func main() {
+	enableANSI()
+	code := runCLI(os.Args[1:], os.Stdout, os.Stderr)
+	if code != 0 {
+		os.Exit(code)
 	}
 }
 
@@ -219,50 +511,105 @@ func hasFlag(args []string, flag string) bool {
 	return false
 }
 
+type TokenHealthJSON struct {
+	Status           TokenHealthStatus `json:"status"`
+	RemainingSeconds int64             `json:"remaining_seconds"`
+}
+
+type AccountQuotaJSONSummary struct {
+	LowestLimit  float64 `json:"lowest_limit"`
+	Gemini5h     float64 `json:"gemini_5h"`
+	GeminiWeekly float64 `json:"gemini_weekly"`
+	Claude5h     float64 `json:"claude_5h"`
+	ClaudeWeekly float64 `json:"claude_weekly"`
+}
+
+type AccountStatusJSON struct {
+	Index       int                      `json:"index"`
+	Email       string                   `json:"email"`
+	Name        string                   `json:"name,omitempty"`
+	Source      string                   `json:"source"`
+	Active      bool                     `json:"active"`
+	TokenHealth TokenHealthJSON          `json:"token_health"`
+	Quota       *AccountQuotaJSONSummary `json:"quota,omitempty"`
+}
+
+type StatusJSONResponse struct {
+	Status   string              `json:"status"`
+	Active   string              `json:"active"`
+	Total    int                 `json:"total"`
+	Accounts []AccountStatusJSON `json:"accounts"`
+}
+
 func showStatusJSON(vault *Vault) {
-	activeEmail := getActiveCLIEmail()
-	type AccSummary struct {
-		Email  string `json:"email"`
-		Name   string `json:"name,omitempty"`
-		Source string `json:"source"`
-		Active bool   `json:"active"`
+	showStatusJSONTo(vault, os.Stdout)
+}
+
+func showStatusJSONTo(vault *Vault, out io.Writer) {
+	if vault == nil {
+		vault = &Vault{Accounts: []Account{}}
 	}
-	res := struct {
-		Status   string       `json:"status"`
-		Active   string       `json:"active"`
-		Accounts []AccSummary `json:"accounts"`
-	}{
+	activeEmail := getActiveCLIEmail()
+	res := StatusJSONResponse{
 		Status:   "ok",
 		Active:   activeEmail,
-		Accounts: make([]AccSummary, 0, len(vault.Accounts)),
+		Total:    len(vault.Accounts),
+		Accounts: make([]AccountStatusJSON, 0, len(vault.Accounts)),
 	}
 
-	for _, acc := range vault.Accounts {
-		res.Accounts = append(res.Accounts, AccSummary{
+	for i, acc := range vault.Accounts {
+		thStatus, remaining := CheckAccountTokenHealth(&acc)
+		remSecs := int64(remaining.Seconds())
+		if remSecs < 0 {
+			remSecs = 0
+		}
+
+		item := AccountStatusJSON{
+			Index:  i + 1,
 			Email:  acc.Email,
 			Name:   acc.Name,
 			Source: acc.Source,
 			Active: strings.EqualFold(acc.Email, activeEmail),
-		})
+			TokenHealth: TokenHealthJSON{
+				Status:           thStatus,
+				RemainingSeconds: remSecs,
+			},
+		}
+
+		if q := getCachedQuota(acc.Email); q != nil {
+			item.Quota = &AccountQuotaJSONSummary{
+				LowestLimit:  q.LowestLimit,
+				Gemini5h:     q.Gemini5h,
+				GeminiWeekly: q.GeminiWeek,
+				Claude5h:     q.Claude5h,
+				ClaudeWeekly: q.ClaudeWeek,
+			}
+		}
+
+		res.Accounts = append(res.Accounts, item)
 	}
 
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(res)
 }
 
 func printHeader() {
-	fmt.Println()
-	fmt.Printf("%s╭──────────────────────────────────────────────────────────╮%s\n", ColorBoldCyan, ColorReset)
-	fmt.Printf("%s│%s         ✦  %sAGY-SWITCH%s · %sACCOUNT CONTROLLER%s  ✦         %s│%s\n",
+	printHeaderTo(os.Stdout)
+}
+
+func printHeaderTo(out io.Writer) {
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "%s╭──────────────────────────────────────────────────────────╮%s\n", ColorBoldCyan, ColorReset)
+	fmt.Fprintf(out, "%s│%s         ✦  %sAGY-SWITCH%s · %sACCOUNT CONTROLLER%s  ✦         %s│%s\n",
 		ColorBoldCyan, ColorReset, ColorBoldGreen, ColorReset, ColorBold, ColorReset, ColorBoldCyan, ColorReset)
-	fmt.Printf("%s│%s     Fast Multi-Account Switcher for Antigravity & Orca  %s│%s\n",
+	fmt.Fprintf(out, "%s│%s     Fast Multi-Account Switcher for Antigravity & Orca  %s│%s\n",
 		ColorBoldCyan, ColorDim, ColorBoldCyan, ColorReset)
-	fmt.Printf("%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldCyan, ColorReset)
+	fmt.Fprintf(out, "%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldCyan, ColorReset)
 }
 
 func getActiveCLIEmail() string {
-	cred, err := ReadCurrentCred()
+	cred, err := readCurrentCredFunc()
 	if err != nil || cred == nil {
 		return ""
 	}
@@ -283,7 +630,13 @@ func getCachedQuota(email string) *AccountQuota {
 	if email == "" {
 		return nil
 	}
-	qc, err := LoadQuotaCache()
+	var qc *QuotaCache
+	var err error
+	if quotaCachePathOverride != "" {
+		qc, err = LoadQuotaCache(quotaCachePathOverride)
+	} else {
+		qc, err = LoadQuotaCache()
+	}
 	if err != nil {
 		return nil
 	}
@@ -294,21 +647,28 @@ func getCachedQuota(email string) *AccountQuota {
 }
 
 func showStatus(vault *Vault) {
+	showStatusTo(vault, os.Stdout)
+}
+
+func showStatusTo(vault *Vault, out io.Writer) {
+	if vault == nil {
+		vault = &Vault{Accounts: []Account{}}
+	}
 	activeEmail := getActiveCLIEmail()
 	activeQuota := getCachedQuota(activeEmail)
-	printHeader()
+	printHeaderTo(out)
 
 	if activeEmail != "" {
 		quotaSuffix := ""
 		if activeQuota != nil {
 			quotaSuffix = " " + FormatCompactQuota(activeQuota, true)
 		}
-		fmt.Printf("  Active Account (IDE & CLI) : %s● %s%s%s\n", ColorBoldGreen, activeEmail, ColorReset, quotaSuffix)
+		fmt.Fprintf(out, "  Active Account (IDE & CLI) : %s● %s%s%s\n", ColorBoldGreen, activeEmail, ColorReset, quotaSuffix)
 	} else {
-		fmt.Printf("  Active Account (IDE & CLI) : %s(none detected / logged out)%s\n", ColorYellow, ColorReset)
+		fmt.Fprintf(out, "  Active Account (IDE & CLI) : %s(none detected / logged out)%s\n", ColorYellow, ColorReset)
 	}
-	fmt.Printf("  Accounts in Vault          : %s%d account(s)%s\n", ColorBold, len(vault.Accounts), ColorReset)
-	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
+	fmt.Fprintf(out, "  Accounts in Vault          : %s%d account(s)%s\n", ColorBold, len(vault.Accounts), ColorReset)
+	fmt.Fprintf(out, "%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
 
 	for i, acc := range vault.Accounts {
 		isActive := strings.EqualFold(acc.Email, activeEmail)
@@ -326,9 +686,9 @@ func showStatus(vault *Vault) {
 			sourceLabel = "ide-sync"
 		}
 		sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
-		fmt.Printf("  %s[%d]%s  %s  %-32s %-12s%s\n", ColorBold, i+1, ColorReset, statusBullet, acc.Email, sourceTag, tag)
+		fmt.Fprintf(out, "  %s[%d]%s  %s  %-32s %-12s%s\n", ColorBold, i+1, ColorReset, statusBullet, acc.Email, sourceTag, tag)
 	}
-	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n\n", ColorGray, ColorReset)
+	fmt.Fprintf(out, "%s  ──────────────────────────────────────────────────────────%s\n\n", ColorGray, ColorReset)
 }
 
 func runSync(vault *Vault) {
@@ -420,53 +780,86 @@ func runRemove(vault *Vault, identifier string) {
 	fmt.Printf("%s[SUCCESS]%s Account '%s' removed from switcher vault.\n", ColorBoldGreen, ColorReset, removed.Email)
 }
 
+type SwitchOptions struct {
+	IsJSON   bool
+	IsSilent bool
+	Source   string
+	Out      io.Writer
+	ErrOut   io.Writer
+}
+
 func runSwitch(vault *Vault, identifier string, isJSON bool) {
 	runSwitchWithSource(vault, identifier, isJSON, "cli")
 }
 
 func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source string) {
+	_ = runSwitchWithOptions(vault, identifier, SwitchOptions{
+		IsJSON: isJSON,
+		Source: source,
+		Out:    os.Stdout,
+		ErrOut: os.Stderr,
+	})
+}
+
+func runSwitchWithOptions(vault *Vault, identifier string, opts SwitchOptions) error {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.ErrOut == nil {
+		opts.ErrOut = os.Stderr
+	}
+	if opts.Source == "" {
+		opts.Source = "cli"
+	}
+
 	acc, err := vault.Find(identifier)
 	if err != nil {
 		// If not found in vault, try one sync from IDE then retry
-		SyncFromIDE(vault)
+		if syncFromIDEFunc != nil {
+			_, _ = syncFromIDEFunc(vault)
+		}
 		acc, err = vault.Find(identifier)
 		if err != nil {
-			if isJSON {
-				out, _ := json.Marshal(map[string]string{
+			if opts.IsJSON {
+				out, _ := json.MarshalIndent(map[string]string{
 					"status":  "error",
 					"message": err.Error(),
-				})
-				fmt.Println(string(out))
+				}, "", "  ")
+				fmt.Fprintln(opts.Out, string(out))
 			} else {
-				fmt.Printf("%s[ERROR]%s %v\n", ColorBoldRed, ColorReset, err)
+				fmt.Fprintf(opts.ErrOut, "%s[ERROR]%s %v\n", ColorBoldRed, ColorReset, err)
 			}
-			return
+			return err
 		}
 	}
 
-	if !isJSON {
-		fmt.Printf("Preparing account: %s%s%s...\n", ColorBoldCyan, acc.Email, ColorReset)
+	if !opts.IsJSON && !opts.IsSilent {
+		fmt.Fprintf(opts.Out, "Preparing account: %s%s%s...\n", ColorBoldCyan, acc.Email, ColorReset)
 	}
 
 	// Check if token needs refresh (if expired, less than 2 minutes left, or missing IDToken)
 	needsRefresh := acc.AccessToken == "" || acc.IDToken == "" || acc.Expiry.Before(time.Now().Add(2*time.Minute))
 	if needsRefresh && acc.RefreshToken != "" {
-		if !isJSON {
-			fmt.Printf("%s[OAUTH]%s Refreshing access token via Google OAuth...\n", ColorCyan, ColorReset)
+		if !opts.IsJSON && !opts.IsSilent {
+			fmt.Fprintf(opts.Out, "%s[OAUTH]%s Refreshing access token via Google OAuth...\n", ColorCyan, ColorReset)
 		}
-		ref, err := RefreshAccessToken(acc.RefreshToken)
+		ref, err := tokenRefresherFunc(acc.RefreshToken)
 		if err != nil {
-			if !isJSON {
-				fmt.Printf("%s[WARN]%s Token refresh failed (%v). Using cached token...\n", ColorYellow, ColorReset, err)
+			if !opts.IsJSON && !opts.IsSilent {
+				fmt.Fprintf(opts.Out, "%s[WARN]%s Token refresh failed (%v). Using cached token...\n", ColorYellow, ColorReset, err)
 			}
 		} else {
 			acc.AccessToken = ref.AccessToken
 			if ref.IDToken != "" {
 				acc.IDToken = ref.IDToken
 			}
-			acc.Expiry = time.Now().Add(time.Duration(ref.ExpiresIn) * time.Second)
+			expiresIn := ref.ExpiresIn
+			if expiresIn <= 0 {
+				expiresIn = 3600
+			}
+			acc.Expiry = time.Now().Add(time.Duration(expiresIn) * time.Second)
 			vault.Upsert(*acc)
-			vault.Save()
+			_ = vault.Save()
 		}
 	}
 
@@ -481,26 +874,26 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 
 	err = writeCurrentCred(&payload)
 	if err != nil {
-		if isJSON {
-			out, _ := json.Marshal(map[string]string{
+		if opts.IsJSON {
+			out, _ := json.MarshalIndent(map[string]string{
 				"status":  "error",
 				"message": fmt.Sprintf("Failed to write Windows Credential: %v", err),
-			})
-			fmt.Println(string(out))
+			}, "", "  ")
+			fmt.Fprintln(opts.Out, string(out))
 		} else {
-			fmt.Printf("%s[ERROR]%s Failed to write Windows Credential: %v\n", ColorBoldRed, ColorReset, err)
+			fmt.Fprintf(opts.ErrOut, "%s[ERROR]%s Failed to write Windows Credential: %v\n", ColorBoldRed, ColorReset, err)
 		}
-		return
+		return err
 	}
 
 	// Emit active switch event for IDE session & model catalog resync (TICKET-07)
-	if err := EmitSwitchEvent(acc.Email, source); err != nil {
-		if !isJSON {
-			fmt.Printf("%s[WARN]%s Failed to emit switch event: %v\n", ColorYellow, ColorReset, err)
+	if err := EmitSwitchEvent(acc.Email, opts.Source); err != nil {
+		if !opts.IsJSON && !opts.IsSilent {
+			fmt.Fprintf(opts.Out, "%s[WARN]%s Failed to emit switch event: %v\n", ColorYellow, ColorReset, err)
 		}
 	}
 
-	if isJSON {
+	if opts.IsJSON {
 		res := map[string]interface{}{
 			"status":           "ok",
 			"email":            acc.Email,
@@ -510,28 +903,32 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 			"id_token":         acc.IDToken,
 			"expiry_timestamp": acc.Expiry.Unix(),
 		}
-		out, _ := json.Marshal(res)
-		fmt.Println(string(out))
-		return
+		out, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Fprintln(opts.Out, string(out))
+		return nil
 	}
 
-	fmt.Println()
-	fmt.Printf("%s╭──────────────────────────────────────────────────────────╮%s\n", ColorBoldGreen, ColorReset)
-	fmt.Printf("%s│%s  ✓  ACTIVE ACCOUNT SWITCHED (IDE & CLI):                  %s│%s\n", ColorBoldGreen, ColorBold, ColorBoldGreen, ColorReset)
-	fmt.Printf("%s│%s     %s%-48s%s %s│%s\n", ColorBoldGreen, ColorReset, ColorBoldGreen, acc.Email, ColorReset, ColorBoldGreen, ColorReset)
-	fmt.Printf("%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldGreen, ColorReset)
-	fmt.Printf("%sAll Antigravity IDE AI completions and new 'agy' CLI commands are now using this account.%s\n\n", ColorDim, ColorReset)
+	if opts.IsSilent {
+		return nil
+	}
 
-	runningPids := getRunningAGYProcesses()
-	if len(runningPids) > 0 {
-		fmt.Printf("%s[NOTICE]%s Sesi interaktif 'agy' terdeteksi sedang terbuka di terminal lain (PID: %v).\n", ColorYellow, ColorReset, runningPids)
-		fmt.Printf("         Sesi interaktif menyimpan token akun di RAM saat pertama kali dijalankan.\n")
-		fmt.Printf("         👉 Ketik %s/exit%s (atau tekan %sCtrl+C%s), lalu jalankan: %sagy -c%s\n",
-			ColorBold, ColorReset, ColorBold, ColorReset, ColorBoldGreen, ColorReset)
-		fmt.Printf("            (Flag %s-c%s otomatis melanjutkan riwayat chat, konteks plan, dan tugas sebelumnya!)\n",
-			ColorBoldCyan, ColorReset)
-		if source == "cli" {
-			fmt.Printf("         Tutup paksa sesi 'agy' lama tersebut sekarang? [y/N]: ")
+	fmt.Fprintln(opts.Out)
+	fmt.Fprintf(opts.Out, "%s╭──────────────────────────────────────────────────────────╮%s\n", ColorBoldGreen, ColorReset)
+	fmt.Fprintf(opts.Out, "%s│%s  ✓  ACTIVE ACCOUNT SWITCHED (IDE & CLI):                  %s│%s\n", ColorBoldGreen, ColorBold, ColorBoldGreen, ColorReset)
+	fmt.Fprintf(opts.Out, "%s│%s     %s%-48s%s %s│%s\n", ColorBoldGreen, ColorReset, ColorBoldGreen, acc.Email, ColorReset, ColorBoldGreen, ColorReset)
+	fmt.Fprintf(opts.Out, "%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldGreen, ColorReset)
+	fmt.Fprintf(opts.Out, "%sAll Antigravity IDE AI completions and new 'agy' CLI commands are now using this account.%s\n\n", ColorDim, ColorReset)
+
+	if opts.Source == "cli" {
+		runningPids := getRunningAGYProcesses()
+		if len(runningPids) > 0 {
+			fmt.Fprintf(opts.Out, "%s[NOTICE]%s Sesi interaktif 'agy' terdeteksi sedang terbuka di terminal lain (PID: %v).\n", ColorYellow, ColorReset, runningPids)
+			fmt.Fprintf(opts.Out, "         Sesi interaktif menyimpan token akun di RAM saat pertama kali dijalankan.\n")
+			fmt.Fprintf(opts.Out, "         👉 Ketik %s/exit%s (atau tekan %sCtrl+C%s), lalu jalankan: %sagy -c%s\n",
+				ColorBold, ColorReset, ColorBold, ColorReset, ColorBoldGreen, ColorReset)
+			fmt.Fprintf(opts.Out, "            (Flag %s-c%s otomatis melanjutkan riwayat chat, konteks plan, dan tugas sebelumnya!)\n",
+				ColorBoldCyan, ColorReset)
+			fmt.Fprintf(opts.Out, "         Tutup paksa sesi 'agy' lama tersebut sekarang? [y/N]: ")
 			scanner := bufio.NewScanner(os.Stdin)
 			if scanner.Scan() {
 				ans := strings.ToLower(strings.TrimSpace(scanner.Text()))
@@ -541,16 +938,15 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 							_ = p.Kill()
 						}
 					}
-					fmt.Printf("         %s✓ Sesi agy lama telah ditutup. Ketik '%sagy -c%s' di terminal tersebut untuk lanjut!%s\n\n",
+					fmt.Fprintf(opts.Out, "         %s✓ Sesi agy lama telah ditutup. Ketik '%sagy -c%s' di terminal tersebut untuk lanjut!%s\n\n",
 						ColorBoldGreen, ColorBoldCyan, ColorBoldGreen, ColorReset)
 				} else {
-					fmt.Println()
+					fmt.Fprintln(opts.Out)
 				}
 			}
-		} else {
-			fmt.Println()
 		}
 	}
+	return nil
 }
 
 func getRunningAGYProcesses() []int {
@@ -888,13 +1284,24 @@ func RunUsageCommand(vault *Vault, args []string) {
 }
 
 func showHelp() {
-	fmt.Printf(`%sagy-switch%s - Multi-Account CLI Switcher for Google Antigravity & Orca
+	showHelpTo(os.Stdout)
+}
+
+func showHelpTo(out io.Writer) {
+	fmt.Fprintf(out, `%sagy-switch%s - Multi-Account CLI Switcher for Google Antigravity & Orca
 
 %sUSAGE:%s
   agy-switch                         Open interactive TUI menu
   agy-switch <1 | 2 | ...>           Instantly switch to account number
   agy-switch <email>                 Instantly switch by email address
+  agy-switch best [--silent] [--json]
+                                     Instantly switch to best account (quota-based)
+  agy-switch next [--silent] [--json]
+                                     Switch to next account in round-robin order
+  agy-switch to <1 | email> [--silent] [--json]
+                                     Instantly switch to target account
   agy-switch status                  Show active account and vault summary
+  agy-switch status --json           Snapshot all accounts, token health & quota in JSON
   agy-switch list                    Alias for status
   agy-switch usage                   Show visual quota dashboard for active account
   agy-switch usage --all             Show tabular quota summary for all vault accounts
@@ -912,6 +1319,11 @@ func showHelp() {
   agy-switch watch --dry-run         Simulate watcher daemon without changing credentials
   agy-switch watch --once            Run single watch check and exit
   agy-switch watch --json            Output watcher events in JSON format
+  agy-switch --best                  Headless flag to switch to best account
+  agy-switch --next                  Headless flag to switch to next account
+  agy-switch --to <1 | email>        Headless flag to switch to target account
+  agy-switch --silent, -s            Silence non-essential stdout output
+  agy-switch --json, -j              Output structured JSON
   agy-switch --version               Show version info
 
 %sORCA INTEGRATION:%s
