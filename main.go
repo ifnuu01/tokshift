@@ -202,6 +202,8 @@ func main() {
 		RunGuardCommand(vault, args[1:])
 	case "watch":
 		RunWatchCommand(vault, args[1:])
+	case "vault":
+		runVaultCommand(vault, args[1:])
 	default:
 		// Attempt direct switch: agy-switch 1 or agy-switch email@gmail.com
 		isJSON := hasFlag(args, "--json")
@@ -339,6 +341,108 @@ func runSync(vault *Vault) {
 	}
 	fmt.Printf("%s[SUCCESS]%s Synced %d account(s) from Antigravity IDE!\n", ColorBoldGreen, ColorReset, count)
 	showStatus(vault)
+}
+
+func runVaultCommand(vault *Vault, args []string) {
+	if len(args) == 0 || strings.EqualFold(args[0], "check") {
+		checkArgs := args
+		if len(args) > 0 && strings.EqualFold(args[0], "check") {
+			checkArgs = args[1:]
+		}
+		runVaultCheck(vault, checkArgs)
+		return
+	}
+
+	fmt.Printf("%sUsage:%s agy-switch vault check [--json]\n", ColorYellow, ColorReset)
+}
+
+func runVaultCheck(vault *Vault, args []string) {
+	p := getVaultPath()
+	bakPath := p + ".bak"
+
+	isJSON := hasFlag(args, "--json")
+
+	// 1. Account count
+	accountCount := len(vault.Accounts)
+
+	// 2. Duplicate check
+	seen := make(map[string]int)
+	var duplicates []string
+	for _, acc := range vault.Accounts {
+		normalized := strings.ToLower(strings.TrimSpace(acc.Email))
+		if normalized != "" {
+			seen[normalized]++
+			if seen[normalized] == 2 {
+				duplicates = append(duplicates, normalized)
+			}
+		}
+	}
+
+	// 3. Backup status
+	bakFi, bakErr := os.Stat(bakPath)
+	backupExists := (bakErr == nil)
+	backupStatus := "Not Found (no backup created yet)"
+	var backupLastMod string
+	var backupSize int64
+	if backupExists {
+		backupLastMod = bakFi.ModTime().Format(time.RFC3339)
+		backupSize = bakFi.Size()
+		backupStatus = fmt.Sprintf("Present (%s, %d bytes)", bakFi.ModTime().Format("2006-01-02 15:04:05 MST"), backupSize)
+	}
+
+	// 4. Last modified time
+	fi, statErr := os.Stat(p)
+	lastModStr := "N/A"
+	if statErr == nil {
+		lastModStr = fi.ModTime().Format(time.RFC3339)
+	}
+
+	if isJSON {
+		res := map[string]interface{}{
+			"status":               "ok",
+			"vault_path":           p,
+			"account_count":        accountCount,
+			"duplicates":           duplicates,
+			"backup_exists":        backupExists,
+			"backup_status":        backupStatus,
+			"backup_path":          bakPath,
+			"backup_last_modified": backupLastMod,
+			"last_modified":        lastModStr,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return
+	}
+
+	fmt.Println()
+	fmt.Printf("%s╔══════════════════════════════════════════════════════════════╗%s\n", ColorCyan, ColorReset)
+	fmt.Printf("%s║%s                  VAULT INTEGRITY REPORT                    %s║%s\n", ColorCyan, ColorBoldCyan, ColorCyan, ColorReset)
+	fmt.Printf("%s╚══════════════════════════════════════════════════════════════╝%s\n\n", ColorCyan, ColorReset)
+
+	fmt.Printf("  %sVault File:%s      %s\n", ColorBold, ColorReset, p)
+	if statErr == nil {
+		fmt.Printf("  %sStatus:%s          %sValid%s\n", ColorBold, ColorReset, ColorBoldGreen, ColorReset)
+		fmt.Printf("  %sLast Modified:%s   %s\n", ColorBold, ColorReset, fi.ModTime().Format("2006-01-02 15:04:05 MST"))
+	} else {
+		fmt.Printf("  %sStatus:%s          %sMissing / Uninitialized%s\n", ColorBold, ColorReset, ColorYellow, ColorReset)
+		fmt.Printf("  %sLast Modified:%s   N/A\n", ColorBold, ColorReset)
+	}
+
+	fmt.Printf("  %sAccount Count:%s   %s%d%s registered account(s)\n", ColorBold, ColorReset, ColorBoldGreen, accountCount, ColorReset)
+
+	if len(duplicates) == 0 {
+		fmt.Printf("  %sDuplicates:%s      %sNone detected%s\n", ColorBold, ColorReset, ColorGreen, ColorReset)
+	} else {
+		fmt.Printf("  %sDuplicates:%s      %s%d duplicate(s) found:%s %s\n", ColorBold, ColorReset, ColorBoldRed, len(duplicates), ColorReset, strings.Join(duplicates, ", "))
+	}
+
+	if backupExists {
+		fmt.Printf("  %sBackup Status:%s   %sPresent%s (%s, %d bytes)\n", ColorBold, ColorReset, ColorGreen, ColorReset, bakFi.ModTime().Format("2006-01-02 15:04:05 MST"), backupSize)
+	} else {
+		fmt.Printf("  %sBackup Status:%s   %sNot Found%s (no backup created yet)\n", ColorBold, ColorReset, ColorYellow, ColorReset)
+	}
+	fmt.Println()
 }
 
 func runAdd(vault *Vault, args []string) {
@@ -876,6 +980,8 @@ func showHelp() {
   agy-switch watch --dry-run         Simulate watcher daemon without changing credentials
   agy-switch watch --once            Run single watch check and exit
   agy-switch watch --json            Output watcher events in JSON format
+  agy-switch vault check             Check vault integrity, backups, duplicates & timestamps
+  agy-switch vault check --json      Output vault integrity check in JSON format
   agy-switch --version               Show version info
 
 %sORCA INTEGRATION:%s
