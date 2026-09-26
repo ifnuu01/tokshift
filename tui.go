@@ -114,6 +114,43 @@ func ReadKeypress() (KeyAction, int) {
 	return ParseKeyWithLookup(char, getNext, hasMore)
 }
 
+// HasKeypress checks if a key is waiting in the Windows console input buffer
+func HasKeypress() bool {
+	r, _, _ := procKbhit.Call()
+	return r != 0
+}
+
+// PollKeypress checks for a keypress within timeout. Returns (action, num, true) if pressed, or (ActionNone, 0, false) if timed out.
+func PollKeypress(timeout time.Duration) (KeyAction, int, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if HasKeypress() {
+			action, num := ReadKeypress()
+			return action, num, true
+		}
+		if time.Now().After(deadline) {
+			return ActionNone, 0, false
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+// SpinnerFrames defines the 4-frame braille spinner animation (⠋⠙⠹⠸)
+var SpinnerFrames = []rune{'⠋', '⠙', '⠹', '⠸'}
+
+// GetSpinnerRune returns the spinner rune corresponding to frame index
+func GetSpinnerRune(frame int) rune {
+	if len(SpinnerFrames) == 0 {
+		return '⠋'
+	}
+	idx := frame % len(SpinnerFrames)
+	if idx < 0 {
+		idx = -idx
+	}
+	return SpinnerFrames[idx]
+}
+
+
 // ParseKeyWithLookup parses keyboard codes into KeyAction and auxiliary values (e.g. number index)
 func ParseKeyWithLookup(char int, getNext func() int, hasMore func() bool) (KeyAction, int) {
 	// Special keys on Windows console emit 0 or 224 followed by a scan code
@@ -379,27 +416,48 @@ func formatResetCountdown(detail ModelQuotaDetail) string {
 	return fmt.Sprintf("%s(Active)%s", ColorDim, ColorReset)
 }
 
+// TUIRenderOptions provides extra rendering options such as async fetching spinner state
+type TUIRenderOptions struct {
+	Fetching     map[string]bool
+	SpinnerFrame int
+}
+
 // RenderTUIDashboard renders responsive dashboard directly to stdout
-func RenderTUIDashboard(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string) {
+func RenderTUIDashboard(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, opts ...TUIRenderOptions) {
 	clearScreen()
 	termWidth := GetTerminalWidth()
-	RenderTUIDashboardToWriter(os.Stdout, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth)
+	RenderTUIDashboardToWriter(os.Stdout, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opts...)
 }
 
 // RenderTUIDashboardString renders the dashboard to string for unit tests
-func RenderTUIDashboardString(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int) string {
+func RenderTUIDashboardString(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, opts ...TUIRenderOptions) string {
 	var sb strings.Builder
-	RenderTUIDashboardToWriter(&sb, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth)
+	RenderTUIDashboardToWriter(&sb, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opts...)
 	return sb.String()
 }
 
+// RenderTUIDashboardWithSpinnerString renders dashboard with spinner state to string for unit tests
+func RenderTUIDashboardWithSpinnerString(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) string {
+	return RenderTUIDashboardString(vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, TUIRenderOptions{
+		Fetching:     fetching,
+		SpinnerFrame: spinnerFrame,
+	})
+}
+
 // RenderTUIDashboardToWriter outputs modern responsive dashboard to any io.Writer
-func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int) {
+func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, opts ...TUIRenderOptions) {
 	if termWidth < 50 {
 		termWidth = 50
 	}
 	if termWidth > 125 {
 		termWidth = 125
+	}
+
+	var fetching map[string]bool
+	spinnerFrame := 0
+	if len(opts) > 0 {
+		fetching = opts[0].Fetching
+		spinnerFrame = opts[0].SpinnerFrame
 	}
 
 	// Status flags
@@ -416,14 +474,14 @@ func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, f
 
 	// Check if terminal is narrow (< 80 columns) -> switch to Stacked View
 	if termWidth < 80 {
-		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth)
+		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame)
 	} else {
-		renderSplitView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth)
+		renderSplitView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame)
 	}
 }
 
 // renderSplitView renders side-by-side Accounts List and Inspector panes
-func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int) {
+func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) {
 	boxWidth := termWidth
 	innerBoxWidth := boxWidth - 2
 
@@ -479,14 +537,18 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 
 	var focusedAcc *Account
 	var focusedQuota *AccountQuota
+	focusedFetching := false
 	if focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
 		focusedAcc = &vault.Accounts[focusedIdx]
 		if quotas != nil {
 			focusedQuota = quotas[focusedAcc.Email]
 		}
+		if fetching != nil {
+			focusedFetching = fetching[strings.ToLower(focusedAcc.Email)] || fetching[focusedAcc.Email]
+		}
 	}
 
-	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, rightWidth)
+	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, rightWidth, focusedFetching, spinnerFrame)
 
 	totalRows := len(vault.Accounts)
 	if len(inspectorLines) > totalRows {
@@ -503,6 +565,7 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 			acc := vault.Accounts[r]
 			isActive := strings.EqualFold(acc.Email, activeDisp)
 			isFocused := r == focusedIdx
+			isFetching := fetching != nil && (fetching[strings.ToLower(acc.Email)] || fetching[acc.Email])
 
 			pointer := " "
 			pointerColor := ""
@@ -534,15 +597,30 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 				emailMax = 10
 			}
 			emailDisp := acc.Email
-			if len(emailDisp) > emailMax {
-				emailDisp = emailDisp[:emailMax-3] + "..."
+			if isFetching {
+				spinRune := GetSpinnerRune(spinnerFrame)
+				spinStr := fmt.Sprintf("%s%c%s", ColorBoldCyan, spinRune, ColorReset)
+				maxText := emailMax - 2
+				if maxText < 6 {
+					maxText = 6
+				}
+				if len(emailDisp) > maxText {
+					emailDisp = emailDisp[:maxText-3] + "..."
+				}
+				emailDisp = fmt.Sprintf("%s %s", emailDisp, spinStr)
+			} else {
+				if len(emailDisp) > emailMax {
+					emailDisp = emailDisp[:emailMax-3] + "..."
+				}
 			}
 
-			leftCell = fmt.Sprintf(" %s%s%s %s%d.%s %s %-*s %-10s %s",
+			paddedEmail := PadRight(emailDisp, emailMax)
+
+			leftCell = fmt.Sprintf(" %s%s%s %s%d.%s %s %s %-10s %s",
 				pointerColor, pointer, ColorReset,
 				ColorBold, r+1, ColorReset,
 				bullet,
-				emailMax, emailDisp,
+				paddedEmail,
 				sourceTag,
 				quotaStr)
 		}
@@ -586,7 +664,7 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 }
 
 // renderStackedView renders single-column stacked view when terminal width < 80
-func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int) {
+func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) {
 	innerBoxWidth := termWidth - 2
 
 	// Header Box
@@ -622,6 +700,7 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 	for r, acc := range vault.Accounts {
 		isActive := strings.EqualFold(acc.Email, activeDisp)
 		isFocused := r == focusedIdx
+		isFetching := fetching != nil && (fetching[strings.ToLower(acc.Email)] || fetching[acc.Email])
 
 		pointer := " "
 		pointerColor := ""
@@ -651,15 +730,30 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 			emailMax = 10
 		}
 		emailDisp := acc.Email
-		if len(emailDisp) > emailMax {
-			emailDisp = emailDisp[:emailMax-3] + "..."
+		if isFetching {
+			spinRune := GetSpinnerRune(spinnerFrame)
+			spinStr := fmt.Sprintf("%s%c%s", ColorBoldCyan, spinRune, ColorReset)
+			maxText := emailMax - 2
+			if maxText < 6 {
+				maxText = 6
+			}
+			if len(emailDisp) > maxText {
+				emailDisp = emailDisp[:maxText-3] + "..."
+			}
+			emailDisp = fmt.Sprintf("%s %s", emailDisp, spinStr)
+		} else {
+			if len(emailDisp) > emailMax {
+				emailDisp = emailDisp[:emailMax-3] + "..."
+			}
 		}
 
-		row := fmt.Sprintf(" %s%s%s %s%d.%s %s %-*s %-10s %s",
+		paddedEmail := PadRight(emailDisp, emailMax)
+
+		row := fmt.Sprintf(" %s%s%s %s%d.%s %s %s %-10s %s",
 			pointerColor, pointer, ColorReset,
 			ColorBold, r+1, ColorReset,
 			bullet,
-			emailMax, emailDisp,
+			paddedEmail,
 			sourceTag,
 			quotaStr)
 
@@ -670,11 +764,15 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 	focusedEmail := ""
 	var focusedAcc *Account
 	var focusedQuota *AccountQuota
+	focusedFetching := false
 	if focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
 		focusedAcc = &vault.Accounts[focusedIdx]
 		focusedEmail = focusedAcc.Email
 		if quotas != nil {
 			focusedQuota = quotas[focusedAcc.Email]
+		}
+		if fetching != nil {
+			focusedFetching = fetching[strings.ToLower(focusedAcc.Email)] || fetching[focusedAcc.Email]
 		}
 	}
 
@@ -683,7 +781,7 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 	fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(inspectorTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
 	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
 
-	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, innerBoxWidth)
+	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, innerBoxWidth, focusedFetching, spinnerFrame)
 	for _, l := range inspectorLines {
 		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(l, innerBoxWidth), ColorBoldCyan)
 	}
@@ -709,11 +807,24 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 }
 
 // buildInspectorLines generates detailed status, limits, and countdown lines for focused account
-func buildInspectorLines(acc *Account, quota *AccountQuota, width int) []string {
+func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingAndFrame ...interface{}) []string {
 	var lines []string
 	if acc == nil {
 		lines = append(lines, "  (No account selected)")
 		return lines
+	}
+
+	fetching := false
+	spinnerFrame := 0
+	if len(fetchingAndFrame) > 0 {
+		if f, ok := fetchingAndFrame[0].(bool); ok {
+			fetching = f
+		}
+	}
+	if len(fetchingAndFrame) > 1 {
+		if sf, ok := fetchingAndFrame[1].(int); ok {
+			spinnerFrame = sf
+		}
 	}
 
 	// Line 1: Source & Token Health
@@ -726,8 +837,13 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int) []string 
 	lines = append(lines, "")
 
 	if quota == nil {
-		lines = append(lines, fmt.Sprintf("  %s⏳ Quota details not cached yet.%s", ColorDim, ColorReset))
-		lines = append(lines, fmt.Sprintf("  %sPress 'r' to fetch live quotas for all accounts.%s", ColorCyan, ColorReset))
+		if fetching {
+			spinRune := GetSpinnerRune(spinnerFrame)
+			lines = append(lines, fmt.Sprintf("  %s⏳ Fetching live quota from network... %c%s", ColorCyan, spinRune, ColorReset))
+		} else {
+			lines = append(lines, fmt.Sprintf("  %s⏳ Quota details not cached yet.%s", ColorDim, ColorReset))
+			lines = append(lines, fmt.Sprintf("  %sPress 'r' to fetch live quotas for all accounts.%s", ColorCyan, ColorReset))
+		}
 		return lines
 	}
 
@@ -759,7 +875,11 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int) []string 
 	if quota.LastChecked.IsZero() {
 		checkedTime = "N/A"
 	}
-	lines = append(lines, fmt.Sprintf("  Availability:    %s  %s(Checked %s)%s", scoreBadge, ColorDim, checkedTime, ColorReset))
+	statusNote := fmt.Sprintf("(Checked %s)", checkedTime)
+	if fetching {
+		statusNote = fmt.Sprintf("(Refreshing %c)", GetSpinnerRune(spinnerFrame))
+	}
+	lines = append(lines, fmt.Sprintf("  Availability:    %s  %s%s%s", scoreBadge, ColorDim, statusNote, ColorReset))
 
 	return lines
 }

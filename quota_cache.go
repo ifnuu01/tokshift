@@ -133,6 +133,57 @@ func (qc *QuotaCache) Set(quota AccountQuota) {
 	qc.Entries[key] = quota
 }
 
+// GetStale retrieves an account quota from cache regardless of whether it has expired
+func (qc *QuotaCache) GetStale(email string) (*AccountQuota, bool) {
+	return qc.Get(email, 0)
+}
+
+// IsExpired checks if an account quota in cache has exceeded the given ttl
+func (qc *QuotaCache) IsExpired(email string, ttl time.Duration) bool {
+	qc.mu.RLock()
+	defer qc.mu.RUnlock()
+
+	if qc.Entries == nil {
+		return true
+	}
+
+	emailLower := strings.ToLower(strings.TrimSpace(email))
+	for k, entry := range qc.Entries {
+		if strings.EqualFold(k, emailLower) || strings.EqualFold(entry.Email, emailLower) {
+			if ttl <= 0 {
+				return false
+			}
+			return time.Since(entry.LastChecked) > ttl
+		}
+	}
+	return true
+}
+
+// Delete removes an account quota from cache
+func (qc *QuotaCache) Delete(email string) {
+	qc.mu.Lock()
+	defer qc.mu.Unlock()
+
+	if qc.Entries == nil {
+		return
+	}
+
+	emailLower := strings.ToLower(strings.TrimSpace(email))
+	for k, entry := range qc.Entries {
+		if strings.EqualFold(k, emailLower) || strings.EqualFold(entry.Email, emailLower) {
+			delete(qc.Entries, k)
+		}
+	}
+}
+
+// InvalidateAll clears all cached quotas
+func (qc *QuotaCache) InvalidateAll() {
+	qc.mu.Lock()
+	defer qc.mu.Unlock()
+
+	qc.Entries = make(map[string]AccountQuota)
+}
+
 // Save writes the cache to disk
 func (qc *QuotaCache) Save() error {
 	qc.mu.RLock()
@@ -351,4 +402,12 @@ func (qi *QuotaInspector) InspectAll(vault *Vault) (map[string]*AccountQuota, er
 	}
 
 	return results, nil
+}
+
+// ForceInspectAccountQuota bypasses the cache and inspects live quota from network
+func (qi *QuotaInspector) ForceInspectAccountQuota(vault *Vault, email string) (*AccountQuota, error) {
+	if qi.Cache != nil {
+		qi.Cache.Delete(email)
+	}
+	return qi.InspectAccountQuota(vault, email)
 }

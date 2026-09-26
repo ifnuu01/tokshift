@@ -27,4 +27,5 @@ tickets/
 .agents/
 skills/
 TICKETS.md
-REVIEW_*.md
+REVIEW_*.md
+.orca-role.json
