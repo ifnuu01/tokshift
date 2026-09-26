@@ -369,19 +369,39 @@ func TestBoxChars_Definitions(t *testing.T) {
 }
 
 func TestIsUnicodeSupported_Detection(t *testing.T) {
-	origWT := os.Getenv("WT_SESSION")
-	origConEmu := os.Getenv("ConEmuPID")
-	defer func() {
-		os.Setenv("WT_SESSION", origWT)
-		os.Setenv("ConEmuPID", origConEmu)
-	}()
-
-	// 1. Neither set -> false
-	os.Unsetenv("WT_SESSION")
-	os.Unsetenv("ConEmuPID")
-	if IsUnicodeSupported() {
-		t.Errorf("expected IsUnicodeSupported=false when WT_SESSION and ConEmuPID unset")
+	for _, k := range []string{"WT_SESSION", "ConEmuPID", "TERM", "TERM_PROGRAM"} {
+		orig, had := os.LookupEnv(k)
+		defer func(k, orig string, had bool) {
+			if had {
+				os.Setenv(k, orig)
+			} else {
+				os.Unsetenv(k)
+			}
+		}(k, orig, had)
+		os.Unsetenv(k)
 	}
+	origCP := consoleOutputCPFunc
+	defer func() { consoleOutputCPFunc = origCP }()
+
+	// 1. No terminal hints and a legacy code page (437) -> false
+	consoleOutputCPFunc = func() uint32 { return 437 }
+	if IsUnicodeSupported() {
+		t.Errorf("expected IsUnicodeSupported=false on a legacy code page without terminal hints")
+	}
+
+	// UTF-8 console code page -> true (classic console host after enableANSI)
+	consoleOutputCPFunc = func() uint32 { return utf8CodePage }
+	if !IsUnicodeSupported() {
+		t.Errorf("expected IsUnicodeSupported=true when the console output code page is UTF-8")
+	}
+	consoleOutputCPFunc = func() uint32 { return 437 }
+
+	// xterm-style terminal (Git Bash, Orca, IDE panes) -> true
+	os.Setenv("TERM", "xterm-256color")
+	if !IsUnicodeSupported() {
+		t.Errorf("expected IsUnicodeSupported=true when TERM is set")
+	}
+	os.Unsetenv("TERM")
 
 	// 2. WT_SESSION set -> true
 	os.Setenv("WT_SESSION", "some-uuid")

@@ -74,24 +74,31 @@ func EmitSwitchEvent(email string, source string) error {
 const Version = "1.0.0"
 
 // ANSI Color Tokens
+// Palette follows the agy CLI's "tokyo night" color scheme (24-bit color)
 const (
 	ColorReset      = "\033[0m"
 	ColorBold       = "\033[1m"
-	ColorDim        = "\033[2m"
-	ColorGreen      = "\033[32m"
-	ColorBoldGreen  = "\033[1;32m"
-	ColorCyan       = "\033[36m"
-	ColorBoldCyan   = "\033[1;36m"
-	ColorYellow     = "\033[33m"
-	ColorBoldYellow = "\033[1;33m"
-	ColorRed        = "\033[31m"
-	ColorBoldRed    = "\033[1;31m"
-	ColorGray       = "\033[90m"
-	ColorMagenta    = "\033[35m"
+	ColorDim        = "\033[38;2;115;122;162m"   // #737aa2 muted text
+	ColorGreen      = "\033[38;2;158;206;106m"   // #9ece6a
+	ColorBoldGreen  = "\033[1;38;2;158;206;106m" // #9ece6a
+	ColorCyan       = "\033[38;2;125;207;255m"   // #7dcfff
+	ColorBoldCyan   = "\033[1;38;2;125;207;255m" // #7dcfff
+	ColorYellow     = "\033[38;2;224;175;104m"   // #e0af68
+	ColorBoldYellow = "\033[1;38;2;224;175;104m" // #e0af68
+	ColorRed        = "\033[38;2;247;118;142m"   // #f7768e
+	ColorBoldRed    = "\033[1;38;2;247;118;142m" // #f7768e
+	ColorGray       = "\033[38;2;86;95;137m"     // #565f89 comments
+	ColorMagenta    = "\033[38;2;187;154;247m"   // #bb9af7
+
+	ColorBorder = "\033[38;2;65;72;104m"     // #414868 subtle frame lines
+	ColorTitle  = "\033[1;38;2;122;162;247m" // #7aa2f7 headings
+	ColorAccent = "\033[1;38;2;187;154;247m" // #bb9af7 brand accents
 )
 
-// enableANSI enables virtual terminal processing in Windows console host
-func enableANSI() {
+// enableANSI enables virtual terminal processing and UTF-8 output in the Windows console host.
+// It returns a function that restores the console's original output code page.
+func enableANSI() (restore func()) {
+	restore = useUTF8ConsoleOutput()
 	stdout := syscall.Handle(os.Stdout.Fd())
 	var mode uint32
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
@@ -101,6 +108,7 @@ func enableANSI() {
 		const enableVirtualTerminalProcessing = 0x0004
 		procSetConsoleMode.Call(uintptr(stdout), uintptr(mode|enableVirtualTerminalProcessing))
 	}
+	return restore
 }
 
 type CLIOptions struct {
@@ -517,8 +525,9 @@ func runCLIWithVault(args []string, vault *Vault, out io.Writer, errOut io.Write
 }
 
 func main() {
-	enableANSI()
+	restoreConsole := enableANSI()
 	code := runCLI(os.Args[1:], os.Stdout, os.Stderr)
+	restoreConsole()
 	if code != 0 {
 		os.Exit(code)
 	}
@@ -1202,6 +1211,11 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 	if len(isASCII) > 0 && isASCII[0] {
 		asciiMode = true
 	}
+	// Banner marks follow the charset so ASCII-mode terminals never get Unicode glyphs
+	okMark, warnMark, infoMark := "●", "▲", "•"
+	if asciiMode {
+		okMark, warnMark, infoMark = "*", "!", "-"
+	}
 
 	streamer := NewQuotaStreamer(vault, nil, DefaultMaxConcurrentWorkers)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1259,8 +1273,8 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 		shownBanner := bannerMsg
 		if shownBanner == "" {
 			if q := quotas[activeEmail]; q != nil && IsQuotaCritical(q, DefaultCriticalQuotaThreshold) {
-				shownBanner = fmt.Sprintf("%s⚠ ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Press [b] to switch to best available%s",
-					ColorBoldRed, q.LowestLimit, ColorReset)
+				shownBanner = fmt.Sprintf("%s%s ACTIVE ACCOUNT QUOTA LOW (%.1f%%) - Press [b] to switch to best available%s",
+					ColorBoldRed, warnMark, q.LowestLimit, ColorReset)
 			}
 		}
 
@@ -1304,7 +1318,7 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				target := vault.Accounts[focusedIdx]
 				_ = EnsureAccountTokenValid(&target, vault)
 				runSwitch(vault, target.Email, false)
-				bannerMsg = fmt.Sprintf("%s✔ Switched to %s!%s", ColorBoldGreen, target.Email, ColorReset)
+				bannerMsg = fmt.Sprintf("%s%s Switched to %s!%s", ColorBoldGreen, okMark, target.Email, ColorReset)
 			}
 		case ActionNumber:
 			if num >= 0 && num < len(vault.Accounts) {
@@ -1312,7 +1326,7 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				target := vault.Accounts[num]
 				_ = EnsureAccountTokenValid(&target, vault)
 				runSwitch(vault, target.Email, false)
-				bannerMsg = fmt.Sprintf("%s✔ Switched to %s!%s", ColorBoldGreen, target.Email, ColorReset)
+				bannerMsg = fmt.Sprintf("%s%s Switched to %s!%s", ColorBoldGreen, okMark, target.Email, ColorReset)
 			}
 		case ActionBest:
 			best, score, err := FindBestAccount(vault, quotas, activeEmail)
@@ -1327,11 +1341,11 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 						break
 					}
 				}
-				bannerMsg = fmt.Sprintf("%s✔ Switched to BEST account %s (Score: %.1f%%)!%s", ColorBoldGreen, best.Email, score, ColorReset)
+				bannerMsg = fmt.Sprintf("%s%s Switched to BEST account %s (Score: %.1f%%)!%s", ColorBoldGreen, okMark, best.Email, score, ColorReset)
 			}
 		case ActionRefresh:
 			streamer.RefreshAll()
-			bannerMsg = fmt.Sprintf("%s⠋ Refreshing all quotas in background...%s", ColorCyan, ColorReset)
+			bannerMsg = fmt.Sprintf("%s%s Refreshing all quotas in background...%s", ColorCyan, infoMark, ColorReset)
 		case ActionSync:
 			runSync(vault)
 			if v, err := LoadVault(); err == nil && v != nil {
@@ -1339,7 +1353,7 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				streamer.SetVault(vault)
 				streamer.EnqueueExpired(false)
 			}
-			bannerMsg = fmt.Sprintf("%s✔ Synced accounts from IDE!%s", ColorBoldGreen, ColorReset)
+			bannerMsg = fmt.Sprintf("%s%s Synced accounts from IDE!%s", ColorBoldGreen, okMark, ColorReset)
 		case ActionAdd:
 			runAdd(vault, nil)
 			if v, err := LoadVault(); err == nil && v != nil {
@@ -1347,7 +1361,7 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				streamer.SetVault(vault)
 				streamer.EnqueueExpired(false)
 			}
-			bannerMsg = fmt.Sprintf("%s✔ Added account successfully!%s", ColorBoldGreen, ColorReset)
+			bannerMsg = fmt.Sprintf("%s%s Added account successfully!%s", ColorBoldGreen, okMark, ColorReset)
 		case ActionWatcher:
 			RunWatchCommand(vault, nil)
 		case ActionRemove:
@@ -1356,12 +1370,12 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				// A single stray keypress must never delete an account: require [d] twice on the same account
 				if !strings.EqualFold(pendingRemove, target) {
 					pendingRemove = target
-					bannerMsg = fmt.Sprintf("%s⚠ Press [d] again to remove %s (any other key cancels)%s", ColorBoldYellow, target, ColorReset)
+					bannerMsg = fmt.Sprintf("%s%s Press [d] again to remove %s (any other key cancels)%s", ColorBoldYellow, warnMark, target, ColorReset)
 					break
 				}
 				pendingRemove = ""
 				runRemove(vault, target)
-				bannerMsg = fmt.Sprintf("%s✔ Removed %s!%s", ColorBoldYellow, target, ColorReset)
+				bannerMsg = fmt.Sprintf("%s%s Removed %s!%s", ColorBoldYellow, okMark, target, ColorReset)
 				if focusedIdx >= len(vault.Accounts)-1 && focusedIdx > 0 {
 					focusedIdx--
 				}
@@ -1371,7 +1385,7 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 				}
 			}
 		case ActionUsage:
-			bannerMsg = fmt.Sprintf("%s💡 All quotas are displayed live on the dashboard! Press 'r' to refresh.%s", ColorBoldCyan, ColorReset)
+			bannerMsg = fmt.Sprintf("%s%s All quotas are displayed live on the dashboard! Press 'r' to refresh.%s", ColorBoldCyan, infoMark, ColorReset)
 		case ActionQuit:
 			fmt.Printf("%s🚀 agy-switch session ended. Happy coding!%s\n\n", ColorBoldGreen, ColorReset)
 			return
