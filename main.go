@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -602,14 +603,35 @@ func runInteractiveMenu(vault *Vault) {
 	focusedIdx := 0
 	bannerMsg := ""
 
+	streamer := NewQuotaStreamer(vault, nil, DefaultMaxConcurrentWorkers)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer streamer.Stop()
+	streamer.Start(ctx)
+
+	spinnerFrame := 0
+
 	for {
+		// Drain background quota update events
+		for {
+			select {
+			case <-streamer.Events():
+				// Event processed, will reflect in streamer.GetAllQuotas()
+			default:
+				goto EventsDrained
+			}
+		}
+	EventsDrained:
+
 		// Reload vault to reflect any newly added/synced accounts
 		if v, err := LoadVault(); err == nil && v != nil {
 			vault = v
+			streamer.SetVault(vault)
 		}
 
 		activeEmail := getActiveCLIEmail()
-		quotas := getAllVaultQuotas(vault)
+		quotas := streamer.GetAllQuotas()
+		fetching := streamer.GetFetchingMap()
 
 		if len(vault.Accounts) > 0 {
 			if focusedIdx >= len(vault.Accounts) {
@@ -622,11 +644,29 @@ func runInteractiveMenu(vault *Vault) {
 			focusedIdx = 0
 		}
 
-		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, bannerMsg)
+		RenderTUIDashboard(vault, activeEmail, focusedIdx, quotas, bannerMsg, TUIRenderOptions{
+			Fetching:     fetching,
+			SpinnerFrame: spinnerFrame,
+		})
 		bannerMsg = "" // Reset banner after render
 
-		action, num := ReadKeypress()
+		isFetchingAny := streamer.IsFetchingAny()
 
+		pollTimeout := 150 * time.Millisecond
+		if isFetchingAny {
+			pollTimeout = 80 * time.Millisecond
+		}
+
+		action, num, hasKey := PollKeypress(pollTimeout)
+		if !hasKey {
+			if isFetchingAny {
+				spinnerFrame++
+				clearScreen()
+			}
+			continue
+		}
+
+		clearScreen()
 		switch action {
 		case ActionUp:
 			if len(vault.Accounts) > 0 {
@@ -667,20 +707,25 @@ func runInteractiveMenu(vault *Vault) {
 				bannerMsg = fmt.Sprintf("%s✔ Switched to BEST account %s (Score: %.1f%%)!%s", ColorBoldGreen, best.Email, score, ColorReset)
 			}
 		case ActionRefresh:
-			clearScreen()
-			fmt.Printf("%s[REFRESH]%s Fetching live quotas for all accounts...\n", ColorCyan, ColorReset)
-			_, _ = InspectAllAccountQuotas(vault)
-			bannerMsg = fmt.Sprintf("%s✔ Quotas refreshed successfully!%s", ColorBoldGreen, ColorReset)
+			streamer.RefreshAll()
+			bannerMsg = fmt.Sprintf("%s⠋ Refreshing all quotas in background...%s", ColorCyan, ColorReset)
 		case ActionSync:
-			clearScreen()
 			runSync(vault)
+			if v, err := LoadVault(); err == nil && v != nil {
+				vault = v
+				streamer.SetVault(vault)
+				streamer.EnqueueExpired(false)
+			}
 			bannerMsg = fmt.Sprintf("%s✔ Synced accounts from IDE!%s", ColorBoldGreen, ColorReset)
 		case ActionAdd:
-			clearScreen()
 			runAdd(vault, nil)
+			if v, err := LoadVault(); err == nil && v != nil {
+				vault = v
+				streamer.SetVault(vault)
+				streamer.EnqueueExpired(false)
+			}
 			bannerMsg = fmt.Sprintf("%s✔ Added account successfully!%s", ColorBoldGreen, ColorReset)
 		case ActionWatcher:
-			clearScreen()
 			RunWatchCommand(vault, nil)
 		case ActionRemove:
 			if len(vault.Accounts) > 0 && focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
@@ -690,11 +735,14 @@ func runInteractiveMenu(vault *Vault) {
 				if focusedIdx >= len(vault.Accounts)-1 && focusedIdx > 0 {
 					focusedIdx--
 				}
+				if v, err := LoadVault(); err == nil && v != nil {
+					vault = v
+					streamer.SetVault(vault)
+				}
 			}
 		case ActionUsage:
 			bannerMsg = fmt.Sprintf("%s💡 All quotas are displayed live on the dashboard! Press 'r' to refresh.%s", ColorBoldCyan, ColorReset)
 		case ActionQuit:
-			clearScreen()
 			fmt.Printf("%s🚀 agy-switch session ended. Happy coding!%s\n\n", ColorBoldGreen, ColorReset)
 			return
 		}
