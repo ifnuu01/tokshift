@@ -536,12 +536,12 @@ func renderSuccessHTML(w http.ResponseWriter) {
 
 func renderErrorHTML(w http.ResponseWriter, title, message string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	html := fmt.Sprintf(`<!DOCTYPE html>
+	html := `<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>%%s - Antigravity</title>
+  <title>{{TITLE}} - Antigravity</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -562,7 +562,7 @@ func renderErrorHTML(w http.ResponseWriter, title, message string) {
       background-color: #09090b;
       border: 1px solid #27272a;
       border-radius: 12px;
-      width: 100%%%%;
+      width: 100%;
       max-width: 440px;
       padding: 24px;
       display: flex;
@@ -618,7 +618,7 @@ func renderErrorHTML(w http.ResponseWriter, title, message string) {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 100%%%%;
+      width: 100%;
       height: 38px;
       border-radius: 6px;
       font-size: 13px;
@@ -650,8 +650,8 @@ func renderErrorHTML(w http.ResponseWriter, title, message string) {
     </div>
 
     <div class="title-group">
-      <h1>%%s</h1>
-      <p>%%s</p>
+      <h1>{{TITLE}}</h1>
+      <p>{{MESSAGE}}</p>
     </div>
 
     <div class="meta-box">
@@ -667,7 +667,10 @@ func renderErrorHTML(w http.ResponseWriter, title, message string) {
     </div>
   </div>
 </body>
-</html>`, title, title, message)
+</html>`
+
+	html = strings.ReplaceAll(html, "{{TITLE}}", title)
+	html = strings.ReplaceAll(html, "{{MESSAGE}}", message)
 	fmt.Fprint(w, html)
 }
 
