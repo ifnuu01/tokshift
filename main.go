@@ -525,8 +525,10 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 	if len(runningPids) > 0 {
 		fmt.Printf("%s[NOTICE]%s Sesi interaktif 'agy' terdeteksi sedang terbuka di terminal lain (PID: %v).\n", ColorYellow, ColorReset, runningPids)
 		fmt.Printf("         Sesi interaktif menyimpan token akun di RAM saat pertama kali dijalankan.\n")
-		fmt.Printf("         👉 Ketik %s/exit%s atau tekan %sCtrl+C%s di terminal tersebut, lalu jalankan %sagy%s kembali.\n",
+		fmt.Printf("         👉 Ketik %s/exit%s (atau tekan %sCtrl+C%s), lalu jalankan: %sagy -c%s\n",
 			ColorBold, ColorReset, ColorBold, ColorReset, ColorBoldGreen, ColorReset)
+		fmt.Printf("            (Flag %s-c%s otomatis melanjutkan riwayat chat, konteks plan, dan tugas sebelumnya!)\n",
+			ColorBoldCyan, ColorReset)
 		if source == "cli" {
 			fmt.Printf("         Tutup paksa sesi 'agy' lama tersebut sekarang? [y/N]: ")
 			scanner := bufio.NewScanner(os.Stdin)
@@ -538,7 +540,8 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 							_ = p.Kill()
 						}
 					}
-					fmt.Printf("         %s✓ Sesi agy lama telah ditutup. Silakan ketik 'agy' di terminal tersebut.%s\n\n", ColorBoldGreen, ColorReset)
+					fmt.Printf("         %s✓ Sesi agy lama telah ditutup. Ketik '%sagy -c%s' di terminal tersebut untuk lanjut!%s\n\n",
+						ColorBoldGreen, ColorBoldCyan, ColorBoldGreen, ColorReset)
 				} else {
 					fmt.Println()
 				}

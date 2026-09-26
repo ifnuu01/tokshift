@@ -23,6 +23,8 @@ echo.
 echo [2/2] Checking Antigravity CLI bin path...
 set "TARGET_DIR=%LOCALAPPDATA%\agy\bin"
 if exist "%TARGET_DIR%" (
+    if exist "%TARGET_DIR%\agy-switch.exe.old" del /F /Q "%TARGET_DIR%\agy-switch.exe.old" >nul 2>&1
+    move /Y "%TARGET_DIR%\agy-switch.exe" "%TARGET_DIR%\agy-switch.exe.old" >nul 2>&1
     copy /Y agy-switch.exe "%TARGET_DIR%\agy-switch.exe" >nul
     echo [OK] Copied agy-switch.exe to %TARGET_DIR% - Available in system PATH!
 ) else (
