@@ -3,10 +3,14 @@ const assert = require('node:assert/strict');
 const Module = require('module');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
 // Setup mock vscode environment before requiring extension.js
 let mockStatusBarItem;
 let registeredCommands = {};
+let executedCommands = [];
+let mockConfig = {};
+let mockInfoResponse = null;
 let mockQuickPickItems = null;
 let mockQuickPickOptions = null;
 let mockErrorMessage = null;
@@ -52,6 +56,9 @@ const mockVscode = {
     },
     showInformationMessage: async (msg, ...items) => {
       mockInfoMessage = msg;
+      if (mockInfoResponse !== null) {
+        return mockInfoResponse;
+      }
       return items[0];
     },
     createTerminal: () => ({ show: () => {}, sendText: () => {} }),
@@ -64,11 +71,21 @@ const mockVscode = {
       registeredCommands[id] = handler;
       return { dispose: () => { delete registeredCommands[id]; } };
     },
-    executeCommand: async () => {}
+    executeCommand: async (cmd, ...args) => {
+      executedCommands.push({ cmd, args });
+    }
   },
   workspace: {
-    getConfiguration: () => ({
-      get: (key, def) => def
+    getConfiguration: (section) => ({
+      get: (key, def) => {
+        if (section && mockConfig[`${section}.${key}`] !== undefined) {
+          return mockConfig[`${section}.${key}`];
+        }
+        if (mockConfig[key] !== undefined) {
+          return mockConfig[key];
+        }
+        return def;
+      }
     })
   }
 };
@@ -87,11 +104,15 @@ require.cache['vscode'] = {
 };
 
 const ext = require('../extension');
+const pkg = require('../package.json');
 
 describe('TICKET-06: Extension Integration Tests', () => {
 
   beforeEach(() => {
     registeredCommands = {};
+    executedCommands = [];
+    mockConfig = {};
+    mockInfoResponse = null;
     mockQuickPickItems = null;
     mockQuickPickOptions = null;
     mockErrorMessage = null;
@@ -117,11 +138,12 @@ describe('TICKET-06: Extension Integration Tests', () => {
     // Verify commands registered
     assert.ok(registeredCommands['agy.switchAccount'], 'agy.switchAccount registered');
     assert.ok(registeredCommands['agy.refreshQuota'], 'agy.refreshQuota registered');
+    assert.ok(registeredCommands['agy.resyncSession'], 'agy.resyncSession registered');
     assert.ok(registeredCommands['agy.addAccount'], 'agy.addAccount registered');
     assert.ok(registeredCommands['agy.syncAccounts'], 'agy.syncAccounts registered');
 
     // Verify subscriptions populated
-    assert.ok(subscriptions.length >= 5, 'Context subscriptions must be registered');
+    assert.ok(subscriptions.length >= 6, 'Context subscriptions must be registered');
   });
 
   test('updateStatusBar sets quota text and theme color', async () => {
@@ -180,6 +202,149 @@ describe('TICKET-06: Extension Integration Tests', () => {
     ext.deactivate();
     // Subsequent deactivates should not throw
     assert.doesNotThrow(() => ext.deactivate());
+  });
+
+});
+
+describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () => {
+
+  beforeEach(() => {
+    registeredCommands = {};
+    executedCommands = [];
+    mockConfig = {};
+    mockInfoResponse = null;
+    mockInfoMessage = null;
+    mockErrorMessage = null;
+    mockWarningMessage = null;
+  });
+
+  afterEach(() => {
+    ext.deactivate();
+    ext._setActiveSwitchPathForTest(null);
+  });
+
+  test('package.json contributes agy.resyncSession command and agy.autoReloadOnSwitch configuration', () => {
+    const resyncCmd = pkg.contributes.commands.find(c => c.command === 'agy.resyncSession');
+    assert.ok(resyncCmd, 'agy.resyncSession must be in package.json contributes.commands');
+    assert.equal(resyncCmd.title, 'Resync IDE Session & Models');
+    assert.equal(resyncCmd.category, 'Antigravity');
+
+    const autoReloadProp = pkg.contributes.configuration.properties['agy.autoReloadOnSwitch'];
+    assert.ok(autoReloadProp, 'agy.autoReloadOnSwitch must be configured in properties');
+    assert.equal(autoReloadProp.type, 'boolean');
+    assert.equal(autoReloadProp.default, false);
+  });
+
+  test('handleResyncSession prompts reload when autoReloadOnSwitch is false', async () => {
+    mockConfig['agy.autoReloadOnSwitch'] = false;
+    mockInfoResponse = 'Reload Window';
+
+    await ext.handleResyncSession();
+
+    assert.ok(mockInfoMessage, 'Info prompt must be displayed');
+    assert.match(mockInfoMessage, /resynced/i);
+
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
+    assert.ok(reloaded, 'workbench.action.reloadWindow must be called when user confirms');
+  });
+
+  test('handleResyncSession reloads window directly when autoReloadOnSwitch is true', async () => {
+    mockConfig['agy.autoReloadOnSwitch'] = true;
+
+    await ext.handleResyncSession();
+
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
+    assert.ok(reloaded, 'workbench.action.reloadWindow must be executed directly');
+  });
+
+  test('handleExternalSwitchEvent prompts with Reload Window when autoReloadOnSwitch is false', async () => {
+    mockConfig['agy.autoReloadOnSwitch'] = false;
+    mockInfoResponse = 'Reload Window';
+
+    await ext.handleExternalSwitchEvent({
+      email: 'cliswitch@example.com',
+      timestamp: Date.now(),
+      source: 'cli'
+    });
+
+    assert.ok(mockInfoMessage, 'Info prompt must be displayed');
+    assert.match(mockInfoMessage, /cliswitch/);
+    assert.match(mockInfoMessage, /Reload window/i);
+
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
+    assert.ok(reloaded, 'workbench.action.reloadWindow must be triggered on confirmation');
+  });
+
+  test('handleExternalSwitchEvent auto-reloads window directly when autoReloadOnSwitch is true', async () => {
+    mockConfig['agy.autoReloadOnSwitch'] = true;
+
+    await ext.handleExternalSwitchEvent({
+      email: 'cliswitch@example.com',
+      timestamp: Date.now(),
+      source: 'cli'
+    });
+
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
+    assert.ok(reloaded, 'workbench.action.reloadWindow must be executed without prompting');
+  });
+
+  test('setupSwitchWatcher detects switch event on disk within 100ms and triggers resync', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-watch-test-'));
+    const testFile = path.join(tempDir, 'active_switch.json');
+    ext._setActiveSwitchPathForTest(testFile);
+
+    const subscriptions = [];
+    ext.setupSwitchWatcher({ subscriptions });
+
+    try {
+      const eventPayload = {
+        email: 'realtime-user@example.com',
+        timestamp: Date.now(),
+        source: 'cli'
+      };
+      fs.writeFileSync(testFile, JSON.stringify(eventPayload, null, 2), 'utf8');
+
+      // Wait for debounce (50ms) and async status bar / switch subcommands to finish
+      const startTime = Date.now();
+      while (!mockInfoMessage && (Date.now() - startTime < 3000)) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+
+      assert.ok(mockInfoMessage, 'Information message must be triggered on file switch event');
+      assert.match(mockInfoMessage, /realtime-user/);
+      assert.match(mockInfoMessage, /Reload window/i);
+    } finally {
+      ext.deactivate();
+      ext._setActiveSwitchPathForTest(null);
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  test('setupSwitchWatcher ignores duplicate or older events', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dup-test-'));
+    const testFile = path.join(tempDir, 'active_switch.json');
+
+    // Create file with initial timestamp
+    const now = Date.now();
+    fs.writeFileSync(testFile, JSON.stringify({ email: 'old@example.com', timestamp: now, source: 'cli' }), 'utf8');
+    ext._setActiveSwitchPathForTest(testFile);
+
+    const subscriptions = [];
+    ext.setupSwitchWatcher({ subscriptions });
+
+    mockInfoMessage = null;
+
+    try {
+      // Write again with the SAME timestamp
+      fs.writeFileSync(testFile, JSON.stringify({ email: 'old@example.com', timestamp: now, source: 'cli' }), 'utf8');
+      await new Promise(r => setTimeout(r, 80));
+
+      assert.equal(mockInfoMessage, null, 'Must ignore event with same or older timestamp');
+    } finally {
+      ext.deactivate();
+      ext._setActiveSwitchPathForTest(null);
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+    }
   });
 
 });

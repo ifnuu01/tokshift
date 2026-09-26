@@ -5,12 +5,64 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+var (
+	writeCurrentCred         = WriteCurrentCred
+	activeSwitchPathOverride string
+)
+
+type SwitchEvent struct {
+	Email     string `json:"email"`
+	Timestamp int64  `json:"timestamp"`
+	Source    string `json:"source"`
+}
+
+func GetActiveSwitchPath() string {
+	if activeSwitchPathOverride != "" {
+		return activeSwitchPathOverride
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.Getenv("USERPROFILE")
+		if home == "" {
+			home = os.Getenv("HOME")
+		}
+		if home == "" {
+			home = "."
+		}
+	}
+	dir := filepath.Join(home, ".agy-switch")
+	_ = os.MkdirAll(dir, 0755)
+	return filepath.Join(dir, "active_switch.json")
+}
+
+func EmitSwitchEvent(email string, source string) error {
+	if source == "" {
+		source = "cli"
+	}
+	event := SwitchEvent{
+		Email:     email,
+		Timestamp: time.Now().UnixMilli(),
+		Source:    source,
+	}
+	data, err := json.MarshalIndent(event, "", "  ")
+	if err != nil {
+		return err
+	}
+	targetPath := GetActiveSwitchPath()
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(targetPath, data, 0644)
+}
 
 const Version = "1.0.0"
 
@@ -121,11 +173,30 @@ func main() {
 		fmt.Printf("agy-switch %sv%s%s (Windows x86/x64)\n", ColorBoldCyan, Version, ColorReset)
 	case "switch":
 		if len(args) < 2 {
-			fmt.Printf("%sUsage:%s agy-switch switch <number or email> [--json]\n", ColorYellow, ColorReset)
+			fmt.Printf("%sUsage:%s agy-switch switch <number or email> [--json] [--source <name>]\n", ColorYellow, ColorReset)
 			return
 		}
 		isJSON := hasFlag(args, "--json")
-		runSwitch(vault, args[1], isJSON)
+		source := "cli"
+		var targetIdentifier string
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if strings.EqualFold(a, "--source") && i+1 < len(args) {
+				source = args[i+1]
+				i++
+			} else if strings.HasPrefix(strings.ToLower(a), "--source=") {
+				parts := strings.SplitN(a, "=", 2)
+				if len(parts) == 2 {
+					source = parts[1]
+				}
+			} else if !strings.HasPrefix(a, "-") && targetIdentifier == "" {
+				targetIdentifier = a
+			}
+		}
+		if targetIdentifier == "" {
+			targetIdentifier = args[1]
+		}
+		runSwitchWithSource(vault, targetIdentifier, isJSON, source)
 	case "guard":
 		RunGuardCommand(vault, args[1:])
 	case "watch":
@@ -344,6 +415,10 @@ func runRemove(vault *Vault, identifier string) {
 }
 
 func runSwitch(vault *Vault, identifier string, isJSON bool) {
+	runSwitchWithSource(vault, identifier, isJSON, "cli")
+}
+
+func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source string) {
 	acc, err := vault.Find(identifier)
 	if err != nil {
 		// If not found in vault, try one sync from IDE then retry
@@ -398,7 +473,7 @@ func runSwitch(vault *Vault, identifier string, isJSON bool) {
 	payload.AuthMethod = "consumer"
 	payload.IDToken = acc.IDToken
 
-	err = WriteCurrentCred(&payload)
+	err = writeCurrentCred(&payload)
 	if err != nil {
 		if isJSON {
 			out, _ := json.Marshal(map[string]string{
@@ -410,6 +485,13 @@ func runSwitch(vault *Vault, identifier string, isJSON bool) {
 			fmt.Printf("%s[ERROR]%s Failed to write Windows Credential: %v\n", ColorBoldRed, ColorReset, err)
 		}
 		return
+	}
+
+	// Emit active switch event for IDE session & model catalog resync (TICKET-07)
+	if err := EmitSwitchEvent(acc.Email, source); err != nil {
+		if !isJSON {
+			fmt.Printf("%s[WARN]%s Failed to emit switch event: %v\n", ColorYellow, ColorReset, err)
+		}
 	}
 
 	if isJSON {

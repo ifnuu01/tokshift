@@ -21,6 +21,24 @@ let statusBarItem = null;
 let syncTimer = null;
 let currentAppliedEmail = null;
 let lastAlertLevel = null; // null | 'warning' | 'critical'
+let switchFileWatcher = null;
+let lastSwitchTimestamp = 0;
+let switchDebounceTimer = null;
+let customActiveSwitchPath = null;
+
+function _setActiveSwitchPathForTest(p) {
+  customActiveSwitchPath = p;
+}
+
+function getActiveSwitchPath() {
+  if (customActiveSwitchPath) return customActiveSwitchPath;
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  return path.join(home, '.agy-switch', 'active_switch.json');
+}
+
+function getSwitchDir() {
+  return path.dirname(getActiveSwitchPath());
+}
 
 /**
  * Execute agy-switch with given arguments and return parsed JSON
@@ -431,7 +449,7 @@ async function handleSwitchAccount() {
       title: `Switching Antigravity account to ${selected.email}...`
     }, async () => {
       try {
-        const switchRes = await runAgySwitch(['switch', selected.email, '--json']);
+        const switchRes = await runAgySwitch(['switch', selected.email, '--json', '--source', 'ide']);
         if (switchRes.status !== 'ok') {
           throw new Error(switchRes.message || 'Unknown switch error');
         }
@@ -442,11 +460,185 @@ async function handleSwitchAccount() {
         // Update status bar with fresh account and quota
         await updateStatusBar(false);
 
-        vscode.window.showInformationMessage(`✓ Switched Antigravity account to: ${selected.email} (IDE & CLI synced)`);
+        // Record switch timestamp so watcher does not trigger duplicate notification
+        try {
+          const switchFile = getActiveSwitchPath();
+          if (fs.existsSync(switchFile)) {
+            const data = JSON.parse(fs.readFileSync(switchFile, 'utf8'));
+            if (data && typeof data.timestamp === 'number') {
+              lastSwitchTimestamp = data.timestamp;
+            }
+          }
+        } catch {}
+
+        const config = vscode.workspace.getConfiguration('agy');
+        const autoReload = config.get('autoReloadOnSwitch', false);
+
+        if (autoReload) {
+          await vscode.commands.executeCommand('workbench.action.reloadWindow');
+        } else {
+          const action = await vscode.window.showInformationMessage(
+            `✓ Switched Antigravity account to: ${selected.email}. Reload window to restore model catalog?`,
+            'Reload Window'
+          );
+          if (action === 'Reload Window') {
+            await vscode.commands.executeCommand('workbench.action.reloadWindow');
+          }
+        }
       } catch (err) {
         vscode.window.showErrorMessage(`Account switch failed: ${err.message}`);
       }
     });
+  }
+}
+
+/**
+ * Resync IDE session and model catalog (Command Palette: Antigravity: Resync IDE Session & Models)
+ */
+async function handleResyncSession() {
+  await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification,
+    title: 'Resyncing Antigravity IDE session and model catalog...'
+  }, async () => {
+    try {
+      // 1. Sync active account credentials with IDE runtime
+      const statusData = await runAgySwitch(['status', '--json']);
+      if (statusData && statusData.active) {
+        try {
+          const switchRes = await runAgySwitch(['switch', statusData.active, '--json']);
+          if (switchRes && switchRes.status === 'ok') {
+            await applyToIDERuntime(switchRes);
+          }
+        } catch {
+          // Runtime apply fallback
+        }
+      }
+
+      // 2. Update status bar immediately
+      await updateStatusBar(false);
+
+      // 3. Auto reload or show prompt with [Reload Window]
+      const config = vscode.workspace.getConfiguration('agy');
+      const autoReload = config.get('autoReloadOnSwitch', false);
+
+      if (autoReload) {
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      } else {
+        const action = await vscode.window.showInformationMessage(
+          '✓ Antigravity IDE session resynced. Reload window now to restore model catalog?',
+          'Reload Window'
+        );
+        if (action === 'Reload Window') {
+          await vscode.commands.executeCommand('workbench.action.reloadWindow');
+        }
+      }
+    } catch (err) {
+      vscode.window.showErrorMessage(`Session resync failed: ${err.message}`);
+    }
+  });
+}
+
+/**
+ * Handle external account switch detected via file watcher
+ * @param {object} event { email: string, timestamp: number, source: string }
+ */
+async function handleExternalSwitchEvent(event) {
+  if (!event || !event.email) return;
+
+  // 1. Immediately update status bar (new account name and fresh quota)
+  await updateStatusBar(false);
+
+  // 2. Resync IDE internal runtime
+  try {
+    const switchRes = await runAgySwitch(['switch', event.email, '--json']);
+    if (switchRes && switchRes.status === 'ok') {
+      await applyToIDERuntime(switchRes);
+    }
+  } catch (e) {
+    // Non-fatal
+  }
+
+  // 3. Fast window reload automatically or interactive prompt
+  const config = vscode.workspace.getConfiguration('agy');
+  const autoReload = config.get('autoReloadOnSwitch', false);
+
+  if (autoReload) {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  } else {
+    const shortName = formatUserDisplayName(event.email);
+    const action = await vscode.window.showInformationMessage(
+      `⚡ Antigravity account switched to ${shortName} (${event.email}). Reload window to restore model catalog?`,
+      'Reload Window'
+    );
+    if (action === 'Reload Window') {
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
+  }
+}
+
+/**
+ * Set up real-time file watcher on ~/.agy-switch/active_switch.json
+ * @param {vscode.ExtensionContext} [context]
+ */
+function setupSwitchWatcher(context) {
+  const switchFile = getActiveSwitchPath();
+  const switchDir = getSwitchDir();
+
+  try {
+    if (!fs.existsSync(switchDir)) {
+      fs.mkdirSync(switchDir, { recursive: true });
+    }
+  } catch {}
+
+  // Seed lastSwitchTimestamp from existing file to avoid firing on initial activation
+  try {
+    if (fs.existsSync(switchFile)) {
+      const data = JSON.parse(fs.readFileSync(switchFile, 'utf8'));
+      if (data && typeof data.timestamp === 'number') {
+        lastSwitchTimestamp = data.timestamp;
+      }
+    }
+  } catch {}
+
+  const checkEvent = async () => {
+    try {
+      if (!fs.existsSync(switchFile)) return;
+      const raw = fs.readFileSync(switchFile, 'utf8');
+      const event = JSON.parse(raw);
+      if (!event || typeof event.timestamp !== 'number') return;
+      if (event.timestamp <= lastSwitchTimestamp) return;
+
+      lastSwitchTimestamp = event.timestamp;
+      await handleExternalSwitchEvent(event);
+    } catch {
+      // transient read/parse error, ignore
+    }
+  };
+
+  try {
+    switchFileWatcher = fs.watch(switchDir, (eventType, filename) => {
+      if (!filename || filename.toLowerCase().includes('active_switch')) {
+        if (switchDebounceTimer) clearTimeout(switchDebounceTimer);
+        switchDebounceTimer = setTimeout(checkEvent, 50);
+      }
+    });
+
+    if (context && Array.isArray(context.subscriptions)) {
+      context.subscriptions.push({
+        dispose: () => {
+          if (switchFileWatcher) {
+            try { switchFileWatcher.close(); } catch {}
+            switchFileWatcher = null;
+          }
+          if (switchDebounceTimer) {
+            clearTimeout(switchDebounceTimer);
+            switchDebounceTimer = null;
+          }
+        }
+      });
+    }
+  } catch (err) {
+    console.warn('Failed to initialize active_switch file watcher:', err);
   }
 }
 
@@ -498,12 +690,16 @@ async function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('agy.switchAccount', handleSwitchAccount),
     vscode.commands.registerCommand('agy.refreshQuota', handleRefreshQuota),
+    vscode.commands.registerCommand('agy.resyncSession', handleResyncSession),
     vscode.commands.registerCommand('agy.addAccount', handleAddAccount),
     vscode.commands.registerCommand('agy.syncAccounts', async () => {
       await runAgySwitch(['sync']);
       await updateStatusBar(false);
     })
   );
+
+  // Setup real-time active_switch IPC watcher (< 100ms instant switch detection)
+  setupSwitchWatcher(context);
 
   // Initial status bar update
   await updateStatusBar(false);
@@ -533,6 +729,16 @@ function deactivate() {
     clearInterval(syncTimer);
     syncTimer = null;
   }
+  if (switchFileWatcher) {
+    try {
+      switchFileWatcher.close();
+    } catch {}
+    switchFileWatcher = null;
+  }
+  if (switchDebounceTimer) {
+    clearTimeout(switchDebounceTimer);
+    switchDebounceTimer = null;
+  }
 }
 
 module.exports = {
@@ -541,5 +747,10 @@ module.exports = {
   updateStatusBar,
   handleSwitchAccount,
   handleRefreshQuota,
-  fetchQuotas
+  handleResyncSession,
+  handleExternalSwitchEvent,
+  setupSwitchWatcher,
+  fetchQuotas,
+  getActiveSwitchPath,
+  _setActiveSwitchPathForTest
 };

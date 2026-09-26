@@ -152,7 +152,7 @@ func EvaluateGuardWithOptions(vault *Vault, opts GuardOptions) (*GuardResult, er
 				return nil, fmt.Errorf("failed to switch to best account %s: %w", best.Email, err)
 			}
 		} else {
-			runSwitch(vault, best.Email, false)
+			runSwitchWithSource(vault, best.Email, false, "guard")
 		}
 
 		return &GuardResult{

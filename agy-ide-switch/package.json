@@ -38,6 +38,11 @@
         "command": "agy.refreshQuota",
         "title": "Refresh Quota Metrics",
         "category": "Antigravity"
+      },
+      {
+        "command": "agy.resyncSession",
+        "title": "Resync IDE Session & Models",
+        "category": "Antigravity"
       }
     ],
     "configuration": {
@@ -57,6 +62,11 @@
           "type": "number",
           "default": 10,
           "description": "Quota percentage threshold (<=) to display an error color and critical quota alert."
+        },
+        "agy.autoReloadOnSwitch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically reload the Antigravity IDE window when an account switch is detected to instantly restore the model catalog without prompting."
         }
       }
     }
