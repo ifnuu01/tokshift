@@ -1,8 +1,8 @@
 {
   "name": "agy-ide-switch",
   "displayName": "Antigravity Multi-Account Switcher",
-  "description": "Native, private, zero-telemetry multi-account switcher for Antigravity IDE & CLI",
-  "version": "1.0.0",
+  "description": "Native, private, zero-telemetry multi-account switcher for Antigravity IDE & CLI with real-time quota status bar",
+  "version": "1.1.0",
   "publisher": "antigravity",
   "engines": {
     "vscode": "^1.85.0"
@@ -11,6 +11,9 @@
     "Other"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -30,7 +33,32 @@
         "command": "agy.syncAccounts",
         "title": "Sync Accounts from Vault",
         "category": "Antigravity"
+      },
+      {
+        "command": "agy.refreshQuota",
+        "title": "Refresh Quota Metrics",
+        "category": "Antigravity"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Antigravity Multi-Account Switcher",
+      "properties": {
+        "agy.pollIntervalSeconds": {
+          "type": "number",
+          "default": 10,
+          "description": "Polling interval in seconds for updating status bar quota and account state."
+        },
+        "agy.quotaWarningThreshold": {
+          "type": "number",
+          "default": 30,
+          "description": "Quota percentage threshold (<=) to display a warning color and low quota alert."
+        },
+        "agy.quotaCriticalThreshold": {
+          "type": "number",
+          "default": 10,
+          "description": "Quota percentage threshold (<=) to display an error color and critical quota alert."
+        }
+      }
+    }
   }
 }

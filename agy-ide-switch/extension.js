@@ -5,32 +5,31 @@ const os = require('os');
 const fs = require('fs');
 const http = require('http');
 
+const {
+  formatUserDisplayName,
+  getGeminiPercentage,
+  getLowestLimit,
+  formatStatusBarText,
+  getStatusBarThemeColor,
+  formatStatusTooltip,
+  loadQuotaCacheFromDisk,
+  formatQuickPickItem,
+  getBinaryPath
+} = require('./quota-helpers');
+
 let statusBarItem = null;
 let syncTimer = null;
 let currentAppliedEmail = null;
-
-/**
- * Locate the agy-switch.exe binary
- */
-function getBinaryPath() {
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const standardPath = path.join(localAppData, 'agy', 'bin', 'agy-switch.exe');
-  if (fs.existsSync(standardPath)) {
-    return standardPath;
-  }
-  const wsPath = path.join(__dirname, '..', 'agy-switch.exe');
-  if (fs.existsSync(wsPath)) {
-    return wsPath;
-  }
-  return 'agy-switch';
-}
+let lastAlertLevel = null; // null | 'warning' | 'critical'
 
 /**
  * Execute agy-switch with given arguments and return parsed JSON
+ * @param {string[]} args
+ * @returns {Promise<any>}
  */
 function runAgySwitch(args) {
   return new Promise((resolve, reject) => {
-    const bin = getBinaryPath();
+    const bin = getBinaryPath(__dirname);
     execFile(bin, args, { windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         return reject(new Error(stderr || err.message));
@@ -143,6 +142,7 @@ async function applyToIDERuntime(data) {
   notifyLanguageServer();
 
   currentAppliedEmail = data.email.toLowerCase();
+  lastAlertLevel = null; // Reset alert state on account switch
 }
 
 /**
@@ -183,22 +183,146 @@ async function notifyLanguageServer() {
   }
 }
 
+// ==================== Quota Engine & Status Bar ====================
+
 /**
- * Update the status bar and sync IDE if CLI account was changed externally
+ * Fetch quotas across all accounts from cache and CLI
+ * @param {object} [statusData]
+ * @returns {Promise<Record<string, object>>}
+ */
+async function fetchQuotas(statusData) {
+  const quotaMap = {};
+
+  // 1. Read from shared on-disk quota cache (fastest, < 1ms)
+  const diskCache = loadQuotaCacheFromDisk();
+  for (const [email, q] of Object.entries(diskCache)) {
+    if (email && q) {
+      quotaMap[email.toLowerCase()] = q;
+    }
+  }
+
+  // 2. Try querying agy-switch usage --json if available
+  try {
+    const usageRes = await runAgySwitch(['usage', '--json']);
+    if (usageRes && usageRes.status === 'ok') {
+      if (usageRes.active && usageRes.quota) {
+        quotaMap[usageRes.active.toLowerCase()] = usageRes.quota;
+      }
+      if (Array.isArray(usageRes.accounts)) {
+        for (const a of usageRes.accounts) {
+          if (a.email && a.quota) {
+            quotaMap[a.email.toLowerCase()] = a.quota;
+          }
+        }
+      }
+    }
+  } catch {
+    // Subcommand usage might not be available yet; fallback gracefully
+  }
+
+  // 3. Fallback: If active account quota is not cached yet, try guard --dry-run --json
+  if (statusData && statusData.active) {
+    const activeLower = statusData.active.toLowerCase();
+    if (!quotaMap[activeLower]) {
+      try {
+        const guardRes = await runAgySwitch(['guard', '--dry-run', '--json']);
+        if (guardRes && (guardRes.status === 'ok' || guardRes.action) && typeof guardRes.current_lowest_limit === 'number') {
+          quotaMap[activeLower] = {
+            email: statusData.active,
+            gemini_5h: guardRes.current_lowest_limit,
+            lowest_limit: guardRes.current_lowest_limit,
+            last_checked: new Date().toISOString()
+          };
+        }
+      } catch {
+        // Non-fatal fallback error
+      }
+    }
+  }
+
+  return quotaMap;
+}
+
+/**
+ * Check quota limit against thresholds and alert user if breached without spamming
+ * @param {string} email
+ * @param {object|null} quota
+ */
+function checkAndTriggerQuotaAlert(email, quota) {
+  if (!email || !quota) return;
+
+  const lowest = getLowestLimit(quota);
+  if (lowest === null || lowest === undefined || isNaN(lowest)) return;
+
+  const config = vscode.workspace.getConfiguration('agy');
+  const criticalThreshold = config.get('quotaCriticalThreshold', 10);
+  const warningThreshold = config.get('quotaWarningThreshold', 30);
+  const shortName = formatUserDisplayName(email);
+
+  if (lowest <= criticalThreshold) {
+    if (lastAlertLevel !== 'critical') {
+      lastAlertLevel = 'critical';
+      vscode.window.showErrorMessage(
+        `⚠️ Antigravity Quota Critical: Account '${shortName}' quota is at ${lowest.toFixed(1)}%! Click status bar to switch accounts.`,
+        'Switch Account'
+      ).then(action => {
+        if (action === 'Switch Account') {
+          vscode.commands.executeCommand('agy.switchAccount');
+        }
+      });
+    }
+  } else if (lowest <= warningThreshold) {
+    if (lastAlertLevel !== 'warning' && lastAlertLevel !== 'critical') {
+      lastAlertLevel = 'warning';
+      vscode.window.showWarningMessage(
+        `⚡ Antigravity Quota Low: Account '${shortName}' quota is at ${lowest.toFixed(1)}%.`,
+        'Switch Account'
+      ).then(action => {
+        if (action === 'Switch Account') {
+          vscode.commands.executeCommand('agy.switchAccount');
+        }
+      });
+    }
+  } else {
+    // Quota is healthy (> warning threshold), clear alert state
+    lastAlertLevel = null;
+  }
+}
+
+/**
+ * Update the status bar item text, color, and tooltip with live quota metrics
+ * @param {boolean} autoSyncIDE
  */
 async function updateStatusBar(autoSyncIDE = false) {
   if (!statusBarItem) return;
-  try {
-    const data = await runAgySwitch(['status', '--json']);
-    if (data && data.active) {
-      statusBarItem.text = `$(zap) agy: ${data.active}`;
-      statusBarItem.tooltip = `Antigravity Multi-Account Switcher (IDE & CLI)\nActive Account: ${data.active}\nClick to switch account`;
-      statusBarItem.color = new vscode.ThemeColor('statusBarItem.prominentForeground');
 
-      // Auto sync IDE runtime if CLI switched externally
-      if (autoSyncIDE && currentAppliedEmail && data.active.toLowerCase() !== currentAppliedEmail) {
+  try {
+    const statusData = await runAgySwitch(['status', '--json']);
+
+    if (statusData && statusData.active) {
+      const activeEmail = statusData.active;
+      const quotaMap = await fetchQuotas(statusData);
+      const activeQuota = quotaMap[activeEmail.toLowerCase()] || quotaMap[activeEmail] || null;
+
+      // 1. Update text: $(zap) agy: user1 (Gemini: 52%)
+      statusBarItem.text = formatStatusBarText(activeEmail, activeQuota);
+
+      // 2. Update color: Red if <= 10%, Yellow if <= 30%, Default prominent otherwise
+      const lowestLimit = getLowestLimit(activeQuota);
+      const colorThemeKey = getStatusBarThemeColor(lowestLimit);
+      statusBarItem.color = new vscode.ThemeColor(colorThemeKey);
+
+      // 3. Update rich multi-line tooltip
+      statusBarItem.tooltip = formatStatusTooltip(activeEmail, activeQuota);
+      statusBarItem.show();
+
+      // 4. Alert user if limit falls below threshold
+      checkAndTriggerQuotaAlert(activeEmail, activeQuota);
+
+      // 5. Auto sync IDE runtime if CLI account changed externally in terminal or Orca pane
+      if (autoSyncIDE && currentAppliedEmail && activeEmail.toLowerCase() !== currentAppliedEmail) {
         try {
-          const switchRes = await runAgySwitch(['switch', data.active, '--json']);
+          const switchRes = await runAgySwitch(['switch', activeEmail, '--json']);
           if (switchRes && switchRes.status === 'ok') {
             await applyToIDERuntime(switchRes);
           }
@@ -208,19 +332,22 @@ async function updateStatusBar(autoSyncIDE = false) {
       }
     } else {
       statusBarItem.text = `$(zap) agy: (none)`;
-      statusBarItem.tooltip = `Antigravity Multi-Account Switcher\nNo account detected\nClick to select or add account`;
+      statusBarItem.tooltip = formatStatusTooltip(null, null);
       statusBarItem.color = new vscode.ThemeColor('statusBarItem.warningForeground');
+      statusBarItem.show();
     }
-    statusBarItem.show();
   } catch (err) {
     statusBarItem.text = `$(zap) agy: (offline)`;
     statusBarItem.tooltip = `Antigravity Switcher: ${err.message}`;
+    statusBarItem.color = new vscode.ThemeColor('statusBarItem.warningForeground');
     statusBarItem.show();
   }
 }
 
+// ==================== QuickPick Menu & User Actions ====================
+
 /**
- * Show QuickPick menu for switching accounts
+ * Show QuickPick menu for switching accounts with live quota percentages
  */
 async function handleSwitchAccount() {
   let statusData;
@@ -231,38 +358,51 @@ async function handleSwitchAccount() {
     return;
   }
 
+  // Fetch quotas for all vault accounts
+  const quotaMap = await fetchQuotas(statusData);
+
   const items = [];
   const accounts = statusData.accounts || [];
   const activeEmail = statusData.active || '';
 
-  // Accounts list
+  // Accounts list with live quota percentage in description
   for (const acc of accounts) {
-    const isActive = acc.email.toLowerCase() === activeEmail.toLowerCase();
-    items.push({
-      label: isActive ? `$(check) ${acc.email}` : `$(account) ${acc.email}`,
-      description: isActive ? 'Active (IDE & CLI)' : `(${acc.source || 'vault'})`,
-      email: acc.email,
-      isActive
-    });
+    const isActive = acc.email && activeEmail && acc.email.toLowerCase() === activeEmail.toLowerCase();
+    const quota = acc.email ? (quotaMap[acc.email.toLowerCase()] || quotaMap[acc.email] || null) : null;
+    items.push(formatQuickPickItem(acc, isActive, quota));
   }
 
-  // Action separators and actions
+  // Action separators and commands
   items.push({ kind: vscode.QuickPickItemKind.Separator });
   items.push({
+    label: '$(refresh) Refresh Quota Metrics',
+    description: 'Query live quota buckets for active account',
+    action: 'refresh_quota'
+  });
+  items.push({
     label: '$(add) Add New Google Account...',
+    description: 'Launch Google OAuth in browser',
     action: 'add'
   });
   items.push({
     label: '$(sync) Sync Accounts with Antigravity IDE Storage',
+    description: 'Import accounts from state.vscdb',
     action: 'sync'
   });
 
   const selected = await vscode.window.showQuickPick(items, {
     placeHolder: 'Select an Antigravity account to activate (IDE & CLI)',
-    title: '⚡ Antigravity Multi-Account Switcher'
+    title: '⚡ Antigravity Multi-Account Switcher & Quota Monitor',
+    matchOnDescription: true,
+    matchOnDetail: true
   });
 
   if (!selected) return;
+
+  if (selected.action === 'refresh_quota') {
+    await handleRefreshQuota();
+    return;
+  }
 
   if (selected.action === 'add') {
     handleAddAccount();
@@ -299,7 +439,7 @@ async function handleSwitchAccount() {
         // Apply to IDE internal runtime (USS & Language Server)
         await applyToIDERuntime(switchRes);
 
-        // Update status bar
+        // Update status bar with fresh account and quota
         await updateStatusBar(false);
 
         vscode.window.showInformationMessage(`✓ Switched Antigravity account to: ${selected.email} (IDE & CLI synced)`);
@@ -308,6 +448,27 @@ async function handleSwitchAccount() {
       }
     });
   }
+}
+
+/**
+ * Handle manual quota refresh
+ */
+async function handleRefreshQuota() {
+  await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification,
+    title: 'Refreshing Antigravity quota metrics...'
+  }, async () => {
+    try {
+      // Trigger guard dry-run to refresh active account quota and update quota_cache.json
+      await runAgySwitch(['guard', '--dry-run', '--json']);
+      await updateStatusBar(false);
+      vscode.window.showInformationMessage('✓ Antigravity quota metrics updated.');
+    } catch (e) {
+      // Still update status bar with existing cache
+      await updateStatusBar(false);
+      vscode.window.showWarningMessage(`Quota refresh completed with warning: ${e.message}`);
+    }
+  });
 }
 
 /**
@@ -321,18 +482,22 @@ function handleAddAccount() {
   terminal.sendText('agy-switch add');
 }
 
+// ==================== Lifecycle Hooks ====================
+
 /**
  * Extension activation entry point
+ * @param {vscode.ExtensionContext} context
  */
 async function activate(context) {
-  // Create status bar item
+  // Create status bar item in bottom right
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'agy.switchAccount';
   context.subscriptions.push(statusBarItem);
 
-  // Register commands
+  // Register extension commands
   context.subscriptions.push(
     vscode.commands.registerCommand('agy.switchAccount', handleSwitchAccount),
+    vscode.commands.registerCommand('agy.refreshQuota', handleRefreshQuota),
     vscode.commands.registerCommand('agy.addAccount', handleAddAccount),
     vscode.commands.registerCommand('agy.syncAccounts', async () => {
       await runAgySwitch(['sync']);
@@ -351,10 +516,13 @@ async function activate(context) {
     }
   } catch {}
 
-  // Periodic poll every 10 seconds to keep status bar and IDE synchronized if switched from terminal
+  // Periodic poll every N seconds (default 10s) to keep status bar quota and IDE synchronized
+  const config = vscode.workspace.getConfiguration('agy');
+  const pollIntervalSeconds = Math.max(3, config.get('pollIntervalSeconds', 10));
+
   syncTimer = setInterval(() => {
     updateStatusBar(true);
-  }, 10000);
+  }, pollIntervalSeconds * 1000);
 }
 
 /**
@@ -369,5 +537,9 @@ function deactivate() {
 
 module.exports = {
   activate,
-  deactivate
+  deactivate,
+  updateStatusBar,
+  handleSwitchAccount,
+  handleRefreshQuota,
+  fetchQuotas
 };

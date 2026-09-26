@@ -1,20 +1,29 @@
 # agy-ide-switch ⚡
 
-**Native, Private, Zero-Telemetry Multi-Account Switcher for Antigravity IDE & CLI**
+**Native, Private, Zero-Telemetry Multi-Account Switcher for Antigravity IDE & CLI with Real-Time Quota Monitor**
 
-An official self-hosted extension for switching Google accounts on Antigravity IDE and Antigravity CLI (`agy`) simultaneously with a single click.
+An official extension for switching Google accounts on Antigravity IDE and Antigravity CLI (`agy`) simultaneously with a single click, featuring real-time status bar quota monitoring.
 
 ---
 
 ## 🌟 Key Features
 
 - ⚡ **Unified Switching**: When you switch an account in the IDE status bar, both the **IDE GUI (Chat & Completions)** and the **CLI (`agy.exe` & Orca Panes)** switch instantly!
+- 📊 **Real-Time Status Bar Quota Widget**:
+  - Displays current active account and Gemini quota: `$(zap) agy: user1 (Gemini: 52%)`.
+  - **Dynamic Theme Coloring**:
+    - 🔴 **Red** (`statusBarItem.errorForeground`): Quota $\le 10\%$ (Critical alert).
+    - 🟡 **Yellow** (`statusBarItem.warningForeground`): Quota $\le 30\%$ (Warning alert).
+    - ⚪ **Prominent Foreground**: Quota $> 30\%$ (Healthy).
+  - Detailed multi-line hover tooltip showing 5-hour limit, weekly limit, Claude/GPT limit, lowest active quota limit, and last updated timestamp.
+- 🎯 **QuickPick Quota Integration**:
+  - Displays live quota percentages directly next to each account item in the QuickPick menu (`Ctrl+Shift+P` -> `Switch Account`).
+  - Lists granular bucket breakdown in item detail.
+  - Action to trigger on-demand quota refresh (`Refresh Quota Metrics`).
 - 🔒 **100% Private & Zero Telemetry**:
-  - No tracking, no model pricing analytics, no third-party network requests.
+  - No tracking, no external network requests.
   - All token management is handled locally via the native Go engine `agy-switch` and Windows DPAPI encryption.
-- 📱 **Status Bar Widget**: Shows active account in the bottom-right status bar (`⚡ agy: user@gmail.com`).
-- 🎯 **QuickPick Integration**: Press `Ctrl+Shift+P` -> `Switch Account` to view and switch accounts.
-- 🔄 **Auto-Sync**: Automatically picks up changes made via CLI terminal (`agy-switch 1`).
+- 🔄 **Auto-Sync**: Automatically picks up changes made via CLI terminal (`agy-switch 1` or background auto-switch guard).
 
 ---
 
@@ -24,7 +33,7 @@ An official self-hosted extension for switching Google accounts on Antigravity I
 [ IDE Status Bar / QuickPick ]
               │
               ▼
-    agy-switch.exe (Go)
+   agy-switch.exe / quota_cache.json
               │
    ┌──────────┴──────────┐
    ▼                     ▼
@@ -32,6 +41,19 @@ Windows Credential    Antigravity IDE
 Manager (CLI / Orca)  Runtime (USS & LS)
 ```
 
-1. Calls native `agy-switch.exe` to decrypt DPAPI vault, refresh tokens if expired, and write to Windows Credential Manager (`gemini:antigravity`).
-2. Applies fresh tokens to Antigravity's internal `antigravityUnifiedStateSync` API and triggers `antigravity.handleAuthRefresh`.
-3. Language Server and Chat editor switch instantly without needing window reload.
+1. Status bar reads cached quota metrics from `%USERPROFILE%\.gemini\antigravity-cli\quota_cache.json` or native `agy-switch` CLI.
+2. Updates status bar text, color, and tooltip every polling interval (default 10s).
+3. Alerts the user if quota drops below warning ($\le 30\%$) or critical ($\le 10\%$) threshold.
+4. When selecting an account, calls native `agy-switch.exe` to update Windows Credential Manager and applies fresh tokens to Antigravity IDE internal runtime (USS & Language Server) without restarting.
+
+---
+
+## 🧪 Testing
+
+Run automated unit and integration tests:
+
+```bash
+npm test
+# or
+node --test test/*.test.js
+```
