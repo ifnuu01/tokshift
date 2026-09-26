@@ -96,6 +96,20 @@ func GetTerminalWidth() int {
 	return 100 // Default fallback width
 }
 
+// GetTerminalHeight retrieves the current terminal row height
+func GetTerminalHeight() int {
+	stdout := syscall.Handle(syscall.Stdout)
+	var csbi consoleScreenBufferInfo
+	r1, _, _ := procGetCSBufferInfo.Call(uintptr(stdout), uintptr(unsafe.Pointer(&csbi)))
+	if r1 != 0 {
+		h := int(csbi.Window.Bottom - csbi.Window.Top + 1)
+		if h >= 10 {
+			return h
+		}
+	}
+	return 25 // Default fallback height
+}
+
 // ReadKeypress blocks until a single keystroke is detected on Windows console
 func ReadKeypress() (KeyAction, int) {
 	r1, _, _ := procGetch.Call()
@@ -416,19 +430,28 @@ func formatResetCountdown(detail ModelQuotaDetail) string {
 	return fmt.Sprintf("%s(Active)%s", ColorDim, ColorReset)
 }
 
-// TUIRenderOptions provides extra rendering options such as async fetching spinner state
+// TUIRenderOptions provides extra rendering options such as async fetching spinner state and terminal dimensions
 type TUIRenderOptions struct {
 	Fetching     map[string]bool
 	SpinnerFrame int
+	TermHeight   int
 }
 
 // RenderTUIDashboard renders responsive dashboard directly to stdout
 func RenderTUIDashboard(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, opts ...TUIRenderOptions) {
 	termWidth := GetTerminalWidth()
+	termHeight := GetTerminalHeight()
+	var opt TUIRenderOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.TermHeight <= 0 {
+		opt.TermHeight = termHeight
+	}
 	var sb strings.Builder
-	sb.WriteString("\033[H" )
-	RenderTUIDashboardToWriter(&sb, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opts...)
-	sb.WriteString("\033[J" )
+	sb.WriteString("\033[H")
+	RenderTUIDashboardToWriter(&sb, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opt)
+	sb.WriteString("\033[J")
 	os.Stdout.WriteString(sb.String())
 }
 
@@ -437,6 +460,13 @@ func RenderTUIDashboardString(vault *Vault, activeEmail string, focusedIdx int, 
 	var sb strings.Builder
 	RenderTUIDashboardToWriter(&sb, vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, opts...)
 	return sb.String()
+}
+
+// RenderTUIDashboardWithHeightString renders dashboard with specific width and height for tests
+func RenderTUIDashboardWithHeightString(vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, termHeight int) string {
+	return RenderTUIDashboardString(vault, activeEmail, focusedIdx, quotas, bannerMsg, termWidth, TUIRenderOptions{
+		TermHeight: termHeight,
+	})
 }
 
 // RenderTUIDashboardWithSpinnerString renders dashboard with spinner state to string for unit tests
@@ -449,8 +479,8 @@ func RenderTUIDashboardWithSpinnerString(vault *Vault, activeEmail string, focus
 
 // RenderTUIDashboardToWriter outputs modern responsive dashboard to any io.Writer
 func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, opts ...TUIRenderOptions) {
-	if termWidth < 50 {
-		termWidth = 50
+	if termWidth < 40 {
+		termWidth = 40
 	}
 	if termWidth > 125 {
 		termWidth = 125
@@ -458,9 +488,17 @@ func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, f
 
 	var fetching map[string]bool
 	spinnerFrame := 0
+	termHeight := 25
 	if len(opts) > 0 {
 		fetching = opts[0].Fetching
 		spinnerFrame = opts[0].SpinnerFrame
+		if opts[0].TermHeight > 0 {
+			termHeight = opts[0].TermHeight
+		} else {
+			termHeight = GetTerminalHeight()
+		}
+	} else {
+		termHeight = GetTerminalHeight()
 	}
 
 	// Status flags
@@ -475,31 +513,49 @@ func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, f
 		activeDisp = "None"
 	}
 
-	// Check if terminal is narrow (< 80 columns) -> switch to Stacked View
-	if termWidth < 80 {
-		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame)
+	// 3-Tier Responsive Breakpoints:
+	// 1) < 60 col: Ultra-compact mode (no inspector pane, single column list only)
+	// 2) 60-79 col: Stacked mode (accounts list above inspector)
+	// 3) >= 80 col: Split mode (side-by-side layout)
+	if termWidth < 60 {
+		renderUltraCompactView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame, termHeight)
+	} else if termWidth < 80 {
+		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame, termHeight)
 	} else {
-		renderSplitView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame)
+		renderSplitView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame, termHeight)
 	}
 }
 
-// renderSplitView renders side-by-side Accounts List and Inspector panes
-func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) {
+// renderSplitView renders side-by-side Accounts List and Inspector panes (termWidth >= 80)
+func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int, termHeight int) {
+	// If vertical height is severely limited (< 15 rows), hide inspector completely and show accounts list only
+	if termHeight < 15 {
+		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame, termHeight)
+		return
+	}
+
 	boxWidth := termWidth
 	innerBoxWidth := boxWidth - 2
 
 	// Header Box
 	fmt.Fprintf(w, "%s┌%s┐%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
 	headerTitle := " ✦ AGY-SWITCH v2.0 · MULTI-ACCOUNT CONTROLLER ✦ "
+	if len(headerTitle) > innerBoxWidth {
+		headerTitle = headerTitle[:innerBoxWidth]
+	}
 	leftPad := (innerBoxWidth - len(headerTitle)) / 2
 	if leftPad < 0 {
 		leftPad = 0
+	}
+	rightPad := innerBoxWidth - leftPad - len(headerTitle)
+	if rightPad < 0 {
+		rightPad = 0
 	}
 	fmt.Fprintf(w, "%s│%s%s%s%s%s│%s\n",
 		ColorBoldCyan,
 		strings.Repeat(" ", leftPad),
 		ColorBoldGreen, headerTitle, ColorReset,
-		strings.Repeat(" ", innerBoxWidth-leftPad-len(headerTitle)),
+		strings.Repeat(" ", rightPad),
 		ColorBoldCyan)
 
 	infoLine := fmt.Sprintf(" ACTIVE: %s  •  AUTOSWITCH: ON (<10%%)  •  %s", activeDisp, daemonTag)
@@ -551,14 +607,19 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 		}
 	}
 
-	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, rightWidth, focusedFetching, spinnerFrame)
+	compactInspector := termHeight < 20
+	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, rightWidth, focusedFetching, spinnerFrame, compactInspector)
 
 	totalRows := len(vault.Accounts)
 	if len(inspectorLines) > totalRows {
 		totalRows = len(inspectorLines)
 	}
-	if totalRows < 8 {
-		totalRows = 8
+	minRows := 8
+	if termHeight < 20 {
+		minRows = 3
+	}
+	if totalRows < minRows {
+		totalRows = minRows
 	}
 
 	for r := 0; r < totalRows; r++ {
@@ -588,10 +649,10 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 			}
 			sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
 
-			// Progress bar quota terpadu: [████████░░] 78.5%
-			quotaStr := fmt.Sprintf("%s[░░░░░░░░░░] --.-%%%s", ColorDim, ColorReset)
+			// Adaptive quota bar: 8 blocks in wide split mode
+			quotaStr := fmt.Sprintf("%s[░░░░░░░░]  --.-%%%s", ColorDim, ColorReset)
 			if quotas != nil && quotas[acc.Email] != nil {
-				quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 10, true)
+				quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 8, true)
 			}
 
 			// Calculate space for email
@@ -619,7 +680,7 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 
 			paddedEmail := PadRight(emailDisp, emailMax)
 
-			leftCell = fmt.Sprintf(" %s%s%s %s%d.%s %s %s %-10s %s",
+			leftCell = fmt.Sprintf(" %s%s%s %s%d.%s %s %s %-8s %s",
 				pointerColor, pointer, ColorReset,
 				ColorBold, r+1, ColorReset,
 				bullet,
@@ -659,6 +720,9 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 
 	// Navigation Legend
 	navLegend := " [↑/↓] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [s] Sync  [a] Add  [w] Watcher  [q] Quit "
+	if innerBoxWidth < 95 {
+		navLegend = " [↑/↓] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit "
+	}
 	fmt.Fprintf(w, "%s│%s%s%s│%s\n",
 		ColorBoldCyan,
 		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan,
@@ -666,22 +730,29 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 	fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
 }
 
-// renderStackedView renders single-column stacked view when terminal width < 80
-func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) {
+// renderStackedView renders single-column stacked view when terminal width is 60-79 columns
+func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int, termHeight int) {
 	innerBoxWidth := termWidth - 2
 
 	// Header Box
 	fmt.Fprintf(w, "%s┌%s┐%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
 	headerTitle := " ✦ AGY-SWITCH v2.0 · MULTI-ACCOUNT ✦ "
+	if len(headerTitle) > innerBoxWidth {
+		headerTitle = headerTitle[:innerBoxWidth]
+	}
 	leftPad := (innerBoxWidth - len(headerTitle)) / 2
 	if leftPad < 0 {
 		leftPad = 0
+	}
+	rightPad := innerBoxWidth - leftPad - len(headerTitle)
+	if rightPad < 0 {
+		rightPad = 0
 	}
 	fmt.Fprintf(w, "%s│%s%s%s%s%s│%s\n",
 		ColorBoldCyan,
 		strings.Repeat(" ", leftPad),
 		ColorBoldGreen, headerTitle, ColorReset,
-		strings.Repeat(" ", innerBoxWidth-leftPad-len(headerTitle)),
+		strings.Repeat(" ", rightPad),
 		ColorBoldCyan)
 
 	infoLine := fmt.Sprintf(" ACTIVE: %s  •  %s", activeDisp, daemonTag)
@@ -697,6 +768,9 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 
 	// Section 1: Accounts List
 	accountsTitle := fmt.Sprintf("  ACCOUNTS (%d) [↑/↓ to focus, ENTER to switch]", len(vault.Accounts))
+	if innerBoxWidth < 68 {
+		accountsTitle = fmt.Sprintf("  ACCOUNTS (%d) [↑/↓ focus, ↵ switch]", len(vault.Accounts))
+	}
 	fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(accountsTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
 	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
 
@@ -723,11 +797,13 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		}
 		sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
 
-		quotaStr := fmt.Sprintf("%s[░░░░░░░░░░] --.-%%%s", ColorDim, ColorReset)
+		// Adaptive quota bar: 4 blocks in narrow stacked mode
+		quotaStr := fmt.Sprintf("%s[░░░░]  --.-%%%s", ColorDim, ColorReset)
 		if quotas != nil && quotas[acc.Email] != nil {
-			quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 8, true)
+			quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 4, true)
 		}
 
+		// Fixed width: prefix(8) + space(1) + sourceTag(10) + space(1) + quotaStr(13) = 33
 		emailMax := innerBoxWidth - 34
 		if emailMax < 10 {
 			emailMax = 10
@@ -763,30 +839,33 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(row, innerBoxWidth), ColorBoldCyan)
 	}
 
-	// Section 2: Inspector Pane
-	focusedEmail := ""
-	var focusedAcc *Account
-	var focusedQuota *AccountQuota
-	focusedFetching := false
-	if focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
-		focusedAcc = &vault.Accounts[focusedIdx]
-		focusedEmail = focusedAcc.Email
-		if quotas != nil {
-			focusedQuota = quotas[focusedAcc.Email]
+	// Section 2: Inspector Pane (hidden if termHeight < 15)
+	if termHeight >= 15 {
+		focusedEmail := ""
+		var focusedAcc *Account
+		var focusedQuota *AccountQuota
+		focusedFetching := false
+		if focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
+			focusedAcc = &vault.Accounts[focusedIdx]
+			focusedEmail = focusedAcc.Email
+			if quotas != nil {
+				focusedQuota = quotas[focusedAcc.Email]
+			}
+			if fetching != nil {
+				focusedFetching = fetching[strings.ToLower(focusedAcc.Email)] || fetching[focusedAcc.Email]
+			}
 		}
-		if fetching != nil {
-			focusedFetching = fetching[strings.ToLower(focusedAcc.Email)] || fetching[focusedAcc.Email]
+
+		fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+		inspectorTitle := fmt.Sprintf("  INSPECTOR: %s", focusedEmail)
+		fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(inspectorTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
+		fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+
+		compactInspector := termHeight < 20
+		inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, innerBoxWidth, focusedFetching, spinnerFrame, compactInspector)
+		for _, l := range inspectorLines {
+			fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(l, innerBoxWidth), ColorBoldCyan)
 		}
-	}
-
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
-	inspectorTitle := fmt.Sprintf("  INSPECTOR: %s", focusedEmail)
-	fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(inspectorTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
-
-	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, innerBoxWidth, focusedFetching, spinnerFrame)
-	for _, l := range inspectorLines {
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(l, innerBoxWidth), ColorBoldCyan)
 	}
 
 	// Footer & Legend
@@ -801,7 +880,167 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(" "+bannerMsg, innerBoxWidth), ColorBoldCyan)
 	}
 
-	navLegend := " [↑/↓] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit "
+	navLegend := " [↑/↓] Move  [ENTER] Switch  [b] Best  [r] Quota  [q] Quit "
+	if innerBoxWidth >= 70 {
+		navLegend = " [↑/↓] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit "
+	}
+	fmt.Fprintf(w, "%s│%s%s%s│%s\n",
+		ColorBoldCyan,
+		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan,
+		ColorReset)
+	fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+}
+
+// renderUltraCompactView renders minimal single-column view when terminal width < 60 (< 60 col)
+// No inspector pane, aggressive email truncation, adaptive quota bar (4 blocks)
+func renderUltraCompactView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int, termHeight int) {
+	innerBoxWidth := termWidth - 2
+	if innerBoxWidth < 38 {
+		innerBoxWidth = 38
+	}
+
+	// Header Box
+	fmt.Fprintf(w, "%s┌%s┐%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	headerTitle := " ✦ AGY-SWITCH v2.0 ✦ "
+	if innerBoxWidth < 45 {
+		headerTitle = " ✦ AGY-SWITCH ✦ "
+	}
+	if len(headerTitle) > innerBoxWidth {
+		headerTitle = headerTitle[:innerBoxWidth]
+	}
+	leftPad := (innerBoxWidth - len(headerTitle)) / 2
+	if leftPad < 0 {
+		leftPad = 0
+	}
+	rightPad := innerBoxWidth - leftPad - len(headerTitle)
+	if rightPad < 0 {
+		rightPad = 0
+	}
+	fmt.Fprintf(w, "%s│%s%s%s%s%s│%s\n",
+		ColorBoldCyan,
+		strings.Repeat(" ", leftPad),
+		ColorBoldGreen, headerTitle, ColorReset,
+		strings.Repeat(" ", rightPad),
+		ColorBoldCyan)
+
+	// Info Line
+	infoLine := fmt.Sprintf(" ACT: %s • %s", activeDisp, daemonTag)
+	if innerBoxWidth < 45 {
+		infoLine = fmt.Sprintf(" %s • %s", activeDisp, daemonTag)
+	}
+	fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(infoLine, innerBoxWidth), ColorBoldCyan)
+	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+
+	if vault == nil || len(vault.Accounts) == 0 {
+		emptyMsg := " (No accounts. Press 's' or 'a')"
+		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(emptyMsg, innerBoxWidth), ColorBoldCyan)
+		fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+		return
+	}
+
+	// Section 1: Accounts List (No inspector pane in ultra-compact mode)
+	accountsTitle := fmt.Sprintf("  ACCOUNTS (%d)", len(vault.Accounts))
+	fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(accountsTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
+	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+
+	showSource := innerBoxWidth >= 52
+
+	for r, acc := range vault.Accounts {
+		isActive := strings.EqualFold(acc.Email, activeDisp)
+		isFocused := r == focusedIdx
+		isFetching := fetching != nil && (fetching[strings.ToLower(acc.Email)] || fetching[acc.Email])
+
+		pointer := " "
+		pointerColor := ""
+		if isFocused {
+			pointer = ">"
+			pointerColor = ColorBoldCyan
+		}
+
+		bullet := fmt.Sprintf("%s⚪%s", ColorGray, ColorReset)
+		if isActive {
+			bullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
+		}
+
+		// Adaptive quota bar: 4 blocks in ultra-compact mode
+		quotaStr := fmt.Sprintf("%s[░░░░]  --.-%%%s", ColorDim, ColorReset)
+		if quotas != nil && quotas[acc.Email] != nil {
+			quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 4, true)
+		}
+
+		fixedWidth := 23
+		if showSource {
+			fixedWidth = 32
+		}
+		emailMax := innerBoxWidth - fixedWidth
+		if emailMax < 10 {
+			emailMax = 10
+		}
+
+		emailDisp := acc.Email
+		if isFetching {
+			spinRune := GetSpinnerRune(spinnerFrame)
+			spinStr := fmt.Sprintf("%s%c%s", ColorBoldCyan, spinRune, ColorReset)
+			maxText := emailMax - 2
+			if maxText < 6 {
+				maxText = 6
+			}
+			if len(emailDisp) > maxText {
+				emailDisp = emailDisp[:maxText-3] + "..."
+			}
+			emailDisp = fmt.Sprintf("%s %s", emailDisp, spinStr)
+		} else {
+			if len(emailDisp) > emailMax {
+				emailDisp = emailDisp[:emailMax-3] + "..."
+			}
+		}
+
+		paddedEmail := PadRight(emailDisp, emailMax)
+
+		var row string
+		if showSource {
+			sourceLabel := "oauth"
+			if acc.Source == "ide" {
+				sourceLabel = "ide"
+			}
+			sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
+			row = fmt.Sprintf(" %s%s%s %s%d.%s %s %s %-7s %s",
+				pointerColor, pointer, ColorReset,
+				ColorBold, r+1, ColorReset,
+				bullet,
+				paddedEmail,
+				sourceTag,
+				quotaStr)
+		} else {
+			row = fmt.Sprintf(" %s%s%s %s%d.%s %s %s %s",
+				pointerColor, pointer, ColorReset,
+				ColorBold, r+1, ColorReset,
+				bullet,
+				paddedEmail,
+				quotaStr)
+		}
+
+		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(row, innerBoxWidth), ColorBoldCyan)
+	}
+
+	// Bottom Box
+	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+
+	// Critical quota warning
+	if quotas != nil && quotas[activeDisp] != nil && IsQuotaCritical(quotas[activeDisp], DefaultCriticalQuotaThreshold) {
+		critMsg := fmt.Sprintf(" ⚠️ Quota %.1f%%! Press [b]", quotas[activeDisp].LowestLimit)
+		fmt.Fprintf(w, "%s│%s%s%s│%s\n", ColorBoldCyan, ColorBoldRed, PadRight(critMsg, innerBoxWidth), ColorBoldCyan, ColorReset)
+	}
+
+	if bannerMsg != "" {
+		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(" "+bannerMsg, innerBoxWidth), ColorBoldCyan)
+	}
+
+	// Abbreviated Legend for narrow width
+	navLegend := " [↑/↓] Sel  [↵] Switch  [b] Best  [q] Quit "
+	if innerBoxWidth < 44 {
+		navLegend = " [↑/↓] Sel  [↵] Switch  [q] Quit "
+	}
 	fmt.Fprintf(w, "%s│%s%s%s│%s\n",
 		ColorBoldCyan,
 		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan,
@@ -819,6 +1058,7 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 
 	fetching := false
 	spinnerFrame := 0
+	compact := false
 	if len(fetchingAndFrame) > 0 {
 		if f, ok := fetchingAndFrame[0].(bool); ok {
 			fetching = f
@@ -829,7 +1069,49 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 			spinnerFrame = sf
 		}
 	}
+	if len(fetchingAndFrame) > 2 {
+		if c, ok := fetchingAndFrame[2].(bool); ok {
+			compact = c
+		}
+	}
 
+	barWidth := 8
+	if width < 35 {
+		barWidth = 4
+	}
+
+	if compact {
+		// Compact inspector mode (terminal height < 20): show only top 3 quota lines
+		if quota == nil {
+			if fetching {
+				spinRune := GetSpinnerRune(spinnerFrame)
+				lines = append(lines, fmt.Sprintf("  %s⏳ Fetching quota... %c%s", ColorCyan, spinRune, ColorReset))
+			} else {
+				lines = append(lines, fmt.Sprintf("  %s⏳ Quota not cached. Press 'r'%s", ColorDim, ColorReset))
+			}
+			return lines
+		}
+
+		g5hDetail := getModelQuotaDetail(quota, "gemini", "5h")
+		g5hBar := buildMiniBar(g5hDetail.Percentage, barWidth)
+		gWkDetail := getModelQuotaDetail(quota, "gemini", "weekly")
+		gWkBar := buildMiniBar(gWkDetail.Percentage, barWidth)
+		c5hDetail := getModelQuotaDetail(quota, "claude_gpt", "5h")
+		c5hBar := buildMiniBar(c5hDetail.Percentage, barWidth)
+
+		if width < 35 {
+			lines = append(lines, fmt.Sprintf("  Gem 5h:    %s %5.1f%%", g5hBar, g5hDetail.Percentage))
+			lines = append(lines, fmt.Sprintf("  Gem Wk:    %s %5.1f%%", gWkBar, gWkDetail.Percentage))
+			lines = append(lines, fmt.Sprintf("  Claude 5h: %s %5.1f%%", c5hBar, c5hDetail.Percentage))
+		} else {
+			lines = append(lines, fmt.Sprintf("  Gemini 5-Hour:   %s %5.1f%% %s", g5hBar, g5hDetail.Percentage, formatResetCountdown(g5hDetail)))
+			lines = append(lines, fmt.Sprintf("  Gemini Weekly:   %s %5.1f%% %s", gWkBar, gWkDetail.Percentage, formatResetCountdown(gWkDetail)))
+			lines = append(lines, fmt.Sprintf("  Claude & GPT 5h: %s %5.1f%% %s", c5hBar, c5hDetail.Percentage, formatResetCountdown(c5hDetail)))
+		}
+		return lines
+	}
+
+	// Full inspector mode:
 	// Line 1: Source & Token Health
 	sourceTag := fmt.Sprintf("[%s]", acc.Source)
 	status, remaining := CheckAccountTokenHealth(acc)
@@ -852,21 +1134,33 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 
 	// Line 3: Gemini 5-Hour Limit + Progress bar + Reset countdown
 	g5hDetail := getModelQuotaDetail(quota, "gemini", "5h")
-	g5hBar := buildMiniBar(g5hDetail.Percentage)
+	g5hBar := buildMiniBar(g5hDetail.Percentage, barWidth)
 	g5hCountdown := formatResetCountdown(g5hDetail)
-	lines = append(lines, fmt.Sprintf("  Gemini 5-Hour:   %s %5.1f%% %s", g5hBar, g5hDetail.Percentage, g5hCountdown))
+	if width < 35 {
+		lines = append(lines, fmt.Sprintf("  Gem 5h:    %s %5.1f%%", g5hBar, g5hDetail.Percentage))
+	} else {
+		lines = append(lines, fmt.Sprintf("  Gemini 5-Hour:   %s %5.1f%% %s", g5hBar, g5hDetail.Percentage, g5hCountdown))
+	}
 
 	// Line 4: Gemini Weekly Limit + Progress bar + Reset countdown
 	gWkDetail := getModelQuotaDetail(quota, "gemini", "weekly")
-	gWkBar := buildMiniBar(gWkDetail.Percentage)
+	gWkBar := buildMiniBar(gWkDetail.Percentage, barWidth)
 	gWkCountdown := formatResetCountdown(gWkDetail)
-	lines = append(lines, fmt.Sprintf("  Gemini Weekly:   %s %5.1f%% %s", gWkBar, gWkDetail.Percentage, gWkCountdown))
+	if width < 35 {
+		lines = append(lines, fmt.Sprintf("  Gem Wk:    %s %5.1f%%", gWkBar, gWkDetail.Percentage))
+	} else {
+		lines = append(lines, fmt.Sprintf("  Gemini Weekly:   %s %5.1f%% %s", gWkBar, gWkDetail.Percentage, gWkCountdown))
+	}
 
 	// Line 5: Claude & GPT 5-Hour Limit + Progress bar + Reset countdown
 	c5hDetail := getModelQuotaDetail(quota, "claude_gpt", "5h")
-	c5hBar := buildMiniBar(c5hDetail.Percentage)
+	c5hBar := buildMiniBar(c5hDetail.Percentage, barWidth)
 	c5hCountdown := formatResetCountdown(c5hDetail)
-	lines = append(lines, fmt.Sprintf("  Claude & GPT 5h: %s %5.1f%% %s", c5hBar, c5hDetail.Percentage, c5hCountdown))
+	if width < 35 {
+		lines = append(lines, fmt.Sprintf("  Claude 5h: %s %5.1f%%", c5hBar, c5hDetail.Percentage))
+	} else {
+		lines = append(lines, fmt.Sprintf("  Claude & GPT 5h: %s %5.1f%% %s", c5hBar, c5hDetail.Percentage, c5hCountdown))
+	}
 
 	// Line 6: Separator
 	lines = append(lines, "")
@@ -882,14 +1176,21 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 	if fetching {
 		statusNote = fmt.Sprintf("(Refreshing %c)", GetSpinnerRune(spinnerFrame))
 	}
-	lines = append(lines, fmt.Sprintf("  Availability:    %s  %s%s%s", scoreBadge, ColorDim, statusNote, ColorReset))
+	if width < 35 {
+		lines = append(lines, fmt.Sprintf("  Score: %s", scoreBadge))
+	} else {
+		lines = append(lines, fmt.Sprintf("  Availability:    %s  %s%s%s", scoreBadge, ColorDim, statusNote, ColorReset))
+	}
 
 	return lines
 }
 
-// buildMiniBar renders compact 8-block colored progress bar
-func buildMiniBar(fraction float64) string {
+// buildMiniBar renders compact colored progress bar (defaults to 8 blocks, or custom block count)
+func buildMiniBar(fraction float64, numBars ...int) string {
 	totalBars := 8
+	if len(numBars) > 0 && numBars[0] > 0 {
+		totalBars = numBars[0]
+	}
 	filled := int((fraction / 100.0) * float64(totalBars))
 	if filled < 0 {
 		filled = 0

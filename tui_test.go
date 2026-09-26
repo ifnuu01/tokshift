@@ -314,3 +314,219 @@ func TestRenderTUIDashboard_EmptyVault(t *testing.T) {
 		t.Errorf("expected empty vault message in stacked view, got: %s", outStacked)
 	}
 }
+
+func TestGetTerminalHeight(t *testing.T) {
+	h := GetTerminalHeight()
+	if h < 10 {
+		t.Errorf("expected terminal height >= 10, got %d", h)
+	}
+}
+
+func TestRenderTUIDashboard_UltraCompactView(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "verylonguseraccountname@domain.com", Source: "oauth"},
+			{Email: "second@domain.com", Source: "ide"},
+		},
+	}
+	quotas := map[string]*AccountQuota{
+		"verylonguseraccountname@domain.com": {
+			Email:       "verylonguseraccountname@domain.com",
+			LowestLimit: 85.0,
+			Gemini5h:    85.0,
+			LastChecked: time.Now(),
+		},
+	}
+
+	// At 45 columns: Ultra-compact mode
+	out45 := RenderTUIDashboardString(vault, "verylonguseraccountname@domain.com", 0, quotas, "", 45)
+	if !strings.Contains(out45, "ACCOUNTS (2)") {
+		t.Errorf("expected ACCOUNTS (2) at 45 cols, got: %s", out45)
+	}
+	if strings.Contains(out45, "INSPECTOR:") {
+		t.Errorf("expected NO inspector pane in ultra-compact mode at 45 cols, got: %s", out45)
+	}
+	// 4-block quota bar check: 4 blocks used in narrow mode
+	if !strings.Contains(out45, "85.0%") {
+		t.Errorf("expected quota percentage 85.0%% to be present at 45 cols, got: %s", out45)
+	}
+
+	// At 55 columns: still ultra-compact (< 60)
+	out55 := RenderTUIDashboardString(vault, "verylonguseraccountname@domain.com", 0, quotas, "", 55)
+	if strings.Contains(out55, "INSPECTOR:") {
+		t.Errorf("expected NO inspector pane at 55 cols, got: %s", out55)
+	}
+}
+
+func TestRenderTUIDashboard_ExactBreakpoints(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "alpha@example.com", Source: "oauth"},
+			{Email: "beta@example.com", Source: "ide"},
+		},
+	}
+	quotas := map[string]*AccountQuota{
+		"alpha@example.com": {
+			Email:       "alpha@example.com",
+			LowestLimit: 90.0,
+			Gemini5h:    90.0,
+			LastChecked: time.Now(),
+		},
+	}
+
+	// 1. Boundary: 59 columns -> Ultra-compact (<60, no inspector)
+	out59 := RenderTUIDashboardString(vault, "alpha@example.com", 0, quotas, "", 59)
+	if strings.Contains(out59, "INSPECTOR:") {
+		t.Errorf("breakpoint 59 should NOT contain inspector, got: %s", out59)
+	}
+
+	// 2. Boundary: 60 columns -> Stacked mode (60-79, has inspector)
+	out60 := RenderTUIDashboardString(vault, "alpha@example.com", 0, quotas, "", 60)
+	if !strings.Contains(out60, "INSPECTOR: alpha@example.com") {
+		t.Errorf("breakpoint 60 should contain inspector, got: %s", out60)
+	}
+	// Verify it does not use side-by-side divider
+	if strings.Contains(out60, "├────────────────────────────────────────────────────────┼") {
+		t.Errorf("breakpoint 60 should be stacked, not split")
+	}
+
+	// 3. Boundary: 79 columns -> Stacked mode (60-79, has inspector)
+	out79 := RenderTUIDashboardString(vault, "alpha@example.com", 0, quotas, "", 79)
+	if !strings.Contains(out79, "INSPECTOR: alpha@example.com") {
+		t.Errorf("breakpoint 79 should contain inspector, got: %s", out79)
+	}
+
+	// 4. Boundary: 80 columns -> Split mode (>=80, side-by-side)
+	out80 := RenderTUIDashboardString(vault, "alpha@example.com", 0, quotas, "", 80)
+	if !strings.Contains(out80, "INSPECTOR:") {
+		t.Errorf("breakpoint 80 should contain inspector, got: %s", out80)
+	}
+	// Split mode contains column divider '┼' and bottom '┴'
+	if !strings.Contains(out80, "┼") || !strings.Contains(out80, "┴") {
+		t.Errorf("breakpoint 80 should contain split column dividers '┼' and '┴', got: %s", out80)
+	}
+}
+
+func TestRenderTUIDashboard_TerminalHeightInspector(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "alpha@example.com", Source: "oauth"},
+		},
+	}
+	quotas := map[string]*AccountQuota{
+		"alpha@example.com": {
+			Email:       "alpha@example.com",
+			LowestLimit: 75.0,
+			Gemini5h:    75.0,
+			GeminiWeek:  90.0,
+			Claude5h:    60.0,
+			LastChecked: time.Now(),
+		},
+	}
+
+	// 1. Height < 15: Hide inspector entirely (in stacked mode, 70 cols)
+	outH14 := RenderTUIDashboardWithHeightString(vault, "alpha@example.com", 0, quotas, "", 70, 14)
+	if strings.Contains(outH14, "INSPECTOR:") {
+		t.Errorf("height 14 (<15) should hide inspector entirely, got: %s", outH14)
+	}
+
+	// 2. Height < 15 in split mode (85 cols) also hides inspector entirely
+	outSplitH12 := RenderTUIDashboardWithHeightString(vault, "alpha@example.com", 0, quotas, "", 85, 12)
+	if strings.Contains(outSplitH12, "INSPECTOR:") {
+		t.Errorf("height 12 (<15) in wide mode should hide inspector entirely, got: %s", outSplitH12)
+	}
+
+	// 3. Height 18 (15 <= height < 20): Compact inspector (top 3 quota lines only)
+	outH18 := RenderTUIDashboardWithHeightString(vault, "alpha@example.com", 0, quotas, "", 70, 18)
+	if !strings.Contains(outH18, "INSPECTOR: alpha@example.com") {
+		t.Errorf("height 18 should show inspector, got: %s", outH18)
+	}
+	if !strings.Contains(outH18, "Gemini 5-Hour:") || !strings.Contains(outH18, "Gemini Weekly:") || !strings.Contains(outH18, "Claude & GPT 5h:") {
+		t.Errorf("height 18 should contain top 3 quota lines, got: %s", outH18)
+	}
+	if strings.Contains(StripANSI(outH18), "Source: [oauth]") {
+		t.Errorf("height 18 (compact) should omit Source line, got: %s", outH18)
+	}
+	if strings.Contains(StripANSI(outH18), "Availability:") {
+		t.Errorf("height 18 (compact) should omit Availability line, got: %s", outH18)
+	}
+
+	// 4. Height 25 (height >= 20): Full inspector
+	outH25 := RenderTUIDashboardWithHeightString(vault, "alpha@example.com", 0, quotas, "", 70, 25)
+	if !strings.Contains(StripANSI(outH25), "Source: [oauth]") {
+		t.Errorf("height 25 should include Source line, got: %s", outH25)
+	}
+	if !strings.Contains(StripANSI(outH25), "Availability:") {
+		t.Errorf("height 25 should include Availability line, got: %s", outH25)
+	}
+}
+
+func TestRenderTUIDashboard_NoLineWidthOverflow(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "superlongemailaddresswhichmightoverflow@example.corporation.com", Source: "oauth"},
+			{Email: "normal@gmail.com", Source: "ide"},
+			{Email: "critical@service.io", Source: "oauth"},
+		},
+	}
+	quotas := map[string]*AccountQuota{
+		"superlongemailaddresswhichmightoverflow@example.corporation.com": {
+			Email:       "superlongemailaddresswhichmightoverflow@example.corporation.com",
+			LowestLimit: 65.4,
+			Gemini5h:    65.4,
+			GeminiWeek:  88.0,
+			Claude5h:    72.1,
+			LastChecked: time.Now(),
+		},
+		"critical@service.io": {
+			Email:       "critical@service.io",
+			LowestLimit: 5.0, // Triggers critical warning banner
+			Gemini5h:    5.0,
+			LastChecked: time.Now(),
+		},
+	}
+
+	testWidths := []int{40, 45, 50, 55, 59, 60, 65, 70, 75, 79, 80, 85, 90, 100, 115, 120}
+
+	for _, w := range testWidths {
+		out := RenderTUIDashboardString(vault, "critical@service.io", 0, quotas, "Live test banner!", w)
+		lines := strings.Split(out, "\n")
+		for lineIdx, line := range lines {
+			if line == "" {
+				continue
+			}
+			vw := VisibleWidth(line)
+			if vw > w {
+				t.Errorf("Width %d, line %d visual width %d exceeds max %d:\n%q\n(stripped: %q)",
+					w, lineIdx+1, vw, w, line, StripANSI(line))
+			}
+		}
+	}
+}
+
+func TestBuildMiniBar_Adaptive(t *testing.T) {
+	// 8 blocks
+	bar8 := buildMiniBar(50.0)
+	clean8 := StripANSI(bar8)
+	if clean8 != "[████░░░░]" {
+		t.Errorf("expected 8-block bar [████░░░░], got %s", clean8)
+	}
+
+	// 4 blocks
+	bar4 := buildMiniBar(50.0, 4)
+	clean4 := StripANSI(bar4)
+	if clean4 != "[██░░]" {
+		t.Errorf("expected 4-block bar [██░░], got %s", clean4)
+	}
+
+	// Clamping 0% and 100%
+	bar0 := buildMiniBar(-10.0, 4)
+	if StripANSI(bar0) != "[░░░░]" {
+		t.Errorf("expected clamped 0%% [░░░░], got %s", StripANSI(bar0))
+	}
+	bar100 := buildMiniBar(150.0, 4)
+	if StripANSI(bar100) != "[████]" {
+		t.Errorf("expected clamped 100%% [████], got %s", StripANSI(bar100))
+	}
+}
+
