@@ -135,6 +135,7 @@ try {
 	}
 
 	syncedCount := 0
+	dirty := false
 	for _, item := range items {
 		decryptedText, err := decryptIDESecret(masterKey, item.Data)
 		if err != nil {
@@ -165,12 +166,17 @@ try {
 			exp = time.UnixMilli(secretData.ExpiryTimestamp)
 		}
 
-		if mergeIDEItem(v, email, secretData.RefreshToken, secretData.AccessToken, exp) {
+		added, changed := mergeIDEItem(v, email, secretData.RefreshToken, secretData.AccessToken, exp)
+		if added {
 			syncedCount++
+		}
+		if changed {
+			dirty = true
 		}
 	}
 
-	if syncedCount > 0 {
+	// Save refreshed tokens of existing IDE accounts too, not only newly added accounts
+	if dirty {
 		v.Save()
 	}
 	return syncedCount, nil
@@ -180,26 +186,31 @@ try {
 // - Never removes existing accounts
 // - Never replaces or overwrites existing OAuth/CLI accounts
 // - Only adds new accounts or refreshes existing IDE account tokens
-// Returns true if a new account was added.
-func mergeIDEItem(v *Vault, email, refreshToken, accessToken string, exp time.Time) bool {
+// Returns added=true if a new account was added, changed=true if the vault was modified.
+func mergeIDEItem(v *Vault, email, refreshToken, accessToken string, exp time.Time) (added bool, changed bool) {
 	existing, _ := v.FindByEmail(email)
 	if existing != nil {
 		// Existing OAuth / CLI accounts must be preserved even if IDE sync returns fewer accounts
 		if existing.Source == "cli" || existing.Source == "oauth" {
-			return false
+			return false, false
 		}
 		// If existing account is already from IDE, update refreshed tokens
-		if refreshToken != "" {
+		if refreshToken != "" && refreshToken != existing.RefreshToken {
 			existing.RefreshToken = refreshToken
+			changed = true
 		}
-		if accessToken != "" {
+		if accessToken != "" && accessToken != existing.AccessToken {
 			existing.AccessToken = accessToken
+			changed = true
 		}
-		if !exp.IsZero() {
+		if !exp.IsZero() && !exp.Equal(existing.Expiry) {
 			existing.Expiry = exp
+			changed = true
 		}
-		existing.LastUpdated = time.Now()
-		return false
+		if changed {
+			existing.LastUpdated = time.Now()
+		}
+		return false, changed
 	}
 
 	acc := Account{
@@ -211,5 +222,5 @@ func mergeIDEItem(v *Vault, email, refreshToken, accessToken string, exp time.Ti
 		LastUpdated:  time.Now(),
 	}
 	v.Upsert(acc)
-	return true
+	return true, true
 }

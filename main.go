@@ -366,8 +366,8 @@ func runCLIWithVault(args []string, vault *Vault, out io.Writer, errOut io.Write
 		var err error
 		vault, err = LoadVault()
 		if err != nil {
-			fmt.Fprintf(errOut, "%s[WARN]%s Failed to read accounts vault: %v\n", ColorYellow, ColorReset, err)
-			vault = &Vault{Accounts: []Account{}}
+			// Never continue with an empty vault: the auto-sync/import below would Save it over the real one
+			return emitError(fmt.Sprintf("Failed to read accounts vault: %v", err), parseCLIArgs(args).IsJSON, out, errOut)
 		}
 
 		// Auto sync if vault has no accounts

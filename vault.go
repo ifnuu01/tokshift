@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -109,8 +109,50 @@ func isLockError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), and ERROR_ACCESS_DENIED (5),
+		// which MoveFileEx returns while another process briefly holds the target open
+		return errno == 32 || errno == 33 || errno == 5
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "locked a portion of the file") || strings.Contains(msg, "lock violation")
+}
+
+// writeFileAtomic replaces path with data via a temp file + rename, so concurrent readers
+// always see either the previous or the new complete content, never a truncated file.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	start := time.Now()
+	for {
+		err = os.Rename(tmpName, path)
+		if err == nil {
+			return nil
+		}
+		if isLockError(err) && time.Since(start) < 5*time.Second {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		return err
+	}
 }
 
 func parseVaultData(data []byte) (*Vault, bool, error) {
@@ -174,54 +216,42 @@ func LoadVault() (*Vault, error) {
 		break
 	}
 
-	// If primary file doesn't exist at all:
-	if err != nil && os.IsNotExist(err) {
-		// Check if .bak exists to restore from
-		bakData, bakErr := os.ReadFile(bakPath)
-		if bakErr == nil && len(bytes.TrimSpace(bakData)) > 0 {
-			bakVault, _, parseBakErr := parseVaultData(bakData)
-			if parseBakErr == nil {
-				fmt.Println("[WARN] Vault was empty/corrupt, restored from backup")
-				_ = os.WriteFile(p, bakData, 0600)
-				return bakVault, nil
+	primaryMissing := err != nil && os.IsNotExist(err)
+	if err != nil && !primaryMissing {
+		// A read failure (e.g. file held open too long) is not corruption: never fall back to the
+		// backup here, or a stale copy would silently replace the live vault.
+		return nil, fmt.Errorf("failed to read vault %s: %w", p, err)
+	}
+
+	if !primaryMissing {
+		v, isLegacy, parseErr := parseVaultData(data)
+		if parseErr == nil {
+			if isLegacy {
+				// Auto-migrate legacy format
+				_ = v.Save()
 			}
+			return v, nil
 		}
+		// Diagnostics go to stderr so --json output on stdout stays parseable
+		fmt.Fprintf(os.Stderr, "[WARN] Vault is corrupt (%v), trying backup\n", parseErr)
+	}
+
+	// Primary is missing or corrupt: restore from backup when it is valid
+	if bakData, bakErr := os.ReadFile(bakPath); bakErr == nil {
+		if bakVault, _, parseBakErr := parseVaultData(bakData); parseBakErr == nil {
+			fmt.Fprintln(os.Stderr, "[WARN] Vault was missing/corrupt, restored from backup")
+			_ = writeFileAtomic(p, bakData)
+			return bakVault, nil
+		}
+	}
+
+	if primaryMissing {
+		// Genuine first run: no vault and no usable backup yet
 		return &Vault{Accounts: []Account{}}, nil
 	}
 
-	// If primary file exists or failed with non-IsNotExist error
-	var v *Vault
-	var isLegacy bool
-	var parseErr error
-
-	if err == nil {
-		v, isLegacy, parseErr = parseVaultData(data)
-	} else {
-		parseErr = err
-	}
-
-	if parseErr != nil {
-		// accounts.json is empty or corrupt! Check if backup exists
-		bakData, bakErr := os.ReadFile(bakPath)
-		if bakErr == nil && len(bytes.TrimSpace(bakData)) > 0 {
-			bakVault, _, parseBakErr := parseVaultData(bakData)
-			if parseBakErr == nil {
-				fmt.Println("[WARN] Vault was empty/corrupt, restored from backup")
-				_ = os.WriteFile(p, bakData, 0600)
-				return bakVault, nil
-			}
-		}
-
-		// Both are corrupt (or backup does not exist)
-		fmt.Println("[ERROR] Both vault and backup are corrupt")
-		return &Vault{Accounts: []Account{}}, nil
-	}
-
-	if isLegacy {
-		// Auto-migrate legacy format
-		_ = v.Save()
-	}
-	return v, nil
+	// Never hand back an empty vault here: callers would Save() it over the corrupt file
+	return nil, fmt.Errorf("vault %s is corrupt and no valid backup exists", p)
 }
 
 func (v *Vault) Save() error {
@@ -254,49 +284,28 @@ func (v *Vault) Save() error {
 		return err
 	}
 
-	// Open or create file for read/write
-	var f *os.File
-	start := time.Now()
-	for {
-		f, err = os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0600)
-		if err == nil {
-			break
-		}
-		if isLockError(err) && time.Since(start) < 5*time.Second {
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		return fmt.Errorf("failed to open vault file for writing: %w", err)
+	// Serialize writers across processes with a lock on a sidecar file. The vault itself is
+	// replaced atomically, so readers never need the lock and never observe a partial file.
+	lf, err := os.OpenFile(p+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to open vault lock file: %w", err)
 	}
-	defer f.Close()
+	defer lf.Close()
 
 	// Acquire Windows file lock (LockFileEx) with 5-second timeout
-	if err := lockVaultFile(f, 5*time.Second); err != nil {
+	if err := lockVaultFile(lf, 5*time.Second); err != nil {
 		return fmt.Errorf("failed to lock vault file: %w", err)
 	}
-	defer unlockVaultFile(f)
+	defer unlockVaultFile(lf)
 
-	// Automatic Backup: Before writing new content, copy current file content to accounts.json.bak
-	existingData, err := io.ReadAll(f)
-	if err == nil && len(bytes.TrimSpace(existingData)) > 0 {
-		bakPath := p + ".bak"
-		_ = os.WriteFile(bakPath, existingData, 0600)
-	}
-
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if err := f.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
+	// Automatic Backup: keep the last known-good vault in accounts.json.bak (never back up a corrupt file)
+	if existingData, err := os.ReadFile(p); err == nil {
+		if _, _, parseErr := parseVaultData(existingData); parseErr == nil {
+			_ = writeFileAtomic(p+".bak", existingData)
+		}
 	}
 
-	return nil
+	return writeFileAtomic(p, data)
 }
 
 func (v *Vault) Upsert(acc Account) {

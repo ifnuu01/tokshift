@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -21,6 +23,21 @@ func captureOutput(f func()) string {
 
 	_ = w.Close()
 	os.Stdout = oldStdout
+
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	return buf.String()
+}
+
+func captureStderr(f func()) string {
+	oldStderr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+
+	f()
+
+	_ = w.Close()
+	os.Stderr = oldStderr
 
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
@@ -193,14 +210,20 @@ func TestVault_AutoRestoreOnEmpty(t *testing.T) {
 	// LoadVault should detect empty file, restore from .bak, and print warning
 	var loaded *Vault
 	var loadErr error
-	out := captureOutput(func() {
-		loaded, loadErr = LoadVault()
+	var stdout string
+	out := captureStderr(func() {
+		stdout = captureOutput(func() {
+			loaded, loadErr = LoadVault()
+		})
 	})
 
 	if loadErr != nil {
 		t.Fatalf("LoadVault() failed: %v", loadErr)
 	}
-	if !strings.Contains(out, "[WARN] Vault was empty/corrupt, restored from backup") {
+	if stdout != "" {
+		t.Errorf("vault diagnostics must not go to stdout (breaks --json), got: %q", stdout)
+	}
+	if !strings.Contains(out, "[WARN] Vault was missing/corrupt, restored from backup") {
 		t.Errorf("expected warning in output, got: %q", out)
 	}
 	if len(loaded.Accounts) != 1 || loaded.Accounts[0].Email != "restorable@example.com" {
@@ -240,14 +263,20 @@ func TestVault_AutoRestoreOnCorrupt(t *testing.T) {
 
 	var loaded *Vault
 	var loadErr error
-	out := captureOutput(func() {
-		loaded, loadErr = LoadVault()
+	var stdout string
+	out := captureStderr(func() {
+		stdout = captureOutput(func() {
+			loaded, loadErr = LoadVault()
+		})
 	})
 
 	if loadErr != nil {
 		t.Fatalf("LoadVault() failed: %v", loadErr)
 	}
-	if !strings.Contains(out, "[WARN] Vault was empty/corrupt, restored from backup") {
+	if stdout != "" {
+		t.Errorf("vault diagnostics must not go to stdout (breaks --json), got: %q", stdout)
+	}
+	if !strings.Contains(out, "[WARN] Vault was missing/corrupt, restored from backup") {
 		t.Errorf("expected warning in output, got: %q", out)
 	}
 	if len(loaded.Accounts) != 1 || loaded.Accounts[0].Email != "safe@example.com" {
@@ -266,20 +295,93 @@ func TestVault_BothCorrupt(t *testing.T) {
 	_ = os.WriteFile(vaultPath, []byte("garbage 1"), 0600)
 	_ = os.WriteFile(bakPath, []byte("garbage 2"), 0600)
 
-	var loaded *Vault
-	var loadErr error
-	out := captureOutput(func() {
-		loaded, loadErr = LoadVault()
-	})
+	loaded, loadErr := LoadVault()
 
-	if loadErr != nil {
-		t.Fatalf("LoadVault() returned unexpected error: %v", loadErr)
+	// An empty vault here would be saved over the real file by callers, so it must be an error
+	if loadErr == nil {
+		t.Fatalf("expected error when both vault and backup are corrupt, got vault %+v", loaded)
 	}
-	if !strings.Contains(out, "[ERROR] Both vault and backup are corrupt") {
-		t.Errorf("expected error message in output, got: %q", out)
+	if data, _ := os.ReadFile(vaultPath); string(data) != "garbage 1" {
+		t.Errorf("corrupt vault file must be left untouched for recovery, got %q", data)
 	}
-	if len(loaded.Accounts) != 0 {
-		t.Errorf("expected empty vault when both corrupt, got %d accounts", len(loaded.Accounts))
+}
+
+func TestRunCLI_CorruptVaultNeverSaved(t *testing.T) {
+	tempDir := t.TempDir()
+	vaultPath := filepath.Join(tempDir, "accounts.json")
+	vaultPathOverride = vaultPath
+	defer func() { vaultPathOverride = "" }()
+
+	_ = os.WriteFile(vaultPath, []byte("garbage 1"), 0600)
+	_ = os.WriteFile(vaultPath+".bak", []byte("garbage 2"), 0600)
+
+	origSync := syncFromIDEFunc
+	syncFromIDEFunc = func(v *Vault) (int, error) {
+		v.Upsert(Account{Email: "ide-only@example.com", Source: "ide"})
+		return 1, nil
+	}
+	defer func() { syncFromIDEFunc = origSync }()
+
+	var out, errOut bytes.Buffer
+	code := runCLIWithVault([]string{"status", "--json"}, nil, &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for unreadable vault")
+	}
+	var res map[string]string
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res["status"] != "error" {
+		t.Errorf("expected parseable JSON error on stdout, got %q", out.String())
+	}
+	if data, _ := os.ReadFile(vaultPath); string(data) != "garbage 1" {
+		t.Errorf("vault must not be overwritten by auto-sync after a failed load, got %q", data)
+	}
+}
+
+func TestVault_ConcurrentReadersNeverSeePartialFile(t *testing.T) {
+	tempDir := t.TempDir()
+	vaultPathOverride = filepath.Join(tempDir, "accounts.json")
+	defer func() { vaultPathOverride = "" }()
+
+	const saves = 40
+	v := &Vault{Accounts: []Account{{Email: "seed@example.com", RefreshToken: "rt", Source: "cli"}}}
+	if err := v.Save(); err != nil {
+		t.Fatalf("initial Save failed: %v", err)
+	}
+
+	// Writer grows the vault by one account per save, so any stale read or stale
+	// backup "restore" shows up as a shrinking account count or a lost final write.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w := &Vault{Accounts: append([]Account(nil), v.Accounts...)}
+		for i := 0; i < saves; i++ {
+			w.Accounts = append(w.Accounts, Account{Email: fmt.Sprintf("acc%d@example.com", i), RefreshToken: "rt", Source: "cli"})
+			if err := w.Save(); err != nil {
+				t.Errorf("Save %d failed: %v", i, err)
+				return
+			}
+		}
+	}()
+
+	lastSeen := 1
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		loaded, err := LoadVault()
+		if err != nil {
+			t.Fatalf("reader failed during concurrent saves: %v", err)
+		}
+		if len(loaded.Accounts) < lastSeen {
+			t.Fatalf("reader saw vault shrink from %d to %d accounts", lastSeen, len(loaded.Accounts))
+		}
+		lastSeen = len(loaded.Accounts)
+	}
+
+	final, err := LoadVault()
+	if err != nil || len(final.Accounts) != saves+1 {
+		t.Fatalf("expected final vault with %d accounts, got %v (err %v)", saves+1, final, err)
 	}
 }
 
@@ -444,9 +546,9 @@ func TestIDESync_MergeLogic(t *testing.T) {
 	}
 
 	// 1. Sync attempting to overwrite existing OAuth user
-	added := mergeIDEItem(v, "oauth-user@example.com", "malicious-replacement-token", "malicious-access", time.Now())
-	if added {
-		t.Errorf("expected mergeIDEItem to return false for existing OAuth account")
+	added, changed := mergeIDEItem(v, "oauth-user@example.com", "malicious-replacement-token", "malicious-access", time.Now())
+	if added || changed {
+		t.Errorf("expected mergeIDEItem to leave existing OAuth account untouched")
 	}
 
 	// Verify original OAuth account was NOT overwritten
@@ -463,9 +565,12 @@ func TestIDESync_MergeLogic(t *testing.T) {
 
 	// 2. Sync updating existing IDE user
 	newExp := time.Now().Add(1 * time.Hour)
-	added = mergeIDEItem(v, "ide-user@example.com", "fresh-ide-token", "fresh-access", newExp)
+	added, changed = mergeIDEItem(v, "ide-user@example.com", "fresh-ide-token", "fresh-access", newExp)
 	if added {
 		t.Errorf("expected mergeIDEItem to return false (not a new account)")
+	}
+	if !changed {
+		t.Errorf("expected changed=true so refreshed IDE tokens get saved")
 	}
 	ideAcc, _ := v.FindByEmail("ide-user@example.com")
 	if ideAcc.RefreshToken != "fresh-ide-token" {
@@ -473,8 +578,8 @@ func TestIDESync_MergeLogic(t *testing.T) {
 	}
 
 	// 3. Sync adding a brand new IDE user
-	added = mergeIDEItem(v, "brand-new@example.com", "new-token", "new-access", time.Now())
-	if !added {
+	added, changed = mergeIDEItem(v, "brand-new@example.com", "new-token", "new-access", time.Now())
+	if !added || !changed {
 		t.Errorf("expected mergeIDEItem to return true for brand new account")
 	}
 	if len(v.Accounts) != 3 {
