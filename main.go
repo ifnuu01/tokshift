@@ -702,9 +702,36 @@ func runSync(vault *Vault) {
 	showStatus(vault)
 }
 
+func parseAddFlags(args []string) (browser string, token string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		argLower := strings.ToLower(arg)
+		if (argLower == "--browser" || argLower == "-b") && i+1 < len(args) {
+			browser = args[i+1]
+			i++
+		} else if strings.HasPrefix(argLower, "--browser=") {
+			parts := strings.SplitN(arg, "=", 2)
+			if len(parts) == 2 {
+				browser = parts[1]
+			}
+		} else if argLower == "--token" && i+1 < len(args) {
+			token = strings.TrimSpace(args[i+1])
+			i++
+		} else if strings.HasPrefix(argLower, "--token=") {
+			parts := strings.SplitN(arg, "=", 2)
+			if len(parts) == 2 {
+				token = strings.TrimSpace(parts[1])
+			}
+		}
+	}
+	return
+}
+
 func runAdd(vault *Vault, args []string) {
-	if len(args) >= 2 && args[0] == "--token" {
-		refreshToken := strings.TrimSpace(args[1])
+	browserChoice, token := parseAddFlags(args)
+
+	if token != "" {
+		refreshToken := token
 		fmt.Printf("%s[OAUTH]%s Validating refresh token against Google OAuth...\n", ColorCyan, ColorReset)
 		res, err := RefreshAccessToken(refreshToken)
 		if err != nil {
@@ -747,7 +774,7 @@ func runAdd(vault *Vault, args []string) {
 	}
 
 	// Browser OAuth flow
-	acc, err := StartBrowserOAuthFlow()
+	acc, err := StartBrowserOAuthFlow(browserChoice)
 	if err != nil {
 		fmt.Printf("\n%s[ERROR]%s OAuth login failed: %v\n", ColorBoldRed, ColorReset, err)
 		return
@@ -1308,7 +1335,7 @@ func showHelpTo(out io.Writer) {
   agy-switch usage --json            Output quota usage in JSON format
   agy-switch quota                   Alias for usage
   agy-switch sync                    Auto-sync accounts from Antigravity IDE (state.vscdb)
-  agy-switch add                     Add new Google account via browser OAuth
+  agy-switch add [--browser <b|d>]   Add new Google account via OAuth (chrome, edge, default)
   agy-switch add --token <token>     Add new account by pasting refresh token
   agy-switch remove <1 | email>      Remove account from switcher vault
   agy-switch guard [--threshold 5]   Check quota & auto-switch if lowest limit <= threshold
