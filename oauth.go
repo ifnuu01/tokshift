@@ -14,7 +14,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -27,6 +29,7 @@ const (
 var (
 	defaultGoogleClientIDHex     = "6b6a6d6b6a6a6c6a6c6a6f636b772e3732292933346832686b3639283f68696f2c2e35363530326e3d6e6a693f2a743b2a2a29743d35353d363f2f293f283935342e3f342e74393537"
 	defaultGoogleClientSecretHex = "1d1519090a0277116f621c0d086e626c163e16106b371618622902196e206c2b1e1b3c"
+	execCommand                  = exec.Command
 )
 
 var OAuthScopes = []string{
@@ -163,7 +166,11 @@ func FetchUserInfo(accessToken string) (*GoogleUserInfo, error) {
 }
 
 // StartBrowserOAuthFlow starts a local server and opens browser for user to authenticate
-func StartBrowserOAuthFlow() (*Account, error) {
+func StartBrowserOAuthFlow(browserOpt ...string) (*Account, error) {
+	browserChoice := ""
+	if len(browserOpt) > 0 {
+		browserChoice = browserOpt[0]
+	}
 	clientID, clientSecret := getOAuthCredentials()
 
 	// Generate PKCE code_verifier and code_challenge
@@ -265,8 +272,10 @@ func StartBrowserOAuthFlow() (*Account, error) {
 	fmt.Printf("URL: %s\n", loginURL)
 	fmt.Println("======================================================")
 
-	// Open user's default browser
-	exec.Command("rundll32", "url.dll,FileProtocolHandler", loginURL).Start()
+	// Open browser for authentication (Chrome preferred, Edge/Firefox optional, fallback to default)
+	if err := openBrowserForOAuth(loginURL, browserChoice); err != nil {
+		fmt.Printf("%s[WARN]%s Failed to launch browser process: %v\n", ColorYellow, ColorReset, err)
+	}
 
 	var code string
 	select {
@@ -672,5 +681,216 @@ func renderErrorHTML(w http.ResponseWriter, title, message string) {
 	html = strings.ReplaceAll(html, "{{TITLE}}", title)
 	html = strings.ReplaceAll(html, "{{MESSAGE}}", message)
 	fmt.Fprint(w, html)
+}
+
+// readRegistryString reads a default or named string value from Windows registry
+func readRegistryString(root syscall.Handle, path string, valueName string, extraAccess uint32) string {
+	subKeyPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return ""
+	}
+	var hKey syscall.Handle
+	access := uint32(syscall.KEY_READ) | extraAccess
+	if err := syscall.RegOpenKeyEx(root, subKeyPtr, 0, access, &hKey); err != nil {
+		return ""
+	}
+	defer syscall.RegCloseKey(hKey)
+
+	var valNamePtr *uint16
+	if valueName != "" {
+		valNamePtr, err = syscall.UTF16PtrFromString(valueName)
+		if err != nil {
+			return ""
+		}
+	}
+
+	var valType uint32
+	var bufSize uint32
+	if err := syscall.RegQueryValueEx(hKey, valNamePtr, nil, &valType, nil, &bufSize); err != nil || bufSize == 0 {
+		return ""
+	}
+
+	buf := make([]byte, bufSize)
+	if err := syscall.RegQueryValueEx(hKey, valNamePtr, nil, &valType, &buf[0], &bufSize); err != nil {
+		return ""
+	}
+
+	u16 := make([]uint16, len(buf)/2)
+	for i := 0; i < len(u16); i++ {
+		u16[i] = uint16(buf[2*i]) | uint16(buf[2*i+1])<<8
+	}
+	res := strings.Trim(syscall.UTF16ToString(u16), "\" \t\r\n\x00")
+	if strings.Contains(res, "%") {
+		res = os.ExpandEnv(res)
+	}
+	return res
+}
+
+// isValidExecutable checks if the given path exists and is an executable file
+func isValidExecutable(p string) bool {
+	p = strings.Trim(p, "\" ")
+	if p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir()
+}
+
+// findChromePath locates the Google Chrome executable on Windows
+func findChromePath() string {
+	// 1. Windows Registry: HKLM App Paths and WOW6432Node
+	regPaths := []string{
+		`SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe`,
+		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe`,
+	}
+	for _, regPath := range regPaths {
+		if p := readRegistryString(syscall.HKEY_LOCAL_MACHINE, regPath, "", 0); p != "" {
+			if isValidExecutable(p) {
+				return p
+			}
+		}
+	}
+
+	// 2. Common Windows paths
+	envVars := []string{"LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"}
+	for _, env := range envVars {
+		base := os.Getenv(env)
+		if base == "" {
+			continue
+		}
+		candidate := filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe")
+		if isValidExecutable(candidate) {
+			return candidate
+		}
+	}
+
+	return ""
+}
+
+// findEdgePath locates the Microsoft Edge executable on Windows
+func findEdgePath() string {
+	// 1. Windows Registry: HKLM App Paths and WOW6432Node
+	regPaths := []string{
+		`SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe`,
+		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe`,
+	}
+	for _, regPath := range regPaths {
+		if p := readRegistryString(syscall.HKEY_LOCAL_MACHINE, regPath, "", 0); p != "" {
+			if isValidExecutable(p) {
+				return p
+			}
+		}
+	}
+
+	// 2. Common Windows paths
+	envVars := []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA", "ProgramW6432"}
+	for _, env := range envVars {
+		base := os.Getenv(env)
+		if base == "" {
+			continue
+		}
+		candidate := filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+		if isValidExecutable(candidate) {
+			return candidate
+		}
+	}
+
+	return ""
+}
+
+// findFirefoxPath locates the Mozilla Firefox executable on Windows
+func findFirefoxPath() string {
+	regPaths := []string{
+		`SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe`,
+		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe`,
+	}
+	for _, regPath := range regPaths {
+		if p := readRegistryString(syscall.HKEY_LOCAL_MACHINE, regPath, "", 0); p != "" {
+			if isValidExecutable(p) {
+				return p
+			}
+		}
+	}
+
+	envVars := []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "ProgramW6432"}
+	for _, env := range envVars {
+		base := os.Getenv(env)
+		if base == "" {
+			continue
+		}
+		candidate := filepath.Join(base, "Mozilla Firefox", "firefox.exe")
+		if isValidExecutable(candidate) {
+			return candidate
+		}
+	}
+
+	return ""
+}
+
+// findBrowserPath resolves the executable path for the requested browser.
+// Supported browser values: "chrome", "edge", "firefox", "default", or custom path.
+// If browser is empty, it checks the AGY_BROWSER environment variable.
+// Returns empty string if "default" is chosen or if the requested browser was not found.
+func findBrowserPath(browser string) string {
+	b := strings.ToLower(strings.Trim(strings.TrimSpace(browser), "\""))
+	if b == "" {
+		b = strings.ToLower(strings.Trim(strings.TrimSpace(os.Getenv("AGY_BROWSER")), "\""))
+	}
+
+	switch b {
+	case "default":
+		return ""
+	case "chrome", "google-chrome":
+		return findChromePath()
+	case "edge", "msedge":
+		return findEdgePath()
+	case "firefox":
+		return findFirefoxPath()
+	case "":
+		// Default preference when neither flag nor env var is provided: try Chrome
+		return findChromePath()
+	default:
+		if isValidExecutable(browser) {
+			return browser
+		}
+		if p, err := exec.LookPath(browser); err == nil && isValidExecutable(p) {
+			return p
+		}
+		return ""
+	}
+}
+
+// openBrowserForOAuth resolves browser preference and launches the OAuth login URL.
+func openBrowserForOAuth(loginURL string, browserChoice string) error {
+	choice := strings.Trim(strings.TrimSpace(browserChoice), "\"")
+	if choice == "" {
+		choice = strings.Trim(strings.TrimSpace(os.Getenv("AGY_BROWSER")), "\"")
+	}
+	normalized := strings.ToLower(choice)
+
+	if normalized == "default" {
+		fmt.Printf("%s[AUTH]%s Opening Default browser for authentication...\n", ColorCyan, ColorReset)
+		return execCommand("rundll32", "url.dll,FileProtocolHandler", loginURL).Start()
+	}
+
+	targetName := "Chrome"
+	if normalized == "edge" || normalized == "msedge" {
+		targetName = "Edge"
+	} else if normalized == "firefox" {
+		targetName = "Firefox"
+	} else if choice != "" && normalized != "chrome" {
+		targetName = choice
+	}
+
+	browserPath := findBrowserPath(choice)
+	if browserPath != "" {
+		fmt.Printf("%s[AUTH]%s Opening %s for authentication...\n", ColorCyan, ColorReset, targetName)
+		return execCommand(browserPath, loginURL).Start()
+	}
+
+	// Fallback to system default browser
+	fmt.Printf("%s[WARN]%s %s not found, using system default browser\n", ColorYellow, ColorReset, targetName)
+	fmt.Printf("%s[AUTH]%s Opening Default browser for authentication...\n", ColorCyan, ColorReset)
+	return execCommand("rundll32", "url.dll,FileProtocolHandler", loginURL).Start()
 }
 
