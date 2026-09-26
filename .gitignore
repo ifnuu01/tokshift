@@ -10,6 +10,7 @@ bin/
 # Local state & accounts data
 accounts.json
 cred_backup.json
+quota_cache.json
 
 # IDE & Editor files
 .vscode/

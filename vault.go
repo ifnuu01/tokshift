@@ -176,3 +176,15 @@ func (v *Vault) Find(identifier string) (*Account, error) {
 	}
 	return nil, fmt.Errorf("account '%s' not found in switcher vault", identifier)
 }
+
+// FindByEmail searches for an account by exact email address (case-insensitive)
+func (v *Vault) FindByEmail(email string) (*Account, error) {
+	target := strings.ToLower(strings.TrimSpace(email))
+	for i, acc := range v.Accounts {
+		if strings.EqualFold(strings.TrimSpace(acc.Email), target) {
+			return &v.Accounts[i], nil
+		}
+	}
+	return nil, fmt.Errorf("account '%s' not found in switcher vault", email)
+}
+
