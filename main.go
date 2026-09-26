@@ -156,6 +156,8 @@ func main() {
 			return
 		}
 		showStatus(vault)
+	case "best", "switch-best":
+		RunBestCommand(vault, args[1:])
 	case "usage", "quota":
 		RunUsageCommand(vault, args[1:])
 	case "sync":
@@ -296,6 +298,11 @@ func showStatus(vault *Vault) {
 	activeEmail := getActiveCLIEmail()
 	activeQuota := getCachedQuota(activeEmail)
 	printHeader()
+
+	if activeQuota != nil && IsQuotaCritical(activeQuota, DefaultCriticalQuotaThreshold) {
+		fmt.Printf("  %s⚠️  ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Run 'agy-switch best' to switch to best available%s\n\n",
+			ColorBoldRed, activeQuota.LowestLimit, ColorReset)
+	}
 
 	if activeEmail != "" {
 		quotaSuffix := ""
@@ -592,6 +599,11 @@ func runInteractiveMenu(vault *Vault) {
 		activeQuota := getCachedQuota(activeEmail)
 		printHeader()
 
+		if activeQuota != nil && IsQuotaCritical(activeQuota, DefaultCriticalQuotaThreshold) {
+			fmt.Printf("  %s⚠️  ACTIVE ACCOUNT QUOTA LOW (%.1f%%) • Press [b] to switch to best available%s\n\n",
+				ColorBoldRed, activeQuota.LowestLimit, ColorReset)
+		}
+
 		if len(vault.Accounts) == 0 {
 			fmt.Printf("  %s(No accounts found. Press 's' to sync from Antigravity IDE)%s\n\n", ColorYellow, ColorReset)
 		}
@@ -616,6 +628,7 @@ func runInteractiveMenu(vault *Vault) {
 		}
 
 		fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
+		fmt.Printf("  %s[b]%s  Switch to Best Available Account (Smart Failover)\n", ColorBoldGreen, ColorReset)
 		fmt.Printf("  %s[u]%s  Check Usage & Quotas\n", ColorCyan, ColorReset)
 		fmt.Printf("  %s[w]%s  Start Background Quota Watcher Daemon\n", ColorCyan, ColorReset)
 		fmt.Printf("  %s[a]%s  Add Account (Browser Login)\n", ColorCyan, ColorReset)
@@ -625,9 +638,9 @@ func runInteractiveMenu(vault *Vault) {
 		fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
 
 		maxIdx := len(vault.Accounts)
-		prompt := fmt.Sprintf("Select an option [1-%d, u, w, a, s, r, q]: ", maxIdx)
+		prompt := fmt.Sprintf("Select an option [1-%d, b, u, w, a, s, r, q]: ", maxIdx)
 		if maxIdx == 0 {
-			prompt = "Select an option [u, w, a, s, q]: "
+			prompt = "Select an option [b, u, w, a, s, q]: "
 		}
 		fmt.Printf("%s%s%s", ColorBold, prompt, ColorReset)
 
@@ -644,6 +657,12 @@ func runInteractiveMenu(vault *Vault) {
 			return
 		}
 		if choiceLower == "" {
+			continue
+		}
+		if choiceLower == "b" || choiceLower == "best" {
+			clearScreen()
+			RunBestCommand(vault, nil)
+			pausePrompt(scanner)
 			continue
 		}
 		if choiceLower == "u" {
@@ -860,6 +879,7 @@ func showHelp() {
   agy-switch <email>                 Instantly switch by email address
   agy-switch status                  Show active account and vault summary
   agy-switch list                    Alias for status
+  agy-switch best                    Switch to best available account (highest remaining quota)
   agy-switch usage                   Show visual quota dashboard for active account
   agy-switch usage --all             Show tabular quota summary for all vault accounts
   agy-switch usage --json            Output quota usage in JSON format
