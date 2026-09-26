@@ -103,6 +103,8 @@ func main() {
 			return
 		}
 		showStatus(vault)
+	case "usage", "quota":
+		RunUsageCommand(vault, args[1:])
 	case "sync":
 		runSync(vault)
 	case "add":
@@ -202,12 +204,31 @@ func getActiveCLIEmail() string {
 	return ""
 }
 
+func getCachedQuota(email string) *AccountQuota {
+	if email == "" {
+		return nil
+	}
+	qc, err := LoadQuotaCache()
+	if err != nil {
+		return nil
+	}
+	if q, ok := qc.Get(email, DefaultQuotaCacheTTL); ok {
+		return q
+	}
+	return nil
+}
+
 func showStatus(vault *Vault) {
 	activeEmail := getActiveCLIEmail()
+	activeQuota := getCachedQuota(activeEmail)
 	printHeader()
 
 	if activeEmail != "" {
-		fmt.Printf("  Active CLI Account : %s● %s%s\n", ColorBoldGreen, activeEmail, ColorReset)
+		quotaSuffix := ""
+		if activeQuota != nil {
+			quotaSuffix = " " + FormatCompactQuota(activeQuota, true)
+		}
+		fmt.Printf("  Active CLI Account : %s● %s%s%s\n", ColorBoldGreen, activeEmail, ColorReset, quotaSuffix)
 	} else {
 		fmt.Printf("  Active CLI Account : %s(none detected / logged out)%s\n", ColorYellow, ColorReset)
 	}
@@ -221,6 +242,9 @@ func showStatus(vault *Vault) {
 		if isActive {
 			statusBullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
 			tag = fmt.Sprintf(" %s[ACTIVE CLI]%s", ColorBoldGreen, ColorReset)
+			if activeQuota != nil {
+				tag += " " + FormatCompactQuota(activeQuota, true)
+			}
 		}
 		sourceTag := fmt.Sprintf("%s(%s)%s", ColorDim, acc.Source, ColorReset)
 		fmt.Printf("  %s[%d]%s  %s  %-32s %s%s\n", ColorBold, i+1, ColorReset, statusBullet, acc.Email, sourceTag, tag)
@@ -411,6 +435,7 @@ func runSwitch(vault *Vault, identifier string, isJSON bool) {
 
 func runInteractiveMenu(vault *Vault) {
 	activeEmail := getActiveCLIEmail()
+	activeQuota := getCachedQuota(activeEmail)
 	printHeader()
 
 	if len(vault.Accounts) == 0 {
@@ -424,12 +449,16 @@ func runInteractiveMenu(vault *Vault) {
 		if isActive {
 			bullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
 			tag = fmt.Sprintf(" %s[ACTIVE CLI]%s", ColorBoldGreen, ColorReset)
+			if activeQuota != nil {
+				tag += " " + FormatCompactQuota(activeQuota, true)
+			}
 		}
 		sourceTag := fmt.Sprintf("%s(%s)%s", ColorDim, acc.Source, ColorReset)
 		fmt.Printf("  %s[%d]%s  %s  %-32s %s%s\n", ColorBold, i+1, ColorReset, bullet, acc.Email, sourceTag, tag)
 	}
 
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
+	fmt.Printf("  %s[u]%s  Check Usage & Quotas\n", ColorCyan, ColorReset)
 	fmt.Printf("  %s[a]%s  Add Account (Browser Login)\n", ColorCyan, ColorReset)
 	fmt.Printf("  %s[s]%s  Sync Accounts from Antigravity IDE\n", ColorCyan, ColorReset)
 	fmt.Printf("  %s[r]%s  Remove Account\n", ColorCyan, ColorReset)
@@ -437,9 +466,9 @@ func runInteractiveMenu(vault *Vault) {
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
 
 	maxIdx := len(vault.Accounts)
-	prompt := fmt.Sprintf("Select an option [1-%d, a, s, r, q]: ", maxIdx)
+	prompt := fmt.Sprintf("Select an option [1-%d, u, a, s, r, q]: ", maxIdx)
 	if maxIdx == 0 {
-		prompt = "Select an option [a, s, q]: "
+		prompt = "Select an option [u, a, s, q]: "
 	}
 	fmt.Printf("%s%s%s", ColorBold, prompt, ColorReset)
 
@@ -449,6 +478,10 @@ func runInteractiveMenu(vault *Vault) {
 		choiceLower := strings.ToLower(choice)
 
 		if choiceLower == "q" || choiceLower == "0" || choiceLower == "" {
+			return
+		}
+		if choiceLower == "u" {
+			RunUsageCommand(vault, nil)
 			return
 		}
 		if choiceLower == "a" {
@@ -477,6 +510,145 @@ func runInteractiveMenu(vault *Vault) {
 	}
 }
 
+func RunUsageCommand(vault *Vault, args []string) {
+	opts := parseUsageFlags(args)
+
+	if opts.All {
+		if !opts.JSON {
+			fmt.Printf("%s[USAGE]%s Inspecting quotas for all vault accounts...\n", ColorCyan, ColorReset)
+		}
+
+		accountMap, err := InspectAllAccountQuotas(vault)
+		if err != nil {
+			if opts.JSON {
+				out, _ := json.Marshal(map[string]string{
+					"status":  "error",
+					"message": fmt.Sprintf("failed to inspect accounts: %v", err),
+				})
+				fmt.Println(string(out))
+			} else {
+				fmt.Printf("%s[ERROR]%s Failed to inspect accounts: %v\n", ColorBoldRed, ColorReset, err)
+			}
+			return
+		}
+
+		activeEmail := getActiveCLIEmail()
+		accounts := make([]*AccountQuota, 0, len(vault.Accounts))
+		for _, acc := range vault.Accounts {
+			if q, ok := accountMap[acc.Email]; ok && q != nil {
+				accounts = append(accounts, q)
+			} else {
+				accounts = append(accounts, &AccountQuota{
+					Email: acc.Email,
+				})
+			}
+		}
+
+		if opts.JSON {
+			data, err := FormatUsageAllJSON(activeEmail, accounts)
+			if err != nil {
+				out, _ := json.Marshal(map[string]string{
+					"status":  "error",
+					"message": err.Error(),
+				})
+				fmt.Println(string(out))
+				return
+			}
+			fmt.Println(string(data))
+			return
+		}
+
+		fmt.Println()
+		fmt.Printf("%s╭──────────────────────────────────────────────────────────────────────────────────────────╮%s\n", ColorBoldCyan, ColorReset)
+		fmt.Printf("%s│%s                         ✦  %sVAULT ACCOUNTS USAGE TABLE%s  ✦                          %s│%s\n",
+			ColorBoldCyan, ColorReset, ColorBoldGreen, ColorReset, ColorBoldCyan, ColorReset)
+		fmt.Printf("%s╰──────────────────────────────────────────────────────────────────────────────────────────╯%s\n", ColorBoldCyan, ColorReset)
+		fmt.Print(FormatUsageTable(activeEmail, accounts, true))
+		fmt.Println()
+		return
+	}
+
+	target := opts.TargetAccount
+	if target == "" {
+		target = getActiveCLIEmail()
+	} else if vault != nil {
+		if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(vault.Accounts) {
+			target = vault.Accounts[idx-1].Email
+		}
+	}
+
+	if target == "" {
+		if opts.JSON {
+			out, _ := json.Marshal(map[string]string{
+				"status":  "error",
+				"message": "no active account detected",
+			})
+			fmt.Println(string(out))
+		} else {
+			fmt.Printf("%s[ERROR]%s No active CLI account detected. Run 'agy-switch sync' or specify an account.\n", ColorBoldRed, ColorReset)
+		}
+		return
+	}
+
+	if !opts.JSON {
+		fmt.Printf("%s[USAGE]%s Inspecting quota for %s%s%s...\n", ColorCyan, ColorReset, ColorBoldCyan, target, ColorReset)
+	}
+
+	var quota *AccountQuota
+	var err error
+
+	quota, err = InspectAccountQuota(vault, target)
+	if err != nil {
+		activeEmail := getActiveCLIEmail()
+		if strings.EqualFold(target, activeEmail) {
+			quota, err = FetchActiveQuota(15 * time.Second)
+			if err == nil && quota != nil {
+				quota.Email = target
+				if qc, cErr := LoadQuotaCache(); cErr == nil {
+					qc.Set(*quota)
+					_ = qc.Save()
+				}
+			}
+		}
+	}
+
+	if err != nil {
+		if opts.JSON {
+			out, _ := json.Marshal(map[string]string{
+				"status":  "error",
+				"message": fmt.Sprintf("Failed to fetch quota for %s: %v", target, err),
+			})
+			fmt.Println(string(out))
+		} else {
+			fmt.Printf("%s[ERROR]%s Failed to fetch quota for %s: %v\n", ColorBoldRed, ColorReset, target, err)
+		}
+		return
+	}
+
+	if opts.JSON {
+		data, err := FormatQuotaJSON(quota)
+		if err != nil {
+			out, _ := json.Marshal(map[string]string{
+				"status":  "error",
+				"message": err.Error(),
+			})
+			fmt.Println(string(out))
+			return
+		}
+		fmt.Println(string(data))
+		return
+	}
+
+	fmt.Println()
+	fmt.Printf("%s╭──────────────────────────────────────────────────────────╮%s\n", ColorBoldCyan, ColorReset)
+	fmt.Printf("%s│%s             ✦  %sACCOUNT QUOTA BREAKDOWN%s  ✦             %s│%s\n",
+		ColorBoldCyan, ColorReset, ColorBoldGreen, ColorReset, ColorBoldCyan, ColorReset)
+	fmt.Printf("%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldCyan, ColorReset)
+	fmt.Print(FormatQuotaDashboard(quota, true))
+	fmt.Println()
+	fmt.Printf("%s(Tip: Run 'agy-switch usage --all' to inspect all accounts in vault)%s\n\n", ColorDim, ColorReset)
+}
+
 func showHelp() {
 	fmt.Printf(`%sagy-switch%s - Multi-Account CLI Switcher for Google Antigravity & Orca
 
@@ -486,6 +658,10 @@ func showHelp() {
   agy-switch <email>                 Instantly switch by email address
   agy-switch status                  Show active account and vault summary
   agy-switch list                    Alias for status
+  agy-switch usage                   Show visual quota dashboard for active account
+  agy-switch usage --all             Show tabular quota summary for all vault accounts
+  agy-switch usage --json            Output quota usage in JSON format
+  agy-switch quota                   Alias for usage
   agy-switch sync                    Auto-sync accounts from Antigravity IDE (state.vscdb)
   agy-switch add                     Add new Google account via browser OAuth
   agy-switch add --token <token>     Add new account by pasting refresh token

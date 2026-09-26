@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -247,4 +248,255 @@ func FormatTimeUntil(t time.Time) string {
 		return fmt.Sprintf("%dh %dm", hours, mins)
 	}
 	return fmt.Sprintf("%dm", mins)
+}
+
+// formatBucketLabel formats a standardized display label for a quota bucket
+func formatBucketLabel(b QuotaBucket) string {
+	w := strings.ToLower(b.Window)
+	id := strings.ToLower(b.ID)
+	name := strings.ToLower(b.Name)
+
+	if w == "5h" || strings.Contains(id, "5h") || strings.Contains(name, "five hour") || strings.Contains(name, "5-hour") {
+		return "5-Hour Limit"
+	}
+	if w == "weekly" || strings.Contains(id, "weekly") || strings.Contains(name, "weekly") {
+		return "Weekly Limit"
+	}
+	if b.Name != "" {
+		return b.Name
+	}
+	return b.ID
+}
+
+// bucketSortKey returns sorting priority: 5h (1), weekly (2), others (3)
+func bucketSortKey(b QuotaBucket) int {
+	w := strings.ToLower(b.Window)
+	id := strings.ToLower(b.ID)
+	name := strings.ToLower(b.Name)
+
+	if w == "5h" || strings.Contains(id, "5h") || strings.Contains(name, "five hour") || strings.Contains(name, "5-hour") {
+		return 1
+	}
+	if w == "weekly" || strings.Contains(id, "weekly") || strings.Contains(name, "weekly") {
+		return 2
+	}
+	return 3
+}
+
+// FormatQuotaDashboard renders a visual breakdown of active account quotas with progress bars and reset info
+func FormatQuotaDashboard(quota *AccountQuota, withColor bool) string {
+	if quota == nil {
+		return ""
+	}
+
+	var sb strings.Builder
+
+	accountLabel := "Active Account: "
+	emailStr := quota.Email
+	if withColor {
+		sb.WriteString(fmt.Sprintf("%s%s%s%s%s\n", ColorBold, accountLabel, ColorReset, ColorBoldGreen, emailStr+ColorReset))
+	} else {
+		sb.WriteString(fmt.Sprintf("%s%s\n", accountLabel, emailStr))
+	}
+
+	for _, g := range quota.Groups {
+		groupName := g.Name
+		if withColor {
+			sb.WriteString(fmt.Sprintf("%s%s:%s\n", ColorBoldCyan, groupName, ColorReset))
+		} else {
+			sb.WriteString(fmt.Sprintf("%s:\n", groupName))
+		}
+
+		// Sort buckets: 5h first, then weekly, then others
+		buckets := make([]QuotaBucket, len(g.Buckets))
+		copy(buckets, g.Buckets)
+		sort.SliceStable(buckets, func(i, j int) bool {
+			return bucketSortKey(buckets[i]) < bucketSortKey(buckets[j])
+		})
+
+		for _, b := range buckets {
+			label := formatBucketLabel(b)
+			bar := FormatProgressBar(b.Percentage, 10, withColor)
+
+			resetSuffix := ""
+			if b.Percentage < 100.0 && !b.ResetTime.IsZero() {
+				durStr := FormatTimeUntil(b.ResetTime)
+				if durStr != "-" && durStr != "Ready now" {
+					if withColor {
+						resetSuffix = fmt.Sprintf(" %s(Resets in %s)%s", ColorDim, durStr, ColorReset)
+					} else {
+						resetSuffix = fmt.Sprintf(" (Resets in %s)", durStr)
+					}
+				} else if durStr == "Ready now" {
+					if withColor {
+						resetSuffix = fmt.Sprintf(" %s(Ready now)%s", ColorDim, ColorReset)
+					} else {
+						resetSuffix = " (Ready now)"
+					}
+				}
+			}
+
+			sb.WriteString(fmt.Sprintf("  %-14s: %s%s\n", label, bar, resetSuffix))
+		}
+	}
+
+	return sb.String()
+}
+
+// FormatCompactQuota formats a concise quota indicator for the interactive menu or status line
+func FormatCompactQuota(quota *AccountQuota, withColor bool) string {
+	if quota == nil {
+		return ""
+	}
+	return FormatProgressBar(quota.LowestLimit, 5, withColor)
+}
+
+// FormatUsageTable generates a tabular summary of all vault accounts and their quotas
+func FormatUsageTable(activeEmail string, accounts []*AccountQuota, withColor bool) string {
+	var sb strings.Builder
+
+	header := fmt.Sprintf("  %-3s %-28s %-20s %-20s %-8s %-10s\n",
+		"#", "Account", "Gemini 5h", "Gemini Wk", "Lowest", "Status")
+	divider := "  " + strings.Repeat("─", 88) + "\n"
+
+	if withColor {
+		sb.WriteString(fmt.Sprintf("%s%s%s", ColorBoldCyan, header, ColorReset))
+		sb.WriteString(fmt.Sprintf("%s%s%s", ColorGray, divider, ColorReset))
+	} else {
+		sb.WriteString(header)
+		sb.WriteString(divider)
+	}
+
+	for i, acc := range accounts {
+		if acc == nil {
+			continue
+		}
+
+		idxStr := fmt.Sprintf("%d", i+1)
+		emailStr := acc.Email
+		if len(emailStr) > 28 {
+			emailStr = emailStr[:25] + "..."
+		}
+
+		isActive := strings.EqualFold(acc.Email, activeEmail)
+		statusStr := ""
+		if isActive {
+			if withColor {
+				statusStr = fmt.Sprintf("%s● Active%s", ColorBoldGreen, ColorReset)
+			} else {
+				statusStr = "● Active"
+			}
+		}
+
+		gemini5hBar := FormatProgressBar(acc.Gemini5h, 8, withColor)
+		geminiWkBar := FormatProgressBar(acc.GeminiWeek, 8, withColor)
+
+		lowestStr := fmt.Sprintf("%5.1f%%", acc.LowestLimit)
+		if withColor {
+			if acc.LowestLimit >= 50.0 {
+				lowestStr = ColorBoldGreen + lowestStr + ColorReset
+			} else if acc.LowestLimit >= 20.0 {
+				lowestStr = ColorBoldYellow + lowestStr + ColorReset
+			} else {
+				lowestStr = ColorBoldRed + lowestStr + ColorReset
+			}
+		}
+
+		sb.WriteString(fmt.Sprintf("  %-3s %-28s %s   %s   %s  %s\n",
+			idxStr, emailStr, gemini5hBar, geminiWkBar, lowestStr, statusStr))
+	}
+
+	if withColor {
+		sb.WriteString(fmt.Sprintf("%s%s%s", ColorGray, divider, ColorReset))
+	} else {
+		sb.WriteString(divider)
+	}
+
+	return sb.String()
+}
+
+// UsageOptions holds flags and arguments parsed for the usage subcommand
+type UsageOptions struct {
+	All           bool
+	JSON          bool
+	TargetAccount string
+}
+
+// parseUsageFlags extracts options from usage command-line arguments
+func parseUsageFlags(args []string) UsageOptions {
+	var opts UsageOptions
+	for _, a := range args {
+		argLower := strings.ToLower(strings.TrimSpace(a))
+		if argLower == "--all" || argLower == "-a" {
+			opts.All = true
+		} else if argLower == "--json" || argLower == "-j" {
+			opts.JSON = true
+		} else if !strings.HasPrefix(argLower, "-") && opts.TargetAccount == "" {
+			opts.TargetAccount = a
+		}
+	}
+	return opts
+}
+
+// FormatQuotaJSON serializes an AccountQuota to indented JSON format
+func FormatQuotaJSON(quota *AccountQuota) ([]byte, error) {
+	if quota == nil {
+		return json.Marshal(map[string]string{
+			"status":  "error",
+			"message": "quota data is nil",
+		})
+	}
+
+	payload := map[string]interface{}{
+		"status":        "ok",
+		"email":         quota.Email,
+		"lowest_limit":  quota.LowestLimit,
+		"gemini_5h":     quota.Gemini5h,
+		"gemini_weekly": quota.GeminiWeek,
+		"claude_5h":     quota.Claude5h,
+		"claude_weekly": quota.ClaudeWeek,
+		"last_checked":  quota.LastChecked.Format(time.RFC3339),
+		"groups":        quota.Groups,
+	}
+
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+// FormatUsageAllJSON serializes a summary of multiple account quotas to indented JSON format
+func FormatUsageAllJSON(activeEmail string, accounts []*AccountQuota) ([]byte, error) {
+	type AccSummary struct {
+		Email        string    `json:"email"`
+		Active       bool      `json:"active"`
+		LowestLimit  float64   `json:"lowest_limit"`
+		Gemini5h     float64   `json:"gemini_5h"`
+		GeminiWeekly float64   `json:"gemini_weekly"`
+		Claude5h     float64   `json:"claude_5h"`
+		ClaudeWeekly float64   `json:"claude_weekly"`
+		LastChecked  time.Time `json:"last_checked,omitempty"`
+	}
+
+	list := make([]AccSummary, 0, len(accounts))
+	for _, acc := range accounts {
+		if acc == nil {
+			continue
+		}
+		list = append(list, AccSummary{
+			Email:        acc.Email,
+			Active:       strings.EqualFold(acc.Email, activeEmail),
+			LowestLimit:  acc.LowestLimit,
+			Gemini5h:     acc.Gemini5h,
+			GeminiWeekly: acc.GeminiWeek,
+			Claude5h:     acc.Claude5h,
+			ClaudeWeekly: acc.ClaudeWeek,
+			LastChecked:  acc.LastChecked,
+		})
+	}
+
+	res := map[string]interface{}{
+		"status":   "ok",
+		"active":   activeEmail,
+		"accounts": list,
+	}
+
+	return json.MarshalIndent(res, "", "  ")
 }
