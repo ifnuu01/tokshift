@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -314,3 +315,224 @@ func TestRenderTUIDashboard_EmptyVault(t *testing.T) {
 		t.Errorf("expected empty vault message in stacked view, got: %s", outStacked)
 	}
 }
+
+func TestBoxChars_Definitions(t *testing.T) {
+	// Unicode box chars check
+	if UnicodeBoxChars.TopLeft != "┌" || UnicodeBoxChars.TopRight != "┐" {
+		t.Errorf("unexpected UnicodeBoxChars corners: %s %s", UnicodeBoxChars.TopLeft, UnicodeBoxChars.TopRight)
+	}
+	if UnicodeBoxChars.Horizontal != "─" || UnicodeBoxChars.Vertical != "│" {
+		t.Errorf("unexpected UnicodeBoxChars borders: %s %s", UnicodeBoxChars.Horizontal, UnicodeBoxChars.Vertical)
+	}
+
+	// ASCII box chars check
+	if ASCIIBoxChars.TopLeft != "+" || ASCIIBoxChars.TopRight != "+" || ASCIIBoxChars.BottomLeft != "+" || ASCIIBoxChars.BottomRight != "+" {
+		t.Errorf("unexpected ASCIIBoxChars corners: %+v", ASCIIBoxChars)
+	}
+	if ASCIIBoxChars.Horizontal != "-" || ASCIIBoxChars.Vertical != "|" {
+		t.Errorf("unexpected ASCIIBoxChars borders: %s %s", ASCIIBoxChars.Horizontal, ASCIIBoxChars.Vertical)
+	}
+}
+
+func TestIsUnicodeSupported_Detection(t *testing.T) {
+	origWT := os.Getenv("WT_SESSION")
+	origConEmu := os.Getenv("ConEmuPID")
+	defer func() {
+		os.Setenv("WT_SESSION", origWT)
+		os.Setenv("ConEmuPID", origConEmu)
+	}()
+
+	// 1. Neither set -> false
+	os.Unsetenv("WT_SESSION")
+	os.Unsetenv("ConEmuPID")
+	if IsUnicodeSupported() {
+		t.Errorf("expected IsUnicodeSupported=false when WT_SESSION and ConEmuPID unset")
+	}
+
+	// 2. WT_SESSION set -> true
+	os.Setenv("WT_SESSION", "some-uuid")
+	if !IsUnicodeSupported() {
+		t.Errorf("expected IsUnicodeSupported=true when WT_SESSION is set")
+	}
+
+	// 3. ConEmuPID set -> true
+	os.Unsetenv("WT_SESSION")
+	os.Setenv("ConEmuPID", "1234")
+	if !IsUnicodeSupported() {
+		t.Errorf("expected IsUnicodeSupported=true when ConEmuPID is set")
+	}
+}
+
+func TestCLIArgs_ASCIIFlag(t *testing.T) {
+	opts := parseCLIArgs([]string{"--ascii"})
+	if !opts.IsASCII {
+		t.Errorf("expected opts.IsASCII to be true for --ascii")
+	}
+
+	optsWithSub := parseCLIArgs([]string{"status", "--ascii"})
+	if !optsWithSub.IsASCII || optsWithSub.Command != "status" {
+		t.Errorf("expected command status and IsASCII=true, got %+v", optsWithSub)
+	}
+}
+
+func TestGetBoxChars_Fallback(t *testing.T) {
+	origForce := ForceASCII
+	defer func() { ForceASCII = origForce }()
+
+	// Force ASCII mode
+	ForceASCII = true
+	b1 := GetBoxChars()
+	if b1.TopLeft != "+" || b1.Vertical != "|" {
+		t.Errorf("expected ASCIIBoxChars when ForceASCII is true, got %+v", b1)
+	}
+
+	// Explicitly pass true/false
+	ForceASCII = false
+	b2 := GetBoxChars(true)
+	if b2.TopLeft != "+" {
+		t.Errorf("expected ASCIIBoxChars when passing true")
+	}
+
+	b3 := GetBoxChars(false)
+	if b3.TopLeft != "┌" {
+		t.Errorf("expected UnicodeBoxChars when passing false")
+	}
+}
+
+func TestRenderTUIDashboard_ASCIISplitView(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "active@example.com", Source: "oauth"},
+			{Email: "other@example.com", Source: "ide"},
+		},
+	}
+	quotas := map[string]*AccountQuota{
+		"active@example.com": {
+			Email:       "active@example.com",
+			LowestLimit: 8.5, // Critical quota
+			Gemini5h:    8.5,
+			GeminiWeek:  40.0,
+			Claude5h:    85.0,
+			LastChecked: time.Now(),
+		},
+	}
+
+	// Render in ASCII mode
+	out := RenderTUIDashboardString(vault, "active@example.com", 0, quotas, "ASCII Banner", 100, TUIRenderOptions{
+		ASCII: true,
+	})
+
+	// 1. Box chars: should contain + and - and |, but NOT ┌, ─, │
+	if !strings.Contains(out, "+") || !strings.Contains(out, "|") || !strings.Contains(out, "-") {
+		t.Errorf("expected ASCII box chars in output, got:\n%s", out)
+	}
+	if strings.Contains(out, "┌") || strings.Contains(out, "┐") || strings.Contains(out, "└") || strings.Contains(out, "┘") || strings.Contains(out, "─") || strings.Contains(out, "│") {
+		t.Errorf("ASCII mode should not contain Unicode box chars, got:\n%s", out)
+	}
+
+	// 2. Emoji fallback: Active bullet should be [*], inactive should be [ ]
+	if !strings.Contains(out, "[*]") {
+		t.Errorf("expected active account to have [*] bullet in ASCII mode, got:\n%s", out)
+	}
+	if !strings.Contains(out, "[ ]") {
+		t.Errorf("expected inactive account to have [ ] bullet in ASCII mode, got:\n%s", out)
+	}
+	if strings.Contains(out, "🟢") || strings.Contains(out, "⚪") {
+		t.Errorf("ASCII mode should not contain green/white circle emoji, got:\n%s", out)
+	}
+
+	// 3. Critical warning banner should use [!] instead of ⚠️
+	if !strings.Contains(out, "[!] CRITICAL:") {
+		t.Errorf("expected [!] CRITICAL warning in ASCII mode, got:\n%s", out)
+	}
+	if strings.Contains(out, "⚠️") {
+		t.Errorf("ASCII mode should not contain warning emoji ⚠️")
+	}
+
+	// 4. Progress bar fallback: should use #, =, - instead of █, ░
+	if strings.Contains(out, "█") || strings.Contains(out, "░") {
+		t.Errorf("ASCII mode should not contain block characters █ or ░, got:\n%s", out)
+	}
+
+	// 5. Navigation legend should use Up/Dn instead of ↑/↓
+	if strings.Contains(out, "↑") || strings.Contains(out, "↓") {
+		t.Errorf("ASCII mode should not contain arrow characters ↑ or ↓, got:\n%s", out)
+	}
+}
+
+func TestRenderTUIDashboard_ASCIIStackedView(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "stacked@example.com", Source: "oauth"},
+		},
+	}
+	quotas := map[string]*AccountQuota{
+		"stacked@example.com": {
+			Email:       "stacked@example.com",
+			LowestLimit: 95.0,
+			Gemini5h:    95.0,
+			GeminiWeek:  95.0,
+			Claude5h:    95.0,
+			LastChecked: time.Now(),
+		},
+	}
+
+	// Width 65 triggers stacked view
+	out := RenderTUIDashboardString(vault, "stacked@example.com", 0, quotas, "", 65, TUIRenderOptions{
+		ASCII: true,
+	})
+
+	if strings.Contains(out, "┌") || strings.Contains(out, "│") {
+		t.Errorf("ASCII stacked view should not contain Unicode box chars")
+	}
+	if !strings.Contains(out, "+") || !strings.Contains(out, "|") {
+		t.Errorf("ASCII stacked view should contain + and |")
+	}
+	if !strings.Contains(out, "[*]") {
+		t.Errorf("expected [*] active bullet in ASCII stacked view")
+	}
+}
+
+func TestBuildMiniBar_ASCIIAndUnicode(t *testing.T) {
+	// Unicode mode
+	uBar := buildMiniBar(80.0, false)
+	if !strings.Contains(uBar, "█") || !strings.Contains(uBar, "░") {
+		t.Errorf("expected Unicode block chars in uBar, got: %s", uBar)
+	}
+
+	// ASCII mode high (>= 50%) -> # and -
+	aBarHigh := buildMiniBar(80.0, true)
+	if !strings.Contains(aBarHigh, "#") || !strings.Contains(aBarHigh, "-") {
+		t.Errorf("expected # and - in aBarHigh, got: %s", aBarHigh)
+	}
+	if strings.Contains(aBarHigh, "█") || strings.Contains(aBarHigh, "░") {
+		t.Errorf("aBarHigh should not contain Unicode block chars: %s", aBarHigh)
+	}
+
+	// ASCII mode low (< 50%) -> = and -
+	aBarLow := buildMiniBar(30.0, true)
+	if !strings.Contains(aBarLow, "=") || !strings.Contains(aBarLow, "-") {
+		t.Errorf("expected = and - in aBarLow, got: %s", aBarLow)
+	}
+}
+
+func TestFormatTUIProgressBar(t *testing.T) {
+	// Unicode
+	uBar := formatTUIProgressBar(60.0, 10, false, false)
+	if !strings.Contains(uBar, "█") || !strings.Contains(uBar, "░") {
+		t.Errorf("expected Unicode block chars, got: %s", uBar)
+	}
+
+	// ASCII high (>= 50%)
+	aBarHigh := formatTUIProgressBar(80.0, 10, false, true)
+	if !strings.Contains(aBarHigh, "########--") {
+		t.Errorf("expected ########-- in aBarHigh, got: %s", aBarHigh)
+	}
+
+	// ASCII mid/low (< 50%)
+	aBarLow := formatTUIProgressBar(30.0, 10, false, true)
+	if !strings.Contains(aBarLow, "===-------") {
+		t.Errorf("expected ===------- in aBarLow, got: %s", aBarLow)
+	}
+}
+

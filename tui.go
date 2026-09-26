@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -416,10 +417,122 @@ func formatResetCountdown(detail ModelQuotaDetail) string {
 	return fmt.Sprintf("%s(Active)%s", ColorDim, ColorReset)
 }
 
+// BoxChars represents a set of box-drawing border characters for TUI rendering
+type BoxChars struct {
+	TopLeft     string
+	TopRight    string
+	BottomLeft  string
+	BottomRight string
+	Horizontal  string
+	Vertical    string
+	TeeLeft     string
+	TeeRight    string
+	TeeTop      string
+	TeeBottom   string
+	Cross       string
+}
+
+// UnicodeBoxChars contains standard UTF-8 box-drawing characters
+var UnicodeBoxChars = BoxChars{
+	TopLeft:     "┌",
+	TopRight:    "┐",
+	BottomLeft:  "└",
+	BottomRight: "┘",
+	Horizontal:  "─",
+	Vertical:    "│",
+	TeeLeft:     "├",
+	TeeRight:    "┤",
+	TeeTop:      "┬",
+	TeeBottom:   "┴",
+	Cross:       "┼",
+}
+
+// ASCIIBoxChars contains plain ASCII equivalents for legacy/incompatible terminals
+var ASCIIBoxChars = BoxChars{
+	TopLeft:     "+",
+	TopRight:    "+",
+	BottomLeft:  "+",
+	BottomRight: "+",
+	Horizontal:  "-",
+	Vertical:    "|",
+	TeeLeft:     "+",
+	TeeRight:    "+",
+	TeeTop:      "+",
+	TeeBottom:   "+",
+	Cross:       "+",
+}
+
+// ForceASCII allows forcing ASCII mode programmatically or via CLI flag
+var ForceASCII bool
+
+// IsUnicodeSupported checks terminal capability via environment variables (WT_SESSION, ConEmuPID)
+func IsUnicodeSupported() bool {
+	if os.Getenv("WT_SESSION") != "" || os.Getenv("ConEmuPID") != "" {
+		return true
+	}
+	return false
+}
+
+// GetBoxChars returns the active BoxChars (Unicode or ASCII) based on capability and options
+func GetBoxChars(isASCII ...bool) BoxChars {
+	if len(isASCII) > 0 {
+		if isASCII[0] {
+			return ASCIIBoxChars
+		}
+		return UnicodeBoxChars
+	}
+	if ForceASCII || !IsUnicodeSupported() {
+		return ASCIIBoxChars
+	}
+	return UnicodeBoxChars
+}
+
+// formatTUIProgressBar renders a progress bar using either Unicode block chars or ASCII #=- fallback
+func formatTUIProgressBar(pct float64, width int, withColor bool, isASCII bool) string {
+	if !isASCII {
+		return FormatProgressBar(pct, width, withColor)
+	}
+
+	if width <= 0 {
+		width = 10
+	}
+	clamped := math.Max(0, math.Min(100, pct))
+	filledLen := int(math.Round((clamped / 100.0) * float64(width)))
+	if filledLen > width {
+		filledLen = width
+	}
+	emptyLen := width - filledLen
+
+	fillChar := "#"
+	if pct < 50.0 {
+		fillChar = "="
+	}
+	emptyChar := "-"
+
+	bar := strings.Repeat(fillChar, filledLen) + strings.Repeat(emptyChar, emptyLen)
+
+	if !withColor {
+		return fmt.Sprintf("[%s] %5.1f%%", bar, pct)
+	}
+
+	var color string
+	if pct >= 50.0 {
+		color = ColorBoldGreen
+	} else if pct >= 20.0 {
+		color = ColorBoldYellow
+	} else {
+		color = ColorBoldRed
+	}
+
+	return fmt.Sprintf("%s[%s]%s %s%5.1f%%%s", color, bar, ColorReset, color, pct, ColorReset)
+}
+
 // TUIRenderOptions provides extra rendering options such as async fetching spinner state
 type TUIRenderOptions struct {
 	Fetching     map[string]bool
 	SpinnerFrame int
+	ASCII        bool
+	UseUnicode   bool
 }
 
 // RenderTUIDashboard renders responsive dashboard directly to stdout
@@ -458,9 +571,26 @@ func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, f
 
 	var fetching map[string]bool
 	spinnerFrame := 0
+	asciiMode := false
+
 	if len(opts) > 0 {
 		fetching = opts[0].Fetching
 		spinnerFrame = opts[0].SpinnerFrame
+		if opts[0].ASCII {
+			asciiMode = true
+		} else if opts[0].UseUnicode {
+			asciiMode = false
+		} else if ForceASCII {
+			asciiMode = true
+		} else {
+			asciiMode = !IsUnicodeSupported()
+		}
+	} else {
+		if ForceASCII {
+			asciiMode = true
+		} else {
+			asciiMode = !IsUnicodeSupported()
+		}
 	}
 
 	// Status flags
@@ -477,39 +607,59 @@ func RenderTUIDashboardToWriter(w io.Writer, vault *Vault, activeEmail string, f
 
 	// Check if terminal is narrow (< 80 columns) -> switch to Stacked View
 	if termWidth < 80 {
-		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame)
+		renderStackedView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame, asciiMode)
 	} else {
-		renderSplitView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame)
+		renderSplitView(w, vault, activeDisp, daemonTag, focusedIdx, quotas, bannerMsg, termWidth, fetching, spinnerFrame, asciiMode)
 	}
 }
 
 // renderSplitView renders side-by-side Accounts List and Inspector panes
-func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) {
+func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int, isASCII ...bool) {
+	asciiMode := false
+	if len(isASCII) > 0 {
+		asciiMode = isASCII[0]
+	} else if ForceASCII || !IsUnicodeSupported() {
+		asciiMode = true
+	}
+	box := GetBoxChars(asciiMode)
+
 	boxWidth := termWidth
 	innerBoxWidth := boxWidth - 2
 
 	// Header Box
-	fmt.Fprintf(w, "%s┌%s┐%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TopLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TopRight, ColorReset)
 	headerTitle := " ✦ AGY-SWITCH v2.0 · MULTI-ACCOUNT CONTROLLER ✦ "
-	leftPad := (innerBoxWidth - len(headerTitle)) / 2
+	if asciiMode {
+		headerTitle = " * AGY-SWITCH v2.0 - MULTI-ACCOUNT CONTROLLER * "
+	}
+	titleW := VisibleWidth(headerTitle)
+	leftPad := (innerBoxWidth - titleW) / 2
 	if leftPad < 0 {
 		leftPad = 0
 	}
-	fmt.Fprintf(w, "%s│%s%s%s%s%s│%s\n",
-		ColorBoldCyan,
+	rightPad := innerBoxWidth - leftPad - titleW
+	if rightPad < 0 {
+		rightPad = 0
+	}
+	fmt.Fprintf(w, "%s%s%s%s%s%s%s%s%s\n",
+		ColorBoldCyan, box.Vertical,
 		strings.Repeat(" ", leftPad),
 		ColorBoldGreen, headerTitle, ColorReset,
-		strings.Repeat(" ", innerBoxWidth-leftPad-len(headerTitle)),
-		ColorBoldCyan)
+		strings.Repeat(" ", rightPad),
+		ColorBoldCyan, box.Vertical)
 
-	infoLine := fmt.Sprintf(" ACTIVE: %s  •  AUTOSWITCH: ON (<10%%)  •  %s", activeDisp, daemonTag)
-	fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(infoLine, innerBoxWidth), ColorBoldCyan)
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	infoSep := "  •  "
+	if asciiMode {
+		infoSep = "  -  "
+	}
+	infoLine := fmt.Sprintf(" ACTIVE: %s%sAUTOSWITCH: ON (<10%%)%s%s", activeDisp, infoSep, infoSep, daemonTag)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(infoLine, innerBoxWidth), box.Vertical, ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TeeRight, ColorReset)
 
 	if vault == nil || len(vault.Accounts) == 0 {
 		emptyMsg := " (No accounts found in vault. Press 's' to sync from IDE or 'a' to add.)"
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(emptyMsg, innerBoxWidth), ColorBoldCyan)
-		fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(emptyMsg, innerBoxWidth), box.Vertical, ColorReset)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.BottomLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.BottomRight, ColorReset)
 		return
 	}
 
@@ -520,23 +670,28 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 	} else if boxWidth < 95 {
 		leftWidth = 52
 	}
-	rightWidth := innerBoxWidth - leftWidth - 1 // 1 for column divider '│'
+	rightWidth := innerBoxWidth - leftWidth - 1 // 1 for column divider box.Vertical
 
 	// Titles
-	leftTitle := fmt.Sprintf("  ACCOUNTS (%d) [↑/↓ to focus]", len(vault.Accounts))
+	navKey := "↑/↓"
+	if asciiMode {
+		navKey = "Up/Dn"
+	}
+	leftTitle := fmt.Sprintf("  ACCOUNTS (%d) [%s to focus]", len(vault.Accounts), navKey)
 	focusedEmail := ""
 	if focusedIdx >= 0 && focusedIdx < len(vault.Accounts) {
 		focusedEmail = vault.Accounts[focusedIdx].Email
 	}
 	rightTitle := fmt.Sprintf("  INSPECTOR: %s", focusedEmail)
 
-	fmt.Fprintf(w, "%s│%s%s│%s%s│%s\n",
-		ColorBoldCyan,
+	fmt.Fprintf(w, "%s%s%s%s%s%s%s%s%s\n",
+		ColorBoldCyan, box.Vertical,
 		ColorBold, PadRight(leftTitle, leftWidth),
-		ColorBoldCyan,
+		ColorBoldCyan, box.Vertical,
 		ColorBold+PadRight(rightTitle, rightWidth)+ColorBoldCyan,
+		box.Vertical,
 		ColorReset)
-	fmt.Fprintf(w, "%s├%s┼%s┤%s\n", ColorBoldCyan, strings.Repeat("─", leftWidth), strings.Repeat("─", rightWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, leftWidth), box.Cross, strings.Repeat(box.Horizontal, rightWidth), box.TeeRight, ColorReset)
 
 	var focusedAcc *Account
 	var focusedQuota *AccountQuota
@@ -551,7 +706,7 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 		}
 	}
 
-	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, rightWidth, focusedFetching, spinnerFrame)
+	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, rightWidth, focusedFetching, spinnerFrame, asciiMode)
 
 	totalRows := len(vault.Accounts)
 	if len(inspectorLines) > totalRows {
@@ -581,6 +736,12 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 			if isActive {
 				bullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
 			}
+			if asciiMode {
+				bullet = fmt.Sprintf("%s[ ]%s", ColorGray, ColorReset)
+				if isActive {
+					bullet = fmt.Sprintf("%s[*]%s", ColorBoldGreen, ColorReset)
+				}
+			}
 
 			sourceLabel := "oauth"
 			if acc.Source == "ide" {
@@ -588,14 +749,20 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 			}
 			sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
 
-			// Progress bar quota terpadu: [████████░░] 78.5%
+			// Progress bar quota terpadu: [████████░░] 78.5% or [########--] 78.5%
 			quotaStr := fmt.Sprintf("%s[░░░░░░░░░░] --.-%%%s", ColorDim, ColorReset)
+			if asciiMode {
+				quotaStr = fmt.Sprintf("%s[----------] --.-%%%s", ColorDim, ColorReset)
+			}
 			if quotas != nil && quotas[acc.Email] != nil {
-				quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 10, true)
+				quotaStr = formatTUIProgressBar(quotas[acc.Email].LowestLimit, 10, true, asciiMode)
 			}
 
 			// Calculate space for email
 			emailMax := leftWidth - 36
+			if asciiMode {
+				emailMax = leftWidth - 37
+			}
 			if emailMax < 10 {
 				emailMax = 10
 			}
@@ -634,71 +801,102 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 			rightCell = inspectorLines[r]
 		}
 
-		fmt.Fprintf(w, "%s│%s%s│%s%s│%s\n",
-			ColorBoldCyan,
+		fmt.Fprintf(w, "%s%s%s%s%s%s%s%s\n",
+			ColorBoldCyan, box.Vertical,
 			PadRight(leftCell, leftWidth),
-			ColorBoldCyan,
+			ColorBoldCyan, box.Vertical,
 			PadRight(rightCell, rightWidth),
-			ColorBoldCyan,
+			ColorBoldCyan+box.Vertical,
 			ColorReset)
 	}
 
 	// Bottom Box
-	fmt.Fprintf(w, "%s├%s┴%s┤%s\n", ColorBoldCyan, strings.Repeat("─", leftWidth), strings.Repeat("─", rightWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, leftWidth), box.TeeBottom, strings.Repeat(box.Horizontal, rightWidth), box.TeeRight, ColorReset)
 
 	// Critical quota warning if active account has < 10%
 	if quotas != nil && quotas[activeDisp] != nil && IsQuotaCritical(quotas[activeDisp], DefaultCriticalQuotaThreshold) {
-		critMsg := fmt.Sprintf(" ⚠️ CRITICAL: Active account quota is %.1f%%! Press [b] to switch to best available",
-			quotas[activeDisp].LowestLimit)
-		fmt.Fprintf(w, "%s│%s%s%s│%s\n", ColorBoldCyan, ColorBoldRed, PadRight(critMsg, innerBoxWidth), ColorBoldCyan, ColorReset)
+		warnIcon := "⚠️"
+		if asciiMode {
+			warnIcon = "[!]"
+		}
+		critMsg := fmt.Sprintf(" %s CRITICAL: Active account quota is %.1f%%! Press [b] to switch to best available",
+			warnIcon, quotas[activeDisp].LowestLimit)
+		fmt.Fprintf(w, "%s%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, ColorBoldRed, PadRight(critMsg, innerBoxWidth), ColorBoldCyan+box.Vertical, ColorReset)
 	}
 
 	if bannerMsg != "" {
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(" "+bannerMsg, innerBoxWidth), ColorBoldCyan)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(" "+bannerMsg, innerBoxWidth), ColorBoldCyan+box.Vertical, ColorReset)
 	}
 
 	// Navigation Legend
 	navLegend := " [↑/↓] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [s] Sync  [a] Add  [w] Watcher  [q] Quit "
-	fmt.Fprintf(w, "%s│%s%s%s│%s\n",
-		ColorBoldCyan,
-		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan,
+	if asciiMode {
+		navLegend = " [Up/Dn] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [s] Sync  [a] Add  [w] Watcher  [q] Quit "
+	}
+	fmt.Fprintf(w, "%s%s%s%s%s%s\n",
+		ColorBoldCyan, box.Vertical,
+		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan+box.Vertical,
 		ColorReset)
-	fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.BottomLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.BottomRight, ColorReset)
 }
 
 // renderStackedView renders single-column stacked view when terminal width < 80
-func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int) {
+func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, focusedIdx int, quotas map[string]*AccountQuota, bannerMsg string, termWidth int, fetching map[string]bool, spinnerFrame int, isASCII ...bool) {
+	asciiMode := false
+	if len(isASCII) > 0 {
+		asciiMode = isASCII[0]
+	} else if ForceASCII || !IsUnicodeSupported() {
+		asciiMode = true
+	}
+	box := GetBoxChars(asciiMode)
+
 	innerBoxWidth := termWidth - 2
 
 	// Header Box
-	fmt.Fprintf(w, "%s┌%s┐%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TopLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TopRight, ColorReset)
 	headerTitle := " ✦ AGY-SWITCH v2.0 · MULTI-ACCOUNT ✦ "
-	leftPad := (innerBoxWidth - len(headerTitle)) / 2
+	if asciiMode {
+		headerTitle = " * AGY-SWITCH v2.0 - MULTI-ACCOUNT * "
+	}
+	titleW := VisibleWidth(headerTitle)
+	leftPad := (innerBoxWidth - titleW) / 2
 	if leftPad < 0 {
 		leftPad = 0
 	}
-	fmt.Fprintf(w, "%s│%s%s%s%s%s│%s\n",
-		ColorBoldCyan,
+	rightPad := innerBoxWidth - leftPad - titleW
+	if rightPad < 0 {
+		rightPad = 0
+	}
+	fmt.Fprintf(w, "%s%s%s%s%s%s%s%s%s\n",
+		ColorBoldCyan, box.Vertical,
 		strings.Repeat(" ", leftPad),
 		ColorBoldGreen, headerTitle, ColorReset,
-		strings.Repeat(" ", innerBoxWidth-leftPad-len(headerTitle)),
-		ColorBoldCyan)
+		strings.Repeat(" ", rightPad),
+		ColorBoldCyan, box.Vertical)
 
-	infoLine := fmt.Sprintf(" ACTIVE: %s  •  %s", activeDisp, daemonTag)
-	fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(infoLine, innerBoxWidth), ColorBoldCyan)
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	infoSep := "  •  "
+	if asciiMode {
+		infoSep = "  -  "
+	}
+	infoLine := fmt.Sprintf(" ACTIVE: %s%s%s", activeDisp, infoSep, daemonTag)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(infoLine, innerBoxWidth), box.Vertical, ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TeeRight, ColorReset)
 
 	if vault == nil || len(vault.Accounts) == 0 {
 		emptyMsg := " (No accounts in vault. Press 's' to sync or 'a' to add.)"
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(emptyMsg, innerBoxWidth), ColorBoldCyan)
-		fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(emptyMsg, innerBoxWidth), box.Vertical, ColorReset)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.BottomLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.BottomRight, ColorReset)
 		return
 	}
 
 	// Section 1: Accounts List
-	accountsTitle := fmt.Sprintf("  ACCOUNTS (%d) [↑/↓ to focus, ENTER to switch]", len(vault.Accounts))
-	fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(accountsTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	navKey := "↑/↓"
+	if asciiMode {
+		navKey = "Up/Dn"
+	}
+	accountsTitle := fmt.Sprintf("  ACCOUNTS (%d) [%s to focus, ENTER to switch]", len(vault.Accounts), navKey)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, ColorBold+PadRight(accountsTitle, innerBoxWidth), box.Vertical, ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TeeRight, ColorReset)
 
 	for r, acc := range vault.Accounts {
 		isActive := strings.EqualFold(acc.Email, activeDisp)
@@ -716,6 +914,12 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		if isActive {
 			bullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
 		}
+		if asciiMode {
+			bullet = fmt.Sprintf("%s[ ]%s", ColorGray, ColorReset)
+			if isActive {
+				bullet = fmt.Sprintf("%s[*]%s", ColorBoldGreen, ColorReset)
+			}
+		}
 
 		sourceLabel := "oauth"
 		if acc.Source == "ide" {
@@ -723,12 +927,18 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		}
 		sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
 
-		quotaStr := fmt.Sprintf("%s[░░░░░░░░░░] --.-%%%s", ColorDim, ColorReset)
+		quotaStr := fmt.Sprintf("%s[░░░░░░░░] --.-%%%s", ColorDim, ColorReset)
+		if asciiMode {
+			quotaStr = fmt.Sprintf("%s[--------] --.-%%%s", ColorDim, ColorReset)
+		}
 		if quotas != nil && quotas[acc.Email] != nil {
-			quotaStr = FormatProgressBar(quotas[acc.Email].LowestLimit, 8, true)
+			quotaStr = formatTUIProgressBar(quotas[acc.Email].LowestLimit, 8, true, asciiMode)
 		}
 
 		emailMax := innerBoxWidth - 34
+		if asciiMode {
+			emailMax = innerBoxWidth - 35
+		}
 		if emailMax < 10 {
 			emailMax = 10
 		}
@@ -760,7 +970,7 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 			sourceTag,
 			quotaStr)
 
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(row, innerBoxWidth), ColorBoldCyan)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(row, innerBoxWidth), box.Vertical, ColorReset)
 	}
 
 	// Section 2: Inspector Pane
@@ -779,34 +989,41 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		}
 	}
 
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TeeRight, ColorReset)
 	inspectorTitle := fmt.Sprintf("  INSPECTOR: %s", focusedEmail)
-	fmt.Fprintf(w, "%s│%s%s│%s\n", ColorBoldCyan, ColorBold+PadRight(inspectorTitle, innerBoxWidth), ColorBoldCyan, ColorReset)
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, ColorBold+PadRight(inspectorTitle, innerBoxWidth), box.Vertical, ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TeeRight, ColorReset)
 
-	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, innerBoxWidth, focusedFetching, spinnerFrame)
+	inspectorLines := buildInspectorLines(focusedAcc, focusedQuota, innerBoxWidth, focusedFetching, spinnerFrame, asciiMode)
 	for _, l := range inspectorLines {
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(l, innerBoxWidth), ColorBoldCyan)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(l, innerBoxWidth), box.Vertical, ColorReset)
 	}
 
 	// Footer & Legend
-	fmt.Fprintf(w, "%s├%s┤%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.TeeLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TeeRight, ColorReset)
 
 	if quotas != nil && quotas[activeDisp] != nil && IsQuotaCritical(quotas[activeDisp], DefaultCriticalQuotaThreshold) {
-		critMsg := fmt.Sprintf(" ⚠️ CRITICAL: Quota %.1f%%! Press [b] for best", quotas[activeDisp].LowestLimit)
-		fmt.Fprintf(w, "%s│%s%s%s│%s\n", ColorBoldCyan, ColorBoldRed, PadRight(critMsg, innerBoxWidth), ColorBoldCyan, ColorReset)
+		warnIcon := "⚠️"
+		if asciiMode {
+			warnIcon = "[!]"
+		}
+		critMsg := fmt.Sprintf(" %s CRITICAL: Quota %.1f%%! Press [b] for best", warnIcon, quotas[activeDisp].LowestLimit)
+		fmt.Fprintf(w, "%s%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, ColorBoldRed, PadRight(critMsg, innerBoxWidth), box.Vertical, ColorReset)
 	}
 
 	if bannerMsg != "" {
-		fmt.Fprintf(w, "%s│%s│%s\n", ColorBoldCyan, PadRight(" "+bannerMsg, innerBoxWidth), ColorBoldCyan)
+		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.Vertical, PadRight(" "+bannerMsg, innerBoxWidth), ColorBoldCyan+box.Vertical, ColorReset)
 	}
 
 	navLegend := " [↑/↓] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit "
-	fmt.Fprintf(w, "%s│%s%s%s│%s\n",
-		ColorBoldCyan,
-		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan,
+	if asciiMode {
+		navLegend = " [Up/Dn] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit "
+	}
+	fmt.Fprintf(w, "%s%s%s%s%s%s\n",
+		ColorBoldCyan, box.Vertical,
+		ColorDim, PadRight(navLegend, innerBoxWidth), ColorBoldCyan+box.Vertical,
 		ColorReset)
-	fmt.Fprintf(w, "%s└%s┘%s\n", ColorBoldCyan, strings.Repeat("─", innerBoxWidth), ColorReset)
+	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBoldCyan, box.BottomLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.BottomRight, ColorReset)
 }
 
 // buildInspectorLines generates detailed status, limits, and countdown lines for focused account
@@ -819,32 +1036,50 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 
 	fetching := false
 	spinnerFrame := 0
-	if len(fetchingAndFrame) > 0 {
-		if f, ok := fetchingAndFrame[0].(bool); ok {
-			fetching = f
+	asciiMode := false
+	boolCount := 0
+	for _, arg := range fetchingAndFrame {
+		switch v := arg.(type) {
+		case bool:
+			if boolCount == 0 {
+				fetching = v
+			} else {
+				asciiMode = v
+			}
+			boolCount++
+		case int:
+			spinnerFrame = v
 		}
 	}
-	if len(fetchingAndFrame) > 1 {
-		if sf, ok := fetchingAndFrame[1].(int); ok {
-			spinnerFrame = sf
-		}
+	if ForceASCII {
+		asciiMode = true
 	}
 
 	// Line 1: Source & Token Health
 	sourceTag := fmt.Sprintf("[%s]", acc.Source)
 	status, remaining := CheckAccountTokenHealth(acc)
 	tokenBadge := FormatTokenHealthBadge(status, remaining)
+	if asciiMode {
+		tokenBadge = strings.ReplaceAll(tokenBadge, "🟢", "[*]")
+		tokenBadge = strings.ReplaceAll(tokenBadge, "🟡", "[!]")
+		tokenBadge = strings.ReplaceAll(tokenBadge, "🔴", "[x]")
+		tokenBadge = strings.ReplaceAll(tokenBadge, "⚪", "[ ]")
+	}
 	lines = append(lines, fmt.Sprintf("  Source: %s%-10s%s  %s", ColorDim, sourceTag, ColorReset, tokenBadge))
 
 	// Line 2: Separator
 	lines = append(lines, "")
 
 	if quota == nil {
+		hourglass := "⏳"
+		if asciiMode {
+			hourglass = "[~]"
+		}
 		if fetching {
 			spinRune := GetSpinnerRune(spinnerFrame)
-			lines = append(lines, fmt.Sprintf("  %s⏳ Fetching live quota from network... %c%s", ColorCyan, spinRune, ColorReset))
+			lines = append(lines, fmt.Sprintf("  %s%s Fetching live quota from network... %c%s", ColorCyan, hourglass, spinRune, ColorReset))
 		} else {
-			lines = append(lines, fmt.Sprintf("  %s⏳ Quota details not cached yet.%s", ColorDim, ColorReset))
+			lines = append(lines, fmt.Sprintf("  %s%s Quota details not cached yet.%s", ColorDim, hourglass, ColorReset))
 			lines = append(lines, fmt.Sprintf("  %sPress 'r' to fetch live quotas for all accounts.%s", ColorCyan, ColorReset))
 		}
 		return lines
@@ -852,19 +1087,19 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 
 	// Line 3: Gemini 5-Hour Limit + Progress bar + Reset countdown
 	g5hDetail := getModelQuotaDetail(quota, "gemini", "5h")
-	g5hBar := buildMiniBar(g5hDetail.Percentage)
+	g5hBar := buildMiniBar(g5hDetail.Percentage, asciiMode)
 	g5hCountdown := formatResetCountdown(g5hDetail)
 	lines = append(lines, fmt.Sprintf("  Gemini 5-Hour:   %s %5.1f%% %s", g5hBar, g5hDetail.Percentage, g5hCountdown))
 
 	// Line 4: Gemini Weekly Limit + Progress bar + Reset countdown
 	gWkDetail := getModelQuotaDetail(quota, "gemini", "weekly")
-	gWkBar := buildMiniBar(gWkDetail.Percentage)
+	gWkBar := buildMiniBar(gWkDetail.Percentage, asciiMode)
 	gWkCountdown := formatResetCountdown(gWkDetail)
 	lines = append(lines, fmt.Sprintf("  Gemini Weekly:   %s %5.1f%% %s", gWkBar, gWkDetail.Percentage, gWkCountdown))
 
 	// Line 5: Claude & GPT 5-Hour Limit + Progress bar + Reset countdown
 	c5hDetail := getModelQuotaDetail(quota, "claude_gpt", "5h")
-	c5hBar := buildMiniBar(c5hDetail.Percentage)
+	c5hBar := buildMiniBar(c5hDetail.Percentage, asciiMode)
 	c5hCountdown := formatResetCountdown(c5hDetail)
 	lines = append(lines, fmt.Sprintf("  Claude & GPT 5h: %s %5.1f%% %s", c5hBar, c5hDetail.Percentage, c5hCountdown))
 
@@ -888,7 +1123,7 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetchingA
 }
 
 // buildMiniBar renders compact 8-block colored progress bar
-func buildMiniBar(fraction float64) string {
+func buildMiniBar(fraction float64, isASCII ...bool) string {
 	totalBars := 8
 	filled := int((fraction / 100.0) * float64(totalBars))
 	if filled < 0 {
@@ -903,6 +1138,26 @@ func buildMiniBar(fraction float64) string {
 		color = ColorBoldRed
 	} else if fraction < 50.0 {
 		color = ColorBoldYellow
+	}
+
+	ascii := false
+	if len(isASCII) > 0 {
+		ascii = isASCII[0]
+	} else if ForceASCII || !IsUnicodeSupported() {
+		ascii = true
+	}
+
+	if ascii {
+		fillChar := "#"
+		if fraction < 50.0 {
+			fillChar = "="
+		}
+		emptyChar := "-"
+		return fmt.Sprintf("%s[%s%s]%s",
+			color,
+			strings.Repeat(fillChar, filled),
+			strings.Repeat(emptyChar, totalBars-filled),
+			ColorReset)
 	}
 
 	return fmt.Sprintf("%s[%s%s]%s",
