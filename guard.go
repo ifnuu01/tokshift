@@ -3,8 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -218,112 +216,6 @@ func EvaluateGuardWithOptions(vault *Vault, opts GuardOptions) (*GuardResult, er
 
 var inspectLock sync.Mutex
 
-type QuotaCacheFile struct {
-	Accounts map[string]AccountQuota `json:"accounts"`
-}
-
-func getQuotaCachePath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = os.Getenv("USERPROFILE")
-		if home == "" {
-			home = os.Getenv("HOME")
-		}
-		if home == "" {
-			home = "."
-		}
-	}
-	dir := filepath.Join(home, ".gemini", "antigravity-cli")
-	_ = os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, "quota_cache.json")
-}
-
-func loadQuotaCache() map[string]AccountQuota {
-	p := getQuotaCachePath()
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return make(map[string]AccountQuota)
-	}
-	var f QuotaCacheFile
-	if err := json.Unmarshal(data, &f); err != nil || f.Accounts == nil {
-		return make(map[string]AccountQuota)
-	}
-	return f.Accounts
-}
-
-func saveQuotaCache(accounts map[string]AccountQuota) {
-	p := getQuotaCachePath()
-	f := QuotaCacheFile{Accounts: accounts}
-	data, err := json.MarshalIndent(f, "", "  ")
-	if err == nil {
-		_ = os.WriteFile(p, data, 0600)
-	}
-}
-
-// InspectAccountQuota queries quota for an account, respecting a 5-minute cache TTL.
-func InspectAccountQuota(vault *Vault, email string) (*AccountQuota, error) {
-	inspectLock.Lock()
-	defer inspectLock.Unlock()
-
-	cache := loadQuotaCache()
-	if cached, ok := cache[strings.ToLower(email)]; ok {
-		if time.Since(cached.LastChecked) < 5*time.Minute {
-			return &cached, nil
-		}
-	}
-
-	activeEmail := getActiveCLIEmail()
-	if strings.EqualFold(activeEmail, email) {
-		q, err := FetchActiveQuota(15 * time.Second)
-		if err == nil && q != nil {
-			cache[strings.ToLower(email)] = *q
-			saveQuotaCache(cache)
-			return q, nil
-		}
-		if cached, ok := cache[strings.ToLower(email)]; ok {
-			return &cached, nil
-		}
-		return nil, err
-	}
-
-	// For non-active account, check if cached quota exists
-	if cached, ok := cache[strings.ToLower(email)]; ok {
-		return &cached, nil
-	}
-
-	// Inspect by temporary credential swap if account exists in vault
-	if vault != nil {
-		acc, err := vault.Find(email)
-		if err == nil && acc != nil {
-			origCred, _ := ReadCurrentCred()
-			defer func() {
-				if origCred != nil {
-					_ = WriteCurrentCred(origCred)
-				}
-			}()
-
-			var payload TokenPayload
-			payload.Token.AccessToken = acc.AccessToken
-			payload.Token.TokenType = "Bearer"
-			payload.Token.RefreshToken = acc.RefreshToken
-			payload.Token.Expiry = acc.Expiry
-			payload.AuthMethod = "consumer"
-			payload.IDToken = acc.IDToken
-
-			if err := WriteCurrentCred(&payload); err == nil {
-				q, err := FetchActiveQuota(15 * time.Second)
-				if err == nil && q != nil {
-					q.Email = email
-					cache[strings.ToLower(email)] = *q
-					saveQuotaCache(cache)
-					return q, nil
-				}
-			}
-		}
-	}
-
-	return nil, fmt.Errorf("unable to inspect quota for account %s", email)
-}
 
 func parseGuardFlags(args []string) (threshold float64, dryRun bool, isJSON bool) {
 	threshold = 5.0
