@@ -31,7 +31,15 @@ if exist "%TARGET_DIR%" (
 )
 
 echo.
+echo [3/3] Syncing Antigravity IDE Extension (agy-ide-switch)...
+set "IDE_EXT_DIR=%USERPROFILE%\.antigravity-ide\extensions\agy-ide-switch"
+if not exist "%IDE_EXT_DIR%" mkdir "%IDE_EXT_DIR%"
+xcopy /E /I /Y agy-ide-switch "%IDE_EXT_DIR%" >nul 2>&1
+echo [OK] Deployed agy-ide-switch to %IDE_EXT_DIR%
+
+echo.
 echo ========================================================
-echo   Done! You can now run 'agy-switch' from any terminal.
+echo   Done! CLI and IDE Extension deployed to device!
+echo   Run 'Developer: Reload Window' in IDE to activate.
 echo ========================================================
 echo.
