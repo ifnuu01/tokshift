@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -518,7 +519,61 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 	fmt.Printf("%s│%s  ✓  ACTIVE ACCOUNT SWITCHED (IDE & CLI):                  %s│%s\n", ColorBoldGreen, ColorBold, ColorBoldGreen, ColorReset)
 	fmt.Printf("%s│%s     %s%-48s%s %s│%s\n", ColorBoldGreen, ColorReset, ColorBoldGreen, acc.Email, ColorReset, ColorBoldGreen, ColorReset)
 	fmt.Printf("%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldGreen, ColorReset)
-	fmt.Printf("%sAll Antigravity IDE AI completions and 'agy' CLI commands are now using this account.%s\n\n", ColorDim, ColorReset)
+	fmt.Printf("%sAll Antigravity IDE AI completions and new 'agy' CLI commands are now using this account.%s\n\n", ColorDim, ColorReset)
+
+	runningPids := getRunningAGYProcesses()
+	if len(runningPids) > 0 {
+		fmt.Printf("%s[NOTICE]%s Sesi interaktif 'agy' terdeteksi sedang terbuka di terminal lain (PID: %v).\n", ColorYellow, ColorReset, runningPids)
+		fmt.Printf("         Sesi interaktif menyimpan token akun di RAM saat pertama kali dijalankan.\n")
+		fmt.Printf("         👉 Ketik %s/exit%s atau tekan %sCtrl+C%s di terminal tersebut, lalu jalankan %sagy%s kembali.\n",
+			ColorBold, ColorReset, ColorBold, ColorReset, ColorBoldGreen, ColorReset)
+		if source == "cli" {
+			fmt.Printf("         Tutup paksa sesi 'agy' lama tersebut sekarang? [y/N]: ")
+			scanner := bufio.NewScanner(os.Stdin)
+			if scanner.Scan() {
+				ans := strings.ToLower(strings.TrimSpace(scanner.Text()))
+				if ans == "y" || ans == "yes" {
+					for _, pid := range runningPids {
+						if p, err := os.FindProcess(pid); err == nil {
+							_ = p.Kill()
+						}
+					}
+					fmt.Printf("         %s✓ Sesi agy lama telah ditutup. Silakan ketik 'agy' di terminal tersebut.%s\n\n", ColorBoldGreen, ColorReset)
+				} else {
+					fmt.Println()
+				}
+			}
+		} else {
+			fmt.Println()
+		}
+	}
+}
+
+func getRunningAGYProcesses() []int {
+	cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq agy.exe", "/FO", "CSV", "/NH")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(string(out), "\n")
+	var pids []int
+	currentPid := os.Getpid()
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToLower(line), "\"agy.exe\"") {
+			continue
+		}
+		parts := strings.Split(line, ",")
+		if len(parts) >= 2 {
+			pidStr := strings.Trim(parts[1], "\" ")
+			var pid int
+			if n, _ := fmt.Sscanf(pidStr, "%d", &pid); n == 1 && pid != currentPid {
+				pids = append(pids, pid)
+			}
+		}
+	}
+	return pids
 }
 
 func runInteractiveMenu(vault *Vault) {
