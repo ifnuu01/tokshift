@@ -373,6 +373,10 @@ func (qi *QuotaInspector) InspectAccountQuota(vault *Vault, email string) (*Acco
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch quota for %s: %w", targetAcc.Email, err)
 	}
+	// A user switch during the swap means agy may have reported the newly chosen account's quota
+	if !isAlreadyActive && !shouldRestoreAfterInspect(origEmail) {
+		return nil, fmt.Errorf("account switched while inspecting %s; quota result discarded", targetAcc.Email)
+	}
 
 	// Ensure email is accurately set
 	quota.Email = targetAcc.Email

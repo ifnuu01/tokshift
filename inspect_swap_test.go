@@ -111,6 +111,35 @@ func TestInspectSwap_UserSwitchIsNotReverted(t *testing.T) {
 	}
 }
 
+func TestInspectSwap_SwitchInSameProcessIsNotReverted(t *testing.T) {
+	isolateInspectSwap(t)
+	credStore := newMockCredStore("active@example.com")
+	vault := &Vault{Accounts: []Account{
+		{Email: "active@example.com", RefreshToken: "r1"},
+		{Email: "other@example.com", RefreshToken: "r2", AccessToken: "a2", Expiry: time.Now().Add(time.Hour)},
+		{Email: "chosen@example.com", RefreshToken: "r3"},
+	}}
+	inspector := &QuotaInspector{
+		Cache:     NewQuotaCache(filepath.Join(t.TempDir(), "quota_cache.json")),
+		ReadCred:  credStore.Read,
+		WriteCred: credStore.Write,
+		FetchQuota: func(timeout time.Duration) (*AccountQuota, error) {
+			// The user switches in the TUI while the background streamer is mid-inspection
+			p := &TokenPayload{IDToken: createMockIDToken("chosen@example.com")}
+			_ = credStore.Write(p)
+			noteSwitchDuringInspectSwap("chosen@example.com")
+			return &AccountQuota{LowestLimit: 10}, nil
+		},
+	}
+
+	if _, err := inspector.InspectAccountQuota(vault, "other@example.com"); err == nil {
+		t.Errorf("expected quota result discarded after a mid-inspection switch")
+	}
+	if cur, _ := credStore.Read(); ExtractEmailFromIDToken(cur.IDToken) != "chosen@example.com" {
+		t.Errorf("user's switch was reverted by the inspection restore, active is %q", ExtractEmailFromIDToken(cur.IDToken))
+	}
+}
+
 func TestInspectSwap_CrashedSwapIsRecovered(t *testing.T) {
 	isolateInspectSwap(t)
 	// A dead owner (PID that can't exist) left the credential swapped

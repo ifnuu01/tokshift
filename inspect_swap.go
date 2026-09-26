@@ -100,11 +100,12 @@ func claimInspectSwap(originalEmail string) error {
 	return ErrInspectSwapBusy
 }
 
-// noteSwitchDuringInspectSwap records a real user switch made while another process holds a swap,
-// so that process restores nothing afterwards instead of reverting the user's choice.
+// noteSwitchDuringInspectSwap records a real user switch made while a swap is in progress (in
+// another process or in this one, e.g. the TUI's background quota streamer), so the swap owner
+// restores nothing afterwards instead of reverting the user's choice.
 func noteSwitchDuringInspectSwap(email string) {
 	m := readInspectSwapMarker()
-	if !m.isLive() || m.PID == os.Getpid() {
+	if !m.isLive() {
 		return
 	}
 	m.OriginalEmail = email
