@@ -301,11 +301,11 @@ func showStatus(vault *Vault) {
 		if activeQuota != nil {
 			quotaSuffix = " " + FormatCompactQuota(activeQuota, true)
 		}
-		fmt.Printf("  Active CLI Account : %s● %s%s%s\n", ColorBoldGreen, activeEmail, ColorReset, quotaSuffix)
+		fmt.Printf("  Active Account (IDE & CLI) : %s● %s%s%s\n", ColorBoldGreen, activeEmail, ColorReset, quotaSuffix)
 	} else {
-		fmt.Printf("  Active CLI Account : %s(none detected / logged out)%s\n", ColorYellow, ColorReset)
+		fmt.Printf("  Active Account (IDE & CLI) : %s(none detected / logged out)%s\n", ColorYellow, ColorReset)
 	}
-	fmt.Printf("  Accounts in Vault  : %s%d account(s)%s\n", ColorBold, len(vault.Accounts), ColorReset)
+	fmt.Printf("  Accounts in Vault          : %s%d account(s)%s\n", ColorBold, len(vault.Accounts), ColorReset)
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
 
 	for i, acc := range vault.Accounts {
@@ -314,13 +314,17 @@ func showStatus(vault *Vault) {
 		tag := ""
 		if isActive {
 			statusBullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
-			tag = fmt.Sprintf(" %s[ACTIVE CLI]%s", ColorBoldGreen, ColorReset)
+			tag = fmt.Sprintf(" %s[ACTIVE (IDE & CLI)]%s", ColorBoldGreen, ColorReset)
 			if activeQuota != nil {
 				tag += " " + FormatCompactQuota(activeQuota, true)
 			}
 		}
-		sourceTag := fmt.Sprintf("%s(%s)%s", ColorDim, acc.Source, ColorReset)
-		fmt.Printf("  %s[%d]%s  %s  %-32s %s%s\n", ColorBold, i+1, ColorReset, statusBullet, acc.Email, sourceTag, tag)
+		sourceLabel := "oauth"
+		if acc.Source == "ide" {
+			sourceLabel = "ide-sync"
+		}
+		sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
+		fmt.Printf("  %s[%d]%s  %s  %-32s %-12s%s\n", ColorBold, i+1, ColorReset, statusBullet, acc.Email, sourceTag, tag)
 	}
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n\n", ColorGray, ColorReset)
 }
@@ -511,10 +515,10 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 
 	fmt.Println()
 	fmt.Printf("%s╭──────────────────────────────────────────────────────────╮%s\n", ColorBoldGreen, ColorReset)
-	fmt.Printf("%s│%s  ✓  ACTIVE CLI ACCOUNT SWITCHED TO:                       %s│%s\n", ColorBoldGreen, ColorBold, ColorBoldGreen, ColorReset)
+	fmt.Printf("%s│%s  ✓  ACTIVE ACCOUNT SWITCHED (IDE & CLI):                  %s│%s\n", ColorBoldGreen, ColorBold, ColorBoldGreen, ColorReset)
 	fmt.Printf("%s│%s     %s%-48s%s %s│%s\n", ColorBoldGreen, ColorReset, ColorBoldGreen, acc.Email, ColorReset, ColorBoldGreen, ColorReset)
 	fmt.Printf("%s╰──────────────────────────────────────────────────────────╯%s\n", ColorBoldGreen, ColorReset)
-	fmt.Printf("%sAll 'agy' commands in terminal and Orca panes are now using this account.%s\n\n", ColorDim, ColorReset)
+	fmt.Printf("%sAll Antigravity IDE AI completions and 'agy' CLI commands are now using this account.%s\n\n", ColorDim, ColorReset)
 }
 
 func runInteractiveMenu(vault *Vault) {
@@ -532,13 +536,17 @@ func runInteractiveMenu(vault *Vault) {
 		tag := ""
 		if isActive {
 			bullet = fmt.Sprintf("%s🟢%s", ColorBoldGreen, ColorReset)
-			tag = fmt.Sprintf(" %s[ACTIVE CLI]%s", ColorBoldGreen, ColorReset)
+			tag = fmt.Sprintf(" %s[ACTIVE (IDE & CLI)]%s", ColorBoldGreen, ColorReset)
 			if activeQuota != nil {
 				tag += " " + FormatCompactQuota(activeQuota, true)
 			}
 		}
-		sourceTag := fmt.Sprintf("%s(%s)%s", ColorDim, acc.Source, ColorReset)
-		fmt.Printf("  %s[%d]%s  %s  %-32s %s%s\n", ColorBold, i+1, ColorReset, bullet, acc.Email, sourceTag, tag)
+		sourceLabel := "oauth"
+		if acc.Source == "ide" {
+			sourceLabel = "ide-sync"
+		}
+		sourceTag := fmt.Sprintf("%s[%s]%s", ColorDim, sourceLabel, ColorReset)
+		fmt.Printf("  %s[%d]%s  %s  %-32s %-12s%s\n", ColorBold, i+1, ColorReset, bullet, acc.Email, sourceTag, tag)
 	}
 
 	fmt.Printf("%s  ──────────────────────────────────────────────────────────%s\n", ColorGray, ColorReset)
