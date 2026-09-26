@@ -62,58 +62,27 @@ function runAgySwitch(args) {
   });
 }
 
-// ==================== Protobuf Builders for USS ====================
-
-function encodeVarint(value) {
-  const bytes = [];
-  if (value === 0) return Buffer.from([0]);
-  while (value > 0x7F) {
-    bytes.push((value & 0x7F) | 0x80);
-    value = Math.floor(value / 128);
-  }
-  bytes.push(value & 0x7F);
-  return Buffer.from(bytes);
-}
-
-function encodeTag(fieldNumber, wireType) {
-  return encodeVarint((fieldNumber << 3) | wireType);
-}
-
-function encodeString(fieldNumber, value) {
-  const buf = Buffer.from(value || '', 'utf-8');
-  return Buffer.concat([encodeTag(fieldNumber, 2), encodeVarint(buf.length), buf]);
-}
-
-function encodeMessage(fieldNumber, buf) {
-  return Buffer.concat([encodeTag(fieldNumber, 2), encodeVarint(buf.length), buf]);
-}
-
-function encodeVarintField(fieldNumber, value) {
-  return Buffer.concat([encodeTag(fieldNumber, 0), encodeVarint(value)]);
-}
+// ==================== IDE Runtime Integration ====================
 
 /**
- * Build serialized protobuf UserStatus payload for Antigravity's USS IPC
+ * Safely terminate language server daemon and reload window to restore fresh credentials and model catalog
  */
-function buildUserStatusUpdate(name, email) {
-  const displayName = name || (email ? email.split('@')[0] : 'User');
-  const proto = Buffer.concat([
-    encodeVarintField(2, 1),
-    encodeString(3, displayName),
-    encodeString(7, email || '')
-  ]);
-  const row = encodeString(1, proto.toString('base64'));
-  const update = Buffer.concat([
-    encodeString(1, 'userStatusSentinelKey'),
-    encodeMessage(2, row)
-  ]);
-  return Buffer.concat([
-    encodeString(1, 'uss-userStatus'),
-    encodeMessage(5, update)
-  ]).toString('base64');
-}
+async function killLanguageServerAndReload() {
+  try {
+    await vscode.commands.executeCommand('antigravity.killLanguageServerAndReloadWindow');
+    return;
+  } catch (e) {
+    // If antigravity-specific command is not found, use fallback
+  }
 
-// ==================== IDE Runtime Integration ====================
+  try {
+    execFile('taskkill', ['/F', '/IM', 'language_server_windows_x64.exe'], { windowsHide: true }, () => {
+      vscode.commands.executeCommand('workbench.action.reloadWindow');
+    });
+  } catch {
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
+}
 
 /**
  * Apply fresh token session to Antigravity IDE internal runtime (USS & Language Server)
@@ -123,17 +92,7 @@ async function applyToIDERuntime(data) {
 
   const uss = vscode.antigravityUnifiedStateSync;
   if (uss) {
-    // 1. Update visual profile & avatar in the IDE GUI
-    try {
-      if (typeof uss.pushSerializedUpdateIPC === 'function') {
-        const payload = buildUserStatusUpdate(data.name, data.email);
-        await uss.pushSerializedUpdateIPC(payload);
-      }
-    } catch (e) {
-      console.warn('USS pushSerializedUpdateIPC error:', e);
-    }
-
-    // 2. Set OAuth tokens for IDE AI models & completions
+    // Set OAuth tokens for IDE AI models & completions without overwriting userStatus
     if (uss.OAuthPreferences && typeof uss.OAuthPreferences.setOAuthTokenInfo === 'function') {
       try {
         await uss.OAuthPreferences.setOAuthTokenInfo({
@@ -149,56 +108,18 @@ async function applyToIDERuntime(data) {
     }
   }
 
-  // 3. Trigger IDE Session Event Handlers
+  // Trigger IDE Session Event Handlers
   try {
     await vscode.commands.executeCommand('antigravity.handleAuthRefresh');
-  } catch (e) {
-    console.warn('handleAuthRefresh error:', e);
-  }
+  } catch {}
 
-  // 4. Notify Language Server
-  notifyLanguageServer();
+  // Attempt in-place language server restart if available
+  try {
+    await vscode.commands.executeCommand('antigravity.restartLanguageServer');
+  } catch {}
 
   currentAppliedEmail = data.email.toLowerCase();
   lastAlertLevel = null; // Reset alert state on account switch
-}
-
-/**
- * Send RegisterGdmUser RPC to active Language Server instances
- */
-async function notifyLanguageServer() {
-  try {
-    const cmd = "Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like '*language_server_win*' } | Select-Object -ExpandProperty CommandLine";
-    execFile('powershell', ['-NoProfile', '-Command', cmd], { windowsHide: true }, (err, stdout) => {
-      if (err || !stdout) return;
-      const lines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        const portMatch = line.match(/--(?:extension_server_port|https_server_port)[=\s]+(\d+)/);
-        const csrfMatch = line.match(/--(?:csrf_token|extension_server_csrf_token)[\s=]+([\w-]+)/);
-        if (portMatch && csrfMatch) {
-          const port = parseInt(portMatch[1], 10);
-          const csrf = csrfMatch[1];
-          const req = http.request({
-            hostname: '127.0.0.1',
-            port,
-            path: '/exa.language_server_pb.LanguageServerService/RegisterGdmUser',
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/proto',
-              'Connect-Protocol-Version': '1',
-              'x-codeium-csrf-token': csrf,
-              'Content-Length': '0'
-            },
-            timeout: 3000
-          }, () => {});
-          req.on('error', () => {});
-          req.end();
-        }
-      }
-    });
-  } catch {
-    // Non-fatal
-  }
 }
 
 // ==================== Quota Engine & Status Bar ====================
@@ -475,14 +396,14 @@ async function handleSwitchAccount() {
         const autoReload = config.get('autoReloadOnSwitch', false);
 
         if (autoReload) {
-          await vscode.commands.executeCommand('workbench.action.reloadWindow');
+          await killLanguageServerAndReload();
         } else {
           const action = await vscode.window.showInformationMessage(
             `✓ Switched Antigravity account to: ${selected.email}. Reload window to restore model catalog?`,
             'Reload Window'
           );
           if (action === 'Reload Window') {
-            await vscode.commands.executeCommand('workbench.action.reloadWindow');
+            await killLanguageServerAndReload();
           }
         }
       } catch (err) {
@@ -522,14 +443,14 @@ async function handleResyncSession() {
       const autoReload = config.get('autoReloadOnSwitch', false);
 
       if (autoReload) {
-        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+        await killLanguageServerAndReload();
       } else {
         const action = await vscode.window.showInformationMessage(
           '✓ Antigravity IDE session resynced. Reload window now to restore model catalog?',
           'Reload Window'
         );
         if (action === 'Reload Window') {
-          await vscode.commands.executeCommand('workbench.action.reloadWindow');
+          await killLanguageServerAndReload();
         }
       }
     } catch (err) {
@@ -545,25 +466,24 @@ async function handleResyncSession() {
 async function handleExternalSwitchEvent(event) {
   if (!event || !event.email) return;
 
+  // Ignore events originated from this IDE instance
+  if (event.source === 'ide') return;
+
+  // Prevent re-processing if timestamp is older than already handled
+  if (event.timestamp && event.timestamp < lastSwitchTimestamp) return;
+  if (event.timestamp) {
+    lastSwitchTimestamp = Math.max(lastSwitchTimestamp, event.timestamp);
+  }
+
   // 1. Immediately update status bar (new account name and fresh quota)
   await updateStatusBar(false);
 
-  // 2. Resync IDE internal runtime
-  try {
-    const switchRes = await runAgySwitch(['switch', event.email, '--json']);
-    if (switchRes && switchRes.status === 'ok') {
-      await applyToIDERuntime(switchRes);
-    }
-  } catch (e) {
-    // Non-fatal
-  }
-
-  // 3. Fast window reload automatically or interactive prompt
+  // 2. Fast window reload automatically or interactive prompt with language server restart
   const config = vscode.workspace.getConfiguration('agy');
   const autoReload = config.get('autoReloadOnSwitch', false);
 
   if (autoReload) {
-    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    await killLanguageServerAndReload();
   } else {
     const shortName = formatUserDisplayName(event.email);
     const action = await vscode.window.showInformationMessage(
@@ -571,7 +491,7 @@ async function handleExternalSwitchEvent(event) {
       'Reload Window'
     );
     if (action === 'Reload Window') {
-      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      await killLanguageServerAndReload();
     }
   }
 }
@@ -749,6 +669,7 @@ module.exports = {
   handleRefreshQuota,
   handleResyncSession,
   handleExternalSwitchEvent,
+  killLanguageServerAndReload,
   setupSwitchWatcher,
   fetchQuotas,
   getActiveSwitchPath,

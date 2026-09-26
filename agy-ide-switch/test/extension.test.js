@@ -244,8 +244,8 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
     assert.ok(mockInfoMessage, 'Info prompt must be displayed');
     assert.match(mockInfoMessage, /resynced/i);
 
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
-    assert.ok(reloaded, 'workbench.action.reloadWindow must be called when user confirms');
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
+    assert.ok(reloaded, 'reload must be called when user confirms');
   });
 
   test('handleResyncSession reloads window directly when autoReloadOnSwitch is true', async () => {
@@ -253,8 +253,8 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
 
     await ext.handleResyncSession();
 
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
-    assert.ok(reloaded, 'workbench.action.reloadWindow must be executed directly');
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
+    assert.ok(reloaded, 'reload must be executed directly');
   });
 
   test('handleExternalSwitchEvent prompts with Reload Window when autoReloadOnSwitch is false', async () => {
@@ -271,8 +271,8 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
     assert.match(mockInfoMessage, /cliswitch/);
     assert.match(mockInfoMessage, /Reload window/i);
 
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
-    assert.ok(reloaded, 'workbench.action.reloadWindow must be triggered on confirmation');
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
+    assert.ok(reloaded, 'reload must be triggered on confirmation');
   });
 
   test('handleExternalSwitchEvent auto-reloads window directly when autoReloadOnSwitch is true', async () => {
@@ -284,8 +284,21 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
       source: 'cli'
     });
 
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow');
-    assert.ok(reloaded, 'workbench.action.reloadWindow must be executed without prompting');
+    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
+    assert.ok(reloaded, 'reload must be executed without prompting');
+  });
+
+  test('handleExternalSwitchEvent ignores switch events originating from ide source', async () => {
+    mockConfig['agy.autoReloadOnSwitch'] = false;
+    mockInfoMessage = null;
+
+    await ext.handleExternalSwitchEvent({
+      email: 'ideswitch@example.com',
+      timestamp: Date.now(),
+      source: 'ide'
+    });
+
+    assert.equal(mockInfoMessage, null, 'Must not prompt for ide-originated switch events');
   });
 
   test('setupSwitchWatcher detects switch event on disk within 100ms and triggers resync', async () => {

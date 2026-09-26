@@ -442,8 +442,8 @@ func runSwitchWithSource(vault *Vault, identifier string, isJSON bool, source st
 		fmt.Printf("Preparing account: %s%s%s...\n", ColorBoldCyan, acc.Email, ColorReset)
 	}
 
-	// Check if token needs refresh (if expired or less than 2 minutes left)
-	needsRefresh := acc.AccessToken == "" || acc.Expiry.Before(time.Now().Add(2*time.Minute))
+	// Check if token needs refresh (if expired, less than 2 minutes left, or missing IDToken)
+	needsRefresh := acc.AccessToken == "" || acc.IDToken == "" || acc.Expiry.Before(time.Now().Add(2*time.Minute))
 	if needsRefresh && acc.RefreshToken != "" {
 		if !isJSON {
 			fmt.Printf("%s[OAUTH]%s Refreshing access token via Google OAuth...\n", ColorCyan, ColorReset)
