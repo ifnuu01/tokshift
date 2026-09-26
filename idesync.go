@@ -165,20 +165,51 @@ try {
 			exp = time.UnixMilli(secretData.ExpiryTimestamp)
 		}
 
-		acc := Account{
-			Email:        email,
-			RefreshToken: secretData.RefreshToken,
-			AccessToken:  secretData.AccessToken,
-			Expiry:       exp,
-			Source:       "ide",
-			LastUpdated:  time.Now(),
+		if mergeIDEItem(v, email, secretData.RefreshToken, secretData.AccessToken, exp) {
+			syncedCount++
 		}
-		v.Upsert(acc)
-		syncedCount++
 	}
 
 	if syncedCount > 0 {
 		v.Save()
 	}
 	return syncedCount, nil
+}
+
+// mergeIDEItem merges an IDE account into the vault:
+// - Never removes existing accounts
+// - Never replaces or overwrites existing OAuth/CLI accounts
+// - Only adds new accounts or refreshes existing IDE account tokens
+// Returns true if a new account was added.
+func mergeIDEItem(v *Vault, email, refreshToken, accessToken string, exp time.Time) bool {
+	existing, _ := v.FindByEmail(email)
+	if existing != nil {
+		// Existing OAuth / CLI accounts must be preserved even if IDE sync returns fewer accounts
+		if existing.Source == "cli" || existing.Source == "oauth" {
+			return false
+		}
+		// If existing account is already from IDE, update refreshed tokens
+		if refreshToken != "" {
+			existing.RefreshToken = refreshToken
+		}
+		if accessToken != "" {
+			existing.AccessToken = accessToken
+		}
+		if !exp.IsZero() {
+			existing.Expiry = exp
+		}
+		existing.LastUpdated = time.Now()
+		return false
+	}
+
+	acc := Account{
+		Email:        email,
+		RefreshToken: refreshToken,
+		AccessToken:  accessToken,
+		Expiry:       exp,
+		Source:       "ide",
+		LastUpdated:  time.Now(),
+	}
+	v.Upsert(acc)
+	return true
 }
