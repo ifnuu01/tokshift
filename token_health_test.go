@@ -1,7 +1,8 @@
-﻿package main
+package main
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -47,6 +48,7 @@ func TestCheckAccountTokenHealth(t *testing.T) {
 			account: &Account{
 				Email:        "test@example.com",
 				RefreshToken: "rt_123",
+				AccessToken:  "valid_at",
 				Expiry:       time.Now().Add(45 * time.Minute),
 			},
 			expectedStatus: TokenHealthy,
@@ -58,6 +60,60 @@ func TestCheckAccountTokenHealth(t *testing.T) {
 			status, _ := CheckAccountTokenHealth(tt.account)
 			if status != tt.expectedStatus {
 				t.Errorf("CheckAccountTokenHealth() = %v, want %v", status, tt.expectedStatus)
+			}
+			// Test alias GetTokenStatus
+			aliasStatus, _ := GetTokenStatus(tt.account)
+			if aliasStatus != tt.expectedStatus {
+				t.Errorf("GetTokenStatus() = %v, want %v", aliasStatus, tt.expectedStatus)
+			}
+		})
+	}
+}
+
+func TestFormatTokenHealthBadge(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    TokenHealthStatus
+		remaining time.Duration
+		contains  string
+	}{
+		{
+			name:      "Healthy hours and mins",
+			status:    TokenHealthy,
+			remaining: 90 * time.Minute,
+			contains:  "TOKEN: 1h 30m",
+		},
+		{
+			name:      "Healthy mins only",
+			status:    TokenHealthy,
+			remaining: 45 * time.Minute,
+			contains:  "TOKEN: 45m",
+		},
+		{
+			name:      "Expiring Soon",
+			status:    TokenExpiringSoon,
+			remaining: 8 * time.Minute,
+			contains:  "EXPIRING IN 8m",
+		},
+		{
+			name:      "Expired",
+			status:    TokenExpired,
+			remaining: 0,
+			contains:  "EXPIRED",
+		},
+		{
+			name:      "Unknown",
+			status:    TokenUnknown,
+			remaining: 0,
+			contains:  "UNKNOWN",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			badge := FormatTokenHealthBadge(tt.status, tt.remaining)
+			if !strings.Contains(badge, tt.contains) {
+				t.Errorf("FormatTokenHealthBadge() = %q, expected to contain %q", badge, tt.contains)
 			}
 		})
 	}
@@ -81,6 +137,7 @@ func TestEnsureAccountTokenValid(t *testing.T) {
 	healthyAcc := &Account{
 		Email:        "healthy@example.com",
 		RefreshToken: "rt_healthy",
+		AccessToken:  "existing_at",
 		Expiry:       time.Now().Add(30 * time.Minute),
 	}
 	if err := EnsureAccountTokenValid(healthyAcc, nil); err != nil {
@@ -117,5 +174,57 @@ func TestEnsureAccountTokenValid(t *testing.T) {
 	}
 	if err := EnsureAccountTokenValid(errAcc, nil); err == nil {
 		t.Error("expected error for failed refresh, got nil")
+	}
+
+	// Case 4: Nil account error
+	if err := EnsureAccountTokenValid(nil, nil); err == nil {
+		t.Error("expected error for nil account, got nil")
+	}
+
+	// Case 5: Missing refresh token error on expired account
+	noRtAcc := &Account{
+		Email:  "nort@example.com",
+		Expiry: time.Now().Add(-1 * time.Hour),
+	}
+	if err := EnsureAccountTokenValid(noRtAcc, nil); err == nil {
+		t.Error("expected error for missing refresh token, got nil")
+	}
+
+	// Case 6: Alias EnsureValidToken
+	tokenRefresherFunc = func(rt string) (*RefreshTokenResponse, error) {
+		return &RefreshTokenResponse{AccessToken: "alias_at", ExpiresIn: 3600}, nil
+	}
+	aliasAcc := &Account{
+		Email:        "alias@example.com",
+		RefreshToken: "rt_alias",
+		Expiry:       time.Now().Add(-10 * time.Minute),
+	}
+	if err := EnsureValidToken(aliasAcc, nil); err != nil {
+		t.Fatalf("EnsureValidToken failed: %v", err)
+	}
+	if aliasAcc.AccessToken != "alias_at" {
+		t.Errorf("expected access token 'alias_at', got %s", aliasAcc.AccessToken)
+	}
+
+	// Case 7: Update and save to vault
+	tokenRefresherFunc = func(rt string) (*RefreshTokenResponse, error) {
+		return &RefreshTokenResponse{AccessToken: "vault_saved_at", IDToken: "vault_id_token", ExpiresIn: 7200}, nil
+	}
+	vaultAcc := Account{
+		Email:        "vault_test@example.com",
+		RefreshToken: "rt_vault",
+		Expiry:       time.Now().Add(-5 * time.Minute),
+	}
+	testVault := &Vault{
+		Accounts: []Account{vaultAcc},
+	}
+	if err := EnsureAccountTokenValid(&testVault.Accounts[0], testVault); err != nil {
+		t.Fatalf("unexpected error with vault: %v", err)
+	}
+	if testVault.Accounts[0].AccessToken != "vault_saved_at" {
+		t.Errorf("expected updated access token in vault, got %s", testVault.Accounts[0].AccessToken)
+	}
+	if testVault.Accounts[0].IDToken != "vault_id_token" {
+		t.Errorf("expected updated ID token in vault, got %s", testVault.Accounts[0].IDToken)
 	}
 }

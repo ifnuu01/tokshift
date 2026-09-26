@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"fmt"
@@ -48,6 +48,11 @@ func CheckAccountTokenHealth(acc *Account) (TokenHealthStatus, time.Duration) {
 	return TokenHealthy, remaining
 }
 
+// GetTokenStatus is an alias for CheckAccountTokenHealth adhering to TICKET-11 specification.
+func GetTokenStatus(acc *Account) (TokenHealthStatus, time.Duration) {
+	return CheckAccountTokenHealth(acc)
+}
+
 // FormatTokenHealthBadge renders an ANSI-colored status indicator for TUI inspector.
 func FormatTokenHealthBadge(status TokenHealthStatus, remaining time.Duration) string {
 	switch status {
@@ -80,7 +85,7 @@ func EnsureAccountTokenValid(acc *Account, vault *Vault) error {
 	}
 
 	status, _ := CheckAccountTokenHealth(acc)
-	if status != TokenExpired && status != TokenExpiringSoon {
+	if status != TokenExpired && status != TokenExpiringSoon && acc.AccessToken != "" {
 		return nil // Token is already healthy
 	}
 
@@ -105,8 +110,14 @@ func EnsureAccountTokenValid(acc *Account, vault *Vault) error {
 	acc.LastUpdated = time.Now()
 
 	if vault != nil {
+		vault.Upsert(*acc)
 		_ = vault.Save()
 	}
 
 	return nil
+}
+
+// EnsureValidToken is an alias for EnsureAccountTokenValid adhering to TICKET-11 specification.
+func EnsureValidToken(acc *Account, vault *Vault) error {
+	return EnsureAccountTokenValid(acc, vault)
 }
