@@ -1,0 +1,36 @@
+{
+  "name": "agy-ide-switch",
+  "displayName": "Antigravity Multi-Account Switcher",
+  "description": "Native, private, zero-telemetry multi-account switcher for Antigravity IDE & CLI",
+  "version": "1.0.0",
+  "publisher": "antigravity",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "agy.switchAccount",
+        "title": "Switch Account",
+        "category": "Antigravity"
+      },
+      {
+        "command": "agy.addAccount",
+        "title": "Add New Account",
+        "category": "Antigravity"
+      },
+      {
+        "command": "agy.syncAccounts",
+        "title": "Sync Accounts from Vault",
+        "category": "Antigravity"
+      }
+    ]
+  }
+}
