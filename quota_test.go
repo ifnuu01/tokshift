@@ -159,3 +159,118 @@ func TestFetchActiveQuotaLive(t *testing.T) {
 	}
 }
 
+const sampleArgonQuotaJSON = `{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.792,
+              "reset_time": "2026-11-14T10:04:14Z"
+            },
+            {
+              "id": "gemini-5h",
+              "window": "5h",
+              "remaining_fraction": 0.30,
+              "reset_time": "2026-11-07T15:04:14Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.124,
+              "reset_time": "2026-11-10T03:35:40Z"
+            },
+            {
+              "id": "3p-5h",
+              "window": "5h",
+              "remaining_fraction": 1.0,
+              "reset_time": "2026-11-07T20:03:14Z"
+            }
+          ]
+        },
+        {
+          "name": "Gemini 4 Argon",
+          "buckets": [
+            {
+              "id": "gemini-argon-wtu-weekly",
+              "window": "weekly",
+              "remaining_fraction": 1.0,
+              "reset_time": "2026-11-14T15:03:14Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`
+
+func TestParseQuotaJSON_Gemini4Argon(t *testing.T) {
+	aq, err := ParseQuotaJSON([]byte(sampleArgonQuotaJSON), "argonuser@gmail.com")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Verify Gemini Weekly is NOT overwritten by Argon (79.2%, not 100%)
+	if aq.GeminiWeek < 79.1 || aq.GeminiWeek > 79.3 {
+		t.Errorf("expected GeminiWeek 79.2, got %f (was overwritten by Argon!)", aq.GeminiWeek)
+	}
+
+	// Verify ArgonWeek is parsed correctly (100.0%)
+	if aq.ArgonWeek != 100.0 {
+		t.Errorf("expected ArgonWeek 100.0, got %f", aq.ArgonWeek)
+	}
+
+	// Verify HasArgon is true
+	if !aq.HasArgon() {
+		t.Errorf("expected HasArgon() to be true")
+	}
+
+	// Verify Claude Weekly is parsed
+	if aq.ClaudeWeek < 12.3 || aq.ClaudeWeek > 12.5 {
+		t.Errorf("expected ClaudeWeek 12.4, got %f", aq.ClaudeWeek)
+	}
+
+	// Verify LowestLimit is 12.4% (Claude Weekly)
+	if aq.LowestLimit < 12.3 || aq.LowestLimit > 12.5 {
+		t.Errorf("expected LowestLimit 12.4, got %f", aq.LowestLimit)
+	}
+
+	// Verify CalculateWeightedPercentage gives a realistic availability (~61.4%)
+	// instead of collapsing to Claude's lowest limit of 12.4%!
+	weighted := aq.CalculateWeightedPercentage()
+	if weighted < 60.0 || weighted > 65.0 {
+		t.Errorf("expected weighted percentage ~61.4%%, got %.1f%%", weighted)
+	}
+}
+
+func TestFormatProgressBar_EmptyBlocksDimmed(t *testing.T) {
+	// At 0.6%, the filled length is 0, all 10 blocks are empty
+	bar := FormatProgressBar(0.6, 10, true)
+
+	// Must contain ColorDim for empty blocks
+	if !strings.Contains(bar, ColorDim) {
+		t.Errorf("expected ColorDim in bar to dim empty blocks, got: %s", bar)
+	}
+
+	// Must contain the red percentage
+	if !strings.Contains(bar, ColorBoldRed) {
+		t.Errorf("expected ColorBoldRed for percentage < 20%%, got: %s", bar)
+	}
+
+	// Empty blocks must NOT be immediately preceded by ColorBoldRed
+	if strings.Contains(bar, ColorBoldRed+"░") {
+		t.Errorf("empty block '░' must not be colored with ColorBoldRed, got: %s", bar)
+	}
+}
+

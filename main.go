@@ -649,7 +649,22 @@ func getActiveCLIEmail() string {
 	if err != nil || cred == nil {
 		return ""
 	}
-	return emailFromCred(cred)
+	email := emailFromCred(cred)
+	if email != "" {
+		return email
+	}
+	// Fallback: match by refresh token or access token against vault if available
+	if v, vErr := LoadVault(); vErr == nil && v != nil {
+		for _, a := range v.Accounts {
+			if a.RefreshToken != "" && cred.Token.RefreshToken != "" && a.RefreshToken == cred.Token.RefreshToken {
+				return a.Email
+			}
+			if a.AccessToken != "" && cred.Token.AccessToken != "" && a.AccessToken == cred.Token.AccessToken {
+				return a.Email
+			}
+		}
+	}
+	return ""
 }
 
 // userInfoEmailCache remembers the userinfo lookup for the current access token, so accounts
@@ -1374,8 +1389,13 @@ func runInteractiveMenu(vault *Vault, isASCII ...bool) {
 					break
 				}
 				pendingRemove = ""
-				runRemove(vault, target)
-				bannerMsg = fmt.Sprintf("%s%s Removed %s!%s", ColorBoldYellow, okMark, target, ColorReset)
+				removed, err := vault.Remove(target)
+				if err == nil {
+					_ = vault.Save()
+					bannerMsg = fmt.Sprintf("%s%s Removed %s from vault!%s", ColorBoldGreen, okMark, removed.Email, ColorReset)
+				} else {
+					bannerMsg = fmt.Sprintf("%s%s Remove failed: %v%s", ColorBoldRed, warnMark, err, ColorReset)
+				}
 				if focusedIdx >= len(vault.Accounts)-1 && focusedIdx > 0 {
 					focusedIdx--
 				}
