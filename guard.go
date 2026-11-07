@@ -34,14 +34,29 @@ type GuardResult struct {
 	Action              GuardAction    `json:"action"`
 	CurrentAccount      string         `json:"current_account"`
 	CurrentLowestLimit  float64        `json:"current_lowest_limit"`
+	CurrentGeminiFlash  float64        `json:"current_gemini_flash,omitempty"`
 	ThresholdPct        float64        `json:"threshold_pct"`
 	TargetAccount       string         `json:"target_account,omitempty"`
 	TargetLowestLimit   float64        `json:"target_lowest_limit,omitempty"`
+	TargetGeminiFlash   float64        `json:"target_gemini_flash,omitempty"`
 	DryRun              bool           `json:"dry_run"`
 	NearestResetAccount string         `json:"nearest_reset_account,omitempty"`
 	NearestResetTime    time.Time      `json:"nearest_reset_time,omitempty"`
 	Message             string         `json:"message"`
 	EvaluatedAccounts   []AccountQuota `json:"evaluated_accounts,omitempty"`
+}
+
+// effectiveGeminiFlashQuota extracts the Gemini Flash (5-Hour) percentage.
+// Gemini Flash is the core workhorse model in Antigravity CLI for code editing and agent reasoning.
+// When Gemini5h is set, it uses Gemini5h; if unpopulated (minimal mocks), it uses LowestLimit.
+func effectiveGeminiFlashQuota(q *AccountQuota) float64 {
+	if q == nil {
+		return 0.0
+	}
+	if q.Gemini5h > 0 {
+		return q.Gemini5h
+	}
+	return q.LowestLimit
 }
 
 func EvaluateGuard(vault *Vault, thresholdPct float64) (*GuardResult, error) {
@@ -80,13 +95,15 @@ func EvaluateGuardWithOptions(vault *Vault, opts GuardOptions) (*GuardResult, er
 		return nil, fmt.Errorf("active account quota not found")
 	}
 
-	if currentQuota.LowestLimit > threshold {
+	currentFlash := effectiveGeminiFlashQuota(currentQuota)
+	if currentFlash > threshold {
 		return &GuardResult{
 			Action:             GuardActionStay,
 			CurrentAccount:     activeEmail,
 			CurrentLowestLimit: currentQuota.LowestLimit,
+			CurrentGeminiFlash: currentFlash,
 			ThresholdPct:       threshold,
-			Message:            fmt.Sprintf("Active account %s has sufficient quota (%.1f%% > %.1f%% threshold)", activeEmail, currentQuota.LowestLimit, threshold),
+			Message:            fmt.Sprintf("Active account %s has sufficient Gemini Flash quota (%.1f%% > %.1f%% threshold)", activeEmail, currentFlash, threshold),
 			EvaluatedAccounts:  []AccountQuota{*currentQuota},
 		}, nil
 	}
@@ -96,9 +113,10 @@ func EvaluateGuardWithOptions(vault *Vault, opts GuardOptions) (*GuardResult, er
 			Action:             GuardActionNoChange,
 			CurrentAccount:     activeEmail,
 			CurrentLowestLimit: currentQuota.LowestLimit,
+			CurrentGeminiFlash: currentFlash,
 			ThresholdPct:       threshold,
 			DryRun:             opts.DryRun,
-			Message:            fmt.Sprintf("Active account %s is low on quota (%.1f%% <= %.1f%%), but no other accounts exist in vault.", activeEmail, currentQuota.LowestLimit, threshold),
+			Message:            fmt.Sprintf("Active account %s is low on Gemini Flash quota (%.1f%% <= %.1f%%), but no other accounts exist in vault.", activeEmail, currentFlash, threshold),
 			EvaluatedAccounts:  []AccountQuota{*currentQuota},
 		}, nil
 	}
@@ -121,28 +139,36 @@ func EvaluateGuardWithOptions(vault *Vault, opts GuardOptions) (*GuardResult, er
 			continue
 		}
 
-		if q.LowestLimit > threshold {
+		if effectiveGeminiFlashQuota(q) > threshold {
 			candidates = append(candidates, *q)
 		}
 	}
 
 	if len(candidates) > 0 {
 		sort.Slice(candidates, func(i, j int) bool {
-			return candidates[i].LowestLimit > candidates[j].LowestLimit
+			fI := effectiveGeminiFlashQuota(&candidates[i])
+			fJ := effectiveGeminiFlashQuota(&candidates[j])
+			if fI != fJ {
+				return fI > fJ
+			}
+			return candidates[i].CalculateWeightedPercentage() > candidates[j].CalculateWeightedPercentage()
 		})
 
 		best := candidates[0]
+		bestFlash := effectiveGeminiFlashQuota(&best)
 
 		if opts.DryRun {
 			return &GuardResult{
 				Action:             GuardActionDryRun,
 				CurrentAccount:     activeEmail,
 				CurrentLowestLimit: currentQuota.LowestLimit,
+				CurrentGeminiFlash: currentFlash,
 				ThresholdPct:       threshold,
 				TargetAccount:      best.Email,
 				TargetLowestLimit:  best.LowestLimit,
+				TargetGeminiFlash:  bestFlash,
 				DryRun:             true,
-				Message:            fmt.Sprintf("[DRY-RUN] Quota exhausted (%.1f%% <= %.1f%%). Would switch to best account %s (%.1f%%)", currentQuota.LowestLimit, threshold, best.Email, best.LowestLimit),
+				Message:            fmt.Sprintf("[DRY-RUN] Gemini Flash exhausted (%.1f%% <= %.1f%%). Would switch to best account %s (%.1f%%)", currentFlash, threshold, best.Email, bestFlash),
 				EvaluatedAccounts:  evaluated,
 			}, nil
 		}
@@ -159,11 +185,13 @@ func EvaluateGuardWithOptions(vault *Vault, opts GuardOptions) (*GuardResult, er
 			Action:             GuardActionSwitched,
 			CurrentAccount:     activeEmail,
 			CurrentLowestLimit: currentQuota.LowestLimit,
+			CurrentGeminiFlash: currentFlash,
 			ThresholdPct:       threshold,
 			TargetAccount:      best.Email,
 			TargetLowestLimit:  best.LowestLimit,
+			TargetGeminiFlash:  bestFlash,
 			DryRun:             false,
-			Message:            fmt.Sprintf("Switched from %s (%.1f%%) to best account %s (%.1f%%)", activeEmail, currentQuota.LowestLimit, best.Email, best.LowestLimit),
+			Message:            fmt.Sprintf("Switched from %s (Gemini Flash: %.1f%%) to best account %s (Gemini Flash: %.1f%%)", activeEmail, currentFlash, best.Email, bestFlash),
 			EvaluatedAccounts:  evaluated,
 		}, nil
 	}

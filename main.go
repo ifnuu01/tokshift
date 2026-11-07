@@ -1163,7 +1163,10 @@ func runSwitchWithOptions(vault *Vault, identifier string, opts SwitchOptions) e
 
 func getRunningAGYProcesses() []int {
 	cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq agy.exe", "/FO", "CSV", "/NH")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW: prevent console window flicker
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return nil

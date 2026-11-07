@@ -333,19 +333,112 @@ func TestParseGuardFlags(t *testing.T) {
 	}
 }
 
-func TestEvaluateGuard_PublicAPI(t *testing.T) {
-	// Nil vault should error
-	_, err := EvaluateGuard(nil, 5.0)
-	if err == nil {
-		t.Errorf("expected error for nil vault")
+func TestEvaluateGuard_StaysWhenGeminiFlashHealthyEvenIfClaudeZero(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "flash_healthy@example.com"},
+			{Email: "backup@example.com"},
+		},
 	}
 
-	// Vault with invalid account / no active credentials in test environment
-	vault := &Vault{Accounts: []Account{{Email: "test@example.com"}}}
-	_, err = EvaluateGuard(vault, 5.0)
-	// It's expected to error in unit test environment if agy is not logged in / credentials unavailable
+	opts := GuardOptions{
+		ThresholdPct: 5.0,
+		ActiveEmail:  "flash_healthy@example.com",
+		InspectQuota: func(email string) (*AccountQuota, error) {
+			if email == "flash_healthy@example.com" {
+				return &AccountQuota{
+					Email:       "flash_healthy@example.com",
+					Gemini5h:    85.0, // Gemini Flash is healthy!
+					Claude5h:    0.0,  // Claude is exhausted
+					LowestLimit: 0.0,  // Lowest limit is 0
+					LastChecked: time.Now(),
+				}, nil
+			}
+			return &AccountQuota{
+				Email:       "backup@example.com",
+				Gemini5h:    100.0,
+				Claude5h:    100.0,
+				LowestLimit: 100.0,
+				LastChecked: time.Now(),
+			}, nil
+		},
+	}
+
+	res, err := EvaluateGuardWithOptions(vault, opts)
 	if err != nil {
-		t.Logf("EvaluateGuard error as expected without credentials: %v", err)
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Must STAY because Gemini Flash is 85% > 5% threshold
+	if res.Action != GuardActionStay {
+		t.Errorf("expected GuardActionStay when Gemini Flash is healthy, got %q (switched prematurely!)", res.Action)
+	}
+	if !strings.Contains(res.Message, "Gemini Flash") {
+		t.Errorf("expected message mentioning Gemini Flash, got: %s", res.Message)
+	}
+}
+
+func TestEvaluateGuard_SwitchesWhenGeminiFlashExhausted(t *testing.T) {
+	vault := &Vault{
+		Accounts: []Account{
+			{Email: "flash_empty@example.com"},
+			{Email: "candidate_high_gemini@example.com"},
+			{Email: "candidate_high_claude@example.com"},
+		},
+	}
+
+	quotas := map[string]*AccountQuota{
+		"flash_empty@example.com": {
+			Email:       "flash_empty@example.com",
+			Gemini5h:    2.0, // Gemini Flash exhausted (<= 5%)
+			Claude5h:    100.0,
+			LowestLimit: 2.0,
+		},
+		"candidate_high_gemini@example.com": {
+			Email:       "candidate_high_gemini@example.com",
+			Gemini5h:    95.0, // High Gemini Flash capacity
+			Claude5h:    10.0,
+			LowestLimit: 10.0,
+		},
+		"candidate_high_claude@example.com": {
+			Email:       "candidate_high_claude@example.com",
+			Gemini5h:    40.0,
+			Claude5h:    100.0,
+			LowestLimit: 40.0,
+		},
+	}
+
+	switchedTo := ""
+	opts := GuardOptions{
+		ThresholdPct: 5.0,
+		ActiveEmail:  "flash_empty@example.com",
+		InspectQuota: func(email string) (*AccountQuota, error) {
+			if q, ok := quotas[email]; ok {
+				return q, nil
+			}
+			return nil, nil
+		},
+		SwitchAccount: func(email string) error {
+			switchedTo = email
+			return nil
+		},
+	}
+
+	res, err := EvaluateGuardWithOptions(vault, opts)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if res.Action != GuardActionSwitched {
+		t.Fatalf("expected GuardActionSwitched, got %q", res.Action)
+	}
+
+	// Must switch to candidate_high_gemini because Gemini Flash capacity is 95%
+	if res.TargetAccount != "candidate_high_gemini@example.com" {
+		t.Errorf("expected switch to candidate_high_gemini@example.com (Gemini 95%%), got %s", res.TargetAccount)
+	}
+	if switchedTo != "candidate_high_gemini@example.com" {
+		t.Errorf("expected switchedTo candidate_high_gemini@example.com, got %s", switchedTo)
 	}
 }
 
