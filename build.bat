@@ -12,7 +12,8 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo [1/2] Compiling agy-switch.exe...
-go build -ldflags="-s -w" -o agy-switch.exe .
+set "GOARCH=amd64"
+go build -trimpath -o agy-switch.exe .
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1

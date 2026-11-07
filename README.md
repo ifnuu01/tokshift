@@ -15,9 +15,10 @@
 
 ## 🌟 Overview
 
-**`agy-switch`** is a lightning-fast, zero-dependency CLI tool for developers managing multiple Google accounts on **Google Antigravity CLI (`agy`)** and **Orca**. 
+**`agy-switch`** is a lightning-fast, zero-dependency CLI tool for developers managing multiple Google accounts on **Google Antigravity CLI (`agy`)** and **Orca**.
 
 Switching accounts usually requires logging out, opening browser authentication tabs, or constantly re-authenticating. `agy-switch` eliminates that friction:
+
 - **Switch accounts in < 1 second** directly from your terminal or Orca pane.
 - **Zero re-login**: Automatically imports and synchronizes accounts already logged in on **Antigravity IDE** (including AG Switchboard).
 - **Native Windows Credential Manager integration**: Injects session tokens directly into the Win32 Credential Vault (`gemini:antigravity`) where `agy.exe` natively reads them.
@@ -60,13 +61,17 @@ All 'agy' commands in terminal and Orca panes are now using this account.
 ## 🧠 Why `agy-switch`? (The Deep Dive)
 
 ### The Problem with Scripting `%USERPROFILE%`
+
 Many developers attempt to isolate accounts using batch scripts like:
+
 ```cmd
 set "USERPROFILE=%USERPROFILE%\agy_env\account2"
 set "APPDATA=%USERPROFILE%\AppData\Roaming"
 agy
 ```
+
 **This does not work** because:
+
 1. `agy.exe` (Go binary) does **not** store OAuth session tokens inside `%USERPROFILE%\.gemini`.
 2. Instead, `agy.exe` stores tokens in **Windows Credential Manager** under:
    - **Target**: `LegacyGeneric:target=gemini:antigravity`
@@ -76,6 +81,7 @@ agy
 4. Tools like **Orca** launch `agy.exe` directly via internal PTY processes, bypassing custom batch launcher wrappers.
 
 ### How `agy-switch` Solves It
+
 ```mermaid
 graph TD
     subgraph Antigravity IDE
@@ -120,6 +126,7 @@ graph TD
 ### Option 1: Build from Source (Recommended)
 
 **Prerequisites:**
+
 - [Go 1.21+](https://golang.org/dl/) installed on your system.
 
 ```bash
@@ -141,26 +148,29 @@ Once copied to `%LOCALAPPDATA%\agy\bin\`, `agy-switch` is accessible from any te
 ## 🚀 Usage Guide
 
 ### 1. Interactive Menu
+
 Simply run:
+
 ```bash
 agy-switch
 ```
+
 Use numbers `[1]`, `[2]`, etc. to switch accounts, `[a]` to add an account, or `[s]` to sync from IDE.
 
 ### 2. Fast Non-Interactive Commands
 
-| Command | Description |
-| :--- | :--- |
-| `agy-switch 1` | Instantly activate Account 1 in CLI |
-| `agy-switch 2` | Instantly activate Account 2 in CLI |
-| `agy-switch <email>` | Switch to account matching email address |
-| `agy-switch status` | View active CLI account and all registered accounts |
-| `agy-switch list` | Alias for `status` |
-| `agy-switch add` | Add new account via Google OAuth browser login |
-| `agy-switch add --token <token>` | Add new account by pasting refresh token |
-| `agy-switch sync` | Force synchronization from Antigravity IDE (`state.vscdb`) |
-| `agy-switch remove <1 \| email>` | Remove account from switcher vault |
-| `agy-switch --help` | Display command help |
+| Command                          | Description                                                |
+| :------------------------------- | :--------------------------------------------------------- |
+| `agy-switch 1`                   | Instantly activate Account 1 in CLI                        |
+| `agy-switch 2`                   | Instantly activate Account 2 in CLI                        |
+| `agy-switch <email>`             | Switch to account matching email address                   |
+| `agy-switch status`              | View active CLI account and all registered accounts        |
+| `agy-switch list`                | Alias for `status`                                         |
+| `agy-switch add`                 | Add new account via Google OAuth browser login             |
+| `agy-switch add --token <token>` | Add new account by pasting refresh token                   |
+| `agy-switch sync`                | Force synchronization from Antigravity IDE (`state.vscdb`) |
+| `agy-switch remove <1 \| email>` | Remove account from switcher vault                         |
+| `agy-switch --help`              | Display command help                                       |
 
 ---
 
@@ -169,6 +179,7 @@ Use numbers `[1]`, `[2]`, etc. to switch accounts, `[a]` to add an account, or `
 Orca is an agent workspace that manages terminals and autonomous agents. When Orca triggers Antigravity, it executes `agy.exe` inside its PTY panes.
 
 To switch accounts in Orca:
+
 1. Open any terminal pane in Orca.
 2. Run:
    ```bash
@@ -190,3 +201,4 @@ To switch accounts in Orca:
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).
+110f5f9f-d849-4ed0-8c32-da5954ab85b0
