@@ -28,10 +28,13 @@ func IsAccountValid(acc *Account) bool {
 }
 
 // CalculateAccountScore computes a composite availability score (0.0 to 100.0) for an account.
-// Weights:
-//   - Gemini 5-Hour Limit:  45% (High importance for short-term tasks)
-//   - Claude 5-Hour Limit:  40% (High importance for complex reasoning)
-//   - Gemini Weekly Limit:  15% (Long-term buffer)
+// Weights with Argon present:
+//   - Gemini 5-Hour: 40% (Daily coding velocity)
+//   - Gemini Weekly: 30% (Account weekly tier baseline)
+//   - Gemini 4 Argon: 15% (Dedicated reasoning model bucket)
+//   - Claude & GPT 5-Hour: 10% (Secondary burst)
+//   - Claude & GPT Weekly:  5% (Secondary weekly buffer)
+// When Argon is not present, falls back to classic 45% / 40% / 15% weights.
 func CalculateAccountScore(q *AccountQuota) float64 {
 	if q == nil {
 		return 0.0
@@ -43,7 +46,12 @@ func CalculateAccountScore(q *AccountQuota) float64 {
 	}
 
 	// Calculate weighted composite score
-	score := (q.Gemini5h * 0.45) + (q.Claude5h * 0.40) + (q.GeminiWeek * 0.15)
+	var score float64
+	if q.HasArgon() {
+		score = (q.Gemini5h * 0.40) + (q.GeminiWeek * 0.30) + (q.ArgonWeek * 0.15) + (q.Claude5h * 0.10) + (q.ClaudeWeek * 0.05)
+	} else {
+		score = (q.Gemini5h * 0.45) + (q.Claude5h * 0.40) + (q.GeminiWeek * 0.15)
+	}
 
 	if math.IsNaN(score) || math.IsInf(score, 0) {
 		return 0.0

@@ -394,7 +394,9 @@ func getModelQuotaDetail(quota *AccountQuota, targetModel string, targetWindow s
 	for _, g := range quota.Groups {
 		gName := strings.ToLower(g.Name)
 		matchesModel := false
-		if targetModel == "gemini" && strings.Contains(gName, "gemini") {
+		if targetModel == "argon" && strings.Contains(gName, "argon") {
+			matchesModel = true
+		} else if targetModel == "gemini" && strings.Contains(gName, "gemini") && !strings.Contains(gName, "argon") {
 			matchesModel = true
 		} else if (targetModel == "claude" || targetModel == "claude_gpt") && (strings.Contains(gName, "claude") || strings.Contains(gName, "gpt")) {
 			matchesModel = true
@@ -432,8 +434,15 @@ func getModelQuotaDetail(quota *AccountQuota, targetModel string, targetWindow s
 	if targetModel == "gemini" && targetWindow == "weekly" {
 		return ModelQuotaDetail{Percentage: quota.GeminiWeek, Found: true}
 	}
+	if targetModel == "argon" && targetWindow == "weekly" {
+		found := quota.ArgonWeek > 0 || quota.HasArgon()
+		return ModelQuotaDetail{Percentage: quota.ArgonWeek, Found: found}
+	}
 	if (targetModel == "claude" || targetModel == "claude_gpt") && targetWindow == "5h" {
 		return ModelQuotaDetail{Percentage: quota.Claude5h, Found: true}
+	}
+	if (targetModel == "claude" || targetModel == "claude_gpt") && targetWindow == "weekly" {
+		return ModelQuotaDetail{Percentage: quota.ClaudeWeek, Found: true}
 	}
 
 	return ModelQuotaDetail{}
@@ -599,7 +608,11 @@ func formatTUIProgressBar(pct float64, width int, withColor bool, isASCII bool) 
 		color = ColorBoldRed
 	}
 
-	return fmt.Sprintf("%s[%s]%s %s%5.1f%%%s", color, bar, ColorReset, color, pct, ColorReset)
+	filledStr := color + strings.Repeat(fillChar, filledLen) + ColorReset
+	emptyStr := ColorDim + strings.Repeat(emptyChar, emptyLen) + ColorReset
+	pctStr := color + fmt.Sprintf("%5.1f%%", pct) + ColorReset
+
+	return fmt.Sprintf("%s[%s%s%s%s]%s %s", ColorDim, ColorReset, filledStr, emptyStr, ColorDim, ColorReset, pctStr)
 }
 
 // agySessionCache throttles the tasklist lookup, which is far too slow to run on every frame
@@ -876,7 +889,8 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 				quotaStr = fmt.Sprintf("%s[--------]  --.-%%%s", ColorDim, ColorReset)
 			}
 			if quotas != nil && quotas[acc.Email] != nil {
-				quotaStr = formatTUIProgressBar(quotas[acc.Email].LowestLimit, 8, true, asciiMode)
+				dispPct := quotas[acc.Email].CalculateWeightedPercentage()
+				quotaStr = formatTUIProgressBar(dispPct, 8, true, asciiMode)
 			}
 
 			// Email gets whatever the rest of the row leaves: prefix + " " + sourceTag + " " + quotaStr
@@ -952,9 +966,9 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 	if asciiMode {
 		navKey = "Up/Dn"
 	}
-	navLegend := fmt.Sprintf(" [%s] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [s] Sync  [a] Add  [w] Watcher  [q] Quit ", navKey)
-	if innerBoxWidth < 95 {
-		navLegend = fmt.Sprintf(" [%s] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit ", navKey)
+	navLegend := fmt.Sprintf(" [%s] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [s] Sync  [d] Delete  [a] Add  [w] Watcher  [q] Quit ", navKey)
+	if innerBoxWidth < 105 {
+		navLegend = fmt.Sprintf(" [%s] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [d] Delete  [q] Quit ", navKey)
 	}
 	fmt.Fprintf(w, "%s%s%s%s%s%s\n",
 		ColorBorder+box.Vertical, ColorReset,
@@ -1053,7 +1067,8 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 			quotaStr = fmt.Sprintf("%s[----]  --.-%%%s", ColorDim, ColorReset)
 		}
 		if quotas != nil && quotas[acc.Email] != nil {
-			quotaStr = formatTUIProgressBar(quotas[acc.Email].LowestLimit, 4, true, asciiMode)
+			dispPct := quotas[acc.Email].CalculateWeightedPercentage()
+			quotaStr = formatTUIProgressBar(dispPct, 4, true, asciiMode)
 		}
 
 		emailMax := innerBoxWidth - 34
@@ -1139,9 +1154,9 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 		fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBorder+box.Vertical, ColorReset, PadRight(" "+bannerMsg, innerBoxWidth), ColorBorder+box.Vertical, ColorReset)
 	}
 
-	navLegend := fmt.Sprintf(" [%s] Move  [ENTER] Switch  [b] Best  [r] Quota  [q] Quit ", navKey)
+	navLegend := fmt.Sprintf(" [%s] Move  [ENTER] Switch  [b] Best  [d] Delete  [q] Quit ", navKey)
 	if innerBoxWidth >= 70 {
-		navLegend = fmt.Sprintf(" [%s] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [q] Quit ", navKey)
+		navLegend = fmt.Sprintf(" [%s] Focus  [ENTER/1-9] Switch  [b] Best  [r] Refresh  [d] Delete  [q] Quit ", navKey)
 	}
 	fmt.Fprintf(w, "%s%s%s%s%s%s\n",
 		ColorBorder+box.Vertical, ColorReset,
@@ -1243,7 +1258,8 @@ func renderUltraCompactView(w io.Writer, vault *Vault, activeDisp, daemonTag str
 			quotaStr = fmt.Sprintf("%s[----]  --.-%%%s", ColorDim, ColorReset)
 		}
 		if quotas != nil && quotas[acc.Email] != nil {
-			quotaStr = formatTUIProgressBar(quotas[acc.Email].LowestLimit, 4, true, asciiMode)
+			dispPct := quotas[acc.Email].CalculateWeightedPercentage()
+			quotaStr = formatTUIProgressBar(dispPct, 4, true, asciiMode)
 		}
 
 		fixedWidth := 23
@@ -1373,16 +1389,25 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetching 
 		g5hBar := buildMiniBar(g5hDetail.Percentage, barWidth, asciiMode)
 		gWkDetail := getModelQuotaDetail(quota, "gemini", "weekly")
 		gWkBar := buildMiniBar(gWkDetail.Percentage, barWidth, asciiMode)
+		argonDetail := getModelQuotaDetail(quota, "argon", "weekly")
 		c5hDetail := getModelQuotaDetail(quota, "claude_gpt", "5h")
 		c5hBar := buildMiniBar(c5hDetail.Percentage, barWidth, asciiMode)
 
 		if width < 35 {
 			lines = append(lines, fmt.Sprintf("  Gem 5h:    %s %5.1f%%", g5hBar, g5hDetail.Percentage))
 			lines = append(lines, fmt.Sprintf("  Gem Wk:    %s %5.1f%%", gWkBar, gWkDetail.Percentage))
+			if argonDetail.Found || quota.HasArgon() {
+				argonBar := buildMiniBar(argonDetail.Percentage, barWidth, asciiMode)
+				lines = append(lines, fmt.Sprintf("  Argon Wk:  %s %5.1f%%", argonBar, argonDetail.Percentage))
+			}
 			lines = append(lines, fmt.Sprintf("  Claude 5h: %s %5.1f%%", c5hBar, c5hDetail.Percentage))
 		} else {
 			lines = append(lines, fmt.Sprintf("  Gemini 5-Hour:   %s %5.1f%% %s", g5hBar, g5hDetail.Percentage, formatResetCountdown(g5hDetail)))
 			lines = append(lines, fmt.Sprintf("  Gemini Weekly:   %s %5.1f%% %s", gWkBar, gWkDetail.Percentage, formatResetCountdown(gWkDetail)))
+			if argonDetail.Found || quota.HasArgon() {
+				argonBar := buildMiniBar(argonDetail.Percentage, barWidth, asciiMode)
+				lines = append(lines, fmt.Sprintf("  Gemini 4 Argon:  %s %5.1f%% %s", argonBar, argonDetail.Percentage, formatResetCountdown(argonDetail)))
+			}
 			lines = append(lines, fmt.Sprintf("  Claude & GPT 5h: %s %5.1f%% %s", c5hBar, c5hDetail.Percentage, formatResetCountdown(c5hDetail)))
 		}
 		return lines
@@ -1443,7 +1468,19 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetching 
 		lines = append(lines, fmt.Sprintf("  Gemini Weekly:   %s %5.1f%% %s", gWkBar, gWkDetail.Percentage, gWkCountdown))
 	}
 
-	// Line 5: Claude & GPT 5-Hour Limit + Progress bar + Reset countdown
+	// Line 5: Gemini 4 Argon Weekly Limit (if available on plan)
+	argonDetail := getModelQuotaDetail(quota, "argon", "weekly")
+	if argonDetail.Found || quota.HasArgon() {
+		argonBar := buildMiniBar(argonDetail.Percentage, barWidth, asciiMode)
+		argonCountdown := formatResetCountdown(argonDetail)
+		if width < 35 {
+			lines = append(lines, fmt.Sprintf("  Argon Wk:  %s %5.1f%%", argonBar, argonDetail.Percentage))
+		} else {
+			lines = append(lines, fmt.Sprintf("  Gemini 4 Argon:  %s %5.1f%% %s", argonBar, argonDetail.Percentage, argonCountdown))
+		}
+	}
+
+	// Line 6: Claude & GPT 5-Hour Limit + Progress bar + Reset countdown
 	c5hDetail := getModelQuotaDetail(quota, "claude_gpt", "5h")
 	c5hBar := buildMiniBar(c5hDetail.Percentage, barWidth, asciiMode)
 	c5hCountdown := formatResetCountdown(c5hDetail)
@@ -1451,6 +1488,18 @@ func buildInspectorLines(acc *Account, quota *AccountQuota, width int, fetching 
 		lines = append(lines, fmt.Sprintf("  Claude 5h: %s %5.1f%%", c5hBar, c5hDetail.Percentage))
 	} else {
 		lines = append(lines, fmt.Sprintf("  Claude & GPT 5h: %s %5.1f%% %s", c5hBar, c5hDetail.Percentage, c5hCountdown))
+	}
+
+	// Line 7: Claude & GPT Weekly Limit
+	cWkDetail := getModelQuotaDetail(quota, "claude_gpt", "weekly")
+	if cWkDetail.Found {
+		cWkBar := buildMiniBar(cWkDetail.Percentage, barWidth, asciiMode)
+		cWkCountdown := formatResetCountdown(cWkDetail)
+		if width < 35 {
+			lines = append(lines, fmt.Sprintf("  Claude Wk: %s %5.1f%%", cWkBar, cWkDetail.Percentage))
+		} else {
+			lines = append(lines, fmt.Sprintf("  Claude Weekly:   %s %5.1f%% %s", cWkBar, cWkDetail.Percentage, cWkCountdown))
+		}
 	}
 
 	// Line 6: Separator
@@ -1503,16 +1552,12 @@ func buildMiniBar(fraction float64, numBars int, ascii bool) string {
 			fillChar = "="
 		}
 		emptyChar := "-"
-		return fmt.Sprintf("%s[%s%s]%s",
-			color,
-			strings.Repeat(fillChar, filled),
-			strings.Repeat(emptyChar, totalBars-filled),
-			ColorReset)
+		filledStr := color + strings.Repeat(fillChar, filled) + ColorReset
+		emptyStr := ColorDim + strings.Repeat(emptyChar, totalBars-filled) + ColorReset
+		return fmt.Sprintf("%s[%s%s%s%s]%s", ColorDim, ColorReset, filledStr, emptyStr, ColorDim, ColorReset)
 	}
 
-	return fmt.Sprintf("%s[%s%s]%s",
-		color,
-		strings.Repeat("█", filled),
-		strings.Repeat("░", totalBars-filled),
-		ColorReset)
+	filledStr := color + strings.Repeat("█", filled) + ColorReset
+	emptyStr := ColorDim + strings.Repeat("░", totalBars-filled) + ColorReset
+	return fmt.Sprintf("%s[%s%s%s%s]%s", ColorDim, ColorReset, filledStr, emptyStr, ColorDim, ColorReset)
 }

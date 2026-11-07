@@ -35,10 +35,70 @@ type AccountQuota struct {
 	Groups      []QuotaGroup `json:"groups"`
 	Gemini5h    float64      `json:"gemini_5h"`     // 0.0 - 100.0%
 	GeminiWeek  float64      `json:"gemini_weekly"` // 0.0 - 100.0%
+	ArgonWeek   float64      `json:"argon_weekly"`  // 0.0 - 100.0%
 	Claude5h    float64      `json:"claude_5h"`     // 0.0 - 100.0%
 	ClaudeWeek  float64      `json:"claude_weekly"` // 0.0 - 100.0%
 	LowestLimit float64      `json:"lowest_limit"`  // Min percentage across all active buckets
 	LastChecked time.Time    `json:"last_checked"`
+}
+
+// HasArgon reports whether the account has a Gemini 4 Argon quota group.
+func (aq *AccountQuota) HasArgon() bool {
+	if aq == nil {
+		return false
+	}
+	if aq.ArgonWeek > 0 {
+		return true
+	}
+	for _, g := range aq.Groups {
+		if strings.Contains(strings.ToLower(g.Name), "argon") {
+			return true
+		}
+	}
+	return false
+}
+
+// CalculateWeightedPercentage computes a balanced composite availability percentage.
+// Instead of letting Claude's small quota zero out an entire account,
+// it weights models realistically according to practical daily developer workflows:
+//   - Gemini 5-Hour Limit:  40% (Primary rapid coding/chat buffer)
+//   - Gemini Weekly Limit:  30% (Primary weekly tier quota)
+//   - Gemini 4 Argon:       15% (Dedicated reasoning buffer; re-weighted if not present)
+//   - Claude & GPT 5-Hour:  10% (Secondary model burst)
+//   - Claude & GPT Weekly:   5% (Secondary model weekly buffer)
+func (aq *AccountQuota) CalculateWeightedPercentage() float64 {
+	if aq == nil {
+		return 0.0
+	}
+
+	// In sparse mocks or minimal records where secondary limits were not populated
+	if aq.GeminiWeek == 0 && aq.Claude5h == 0 && aq.ClaudeWeek == 0 && aq.ArgonWeek == 0 {
+		if aq.Gemini5h > 0 {
+			return aq.Gemini5h
+		}
+		if aq.LowestLimit > 0 {
+			return aq.LowestLimit
+		}
+	}
+
+	var score float64
+	if aq.HasArgon() {
+		score = (aq.Gemini5h * 0.40) + (aq.GeminiWeek * 0.30) + (aq.ArgonWeek * 0.15) + (aq.Claude5h * 0.10) + (aq.ClaudeWeek * 0.05)
+	} else {
+		// Re-weight without Argon: Gemini 5h (45%), Gemini Week (35%), Claude 5h (15%), Claude Week (5%)
+		score = (aq.Gemini5h * 0.45) + (aq.GeminiWeek * 0.35) + (aq.Claude5h * 0.15) + (aq.ClaudeWeek * 0.05)
+	}
+
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		return 0.0
+	}
+	if score > 100.0 {
+		score = 100.0
+	}
+	if score < 0.0 {
+		score = 0.0
+	}
+	return math.Round(score*10) / 10.0
 }
 
 // agyQuotaRawResponse matches the JSON structure emitted by `agy -p "/quota" --output-format json`
@@ -101,6 +161,7 @@ func ParseQuotaJSON(data []byte, email string) (*AccountQuota, error) {
 		Groups:      make([]QuotaGroup, 0, len(raw.Command.Data.Groups)),
 		Gemini5h:    100.0,
 		GeminiWeek:  100.0,
+		ArgonWeek:   100.0,
 		Claude5h:    100.0,
 		ClaudeWeek:  100.0,
 		LowestLimit: 100.0,
@@ -117,8 +178,10 @@ func ParseQuotaJSON(data []byte, email string) (*AccountQuota, error) {
 			Buckets:     make([]QuotaBucket, 0, len(g.Buckets)),
 		}
 
-		isGemini := strings.Contains(strings.ToLower(g.Name), "gemini")
-		isClaude := strings.Contains(strings.ToLower(g.Name), "claude")
+		gNameLower := strings.ToLower(g.Name)
+		isArgon := strings.Contains(gNameLower, "argon")
+		isGemini := !isArgon && strings.Contains(gNameLower, "gemini")
+		isClaude := strings.Contains(gNameLower, "claude") || strings.Contains(gNameLower, "gpt")
 
 		for _, b := range g.Buckets {
 			hasAnyBucket = true
@@ -148,7 +211,11 @@ func ParseQuotaJSON(data []byte, email string) (*AccountQuota, error) {
 			// Map to direct group limits
 			w := strings.ToLower(b.Window)
 			id := strings.ToLower(b.ID)
-			if isGemini {
+			if isArgon {
+				if w == "weekly" || strings.Contains(id, "weekly") {
+					aq.ArgonWeek = pct
+				}
+			} else if isGemini {
 				if w == "5h" || strings.Contains(id, "5h") {
 					aq.Gemini5h = pct
 				} else if w == "weekly" || strings.Contains(id, "weekly") {
@@ -225,7 +292,11 @@ func FormatProgressBar(pct float64, width int, withColor bool) string {
 		color = ColorBoldRed
 	}
 
-	return fmt.Sprintf("%s[%s]%s %s%5.1f%%%s", color, bar, ColorReset, color, pct, ColorReset)
+	filledStr := color + strings.Repeat("█", filledLen) + ColorReset
+	emptyStr := ColorDim + strings.Repeat("░", emptyLen) + ColorReset
+	pctStr := color + fmt.Sprintf("%5.1f%%", pct) + ColorReset
+
+	return fmt.Sprintf("%s[%s%s%s%s]%s %s", ColorDim, ColorReset, filledStr, emptyStr, ColorDim, ColorReset, pctStr)
 }
 
 // FormatTimeUntil returns human readable duration until reset timestamp
@@ -451,8 +522,10 @@ func FormatQuotaJSON(quota *AccountQuota) ([]byte, error) {
 		"status":        "ok",
 		"email":         quota.Email,
 		"lowest_limit":  quota.LowestLimit,
+		"weighted_pct":  quota.CalculateWeightedPercentage(),
 		"gemini_5h":     quota.Gemini5h,
 		"gemini_weekly": quota.GeminiWeek,
+		"argon_weekly":  quota.ArgonWeek,
 		"claude_5h":     quota.Claude5h,
 		"claude_weekly": quota.ClaudeWeek,
 		"last_checked":  quota.LastChecked.Format(time.RFC3339),
@@ -468,8 +541,10 @@ func FormatUsageAllJSON(activeEmail string, accounts []*AccountQuota) ([]byte, e
 		Email        string    `json:"email"`
 		Active       bool      `json:"active"`
 		LowestLimit  float64   `json:"lowest_limit"`
+		WeightedPct  float64   `json:"weighted_pct"`
 		Gemini5h     float64   `json:"gemini_5h"`
 		GeminiWeekly float64   `json:"gemini_weekly"`
+		ArgonWeekly  float64   `json:"argon_weekly"`
 		Claude5h     float64   `json:"claude_5h"`
 		ClaudeWeekly float64   `json:"claude_weekly"`
 		LastChecked  time.Time `json:"last_checked,omitempty"`
@@ -484,8 +559,10 @@ func FormatUsageAllJSON(activeEmail string, accounts []*AccountQuota) ([]byte, e
 			Email:        acc.Email,
 			Active:       strings.EqualFold(acc.Email, activeEmail),
 			LowestLimit:  acc.LowestLimit,
+			WeightedPct:  acc.CalculateWeightedPercentage(),
 			Gemini5h:     acc.Gemini5h,
 			GeminiWeekly: acc.GeminiWeek,
+			ArgonWeekly:  acc.ArgonWeek,
 			Claude5h:     acc.Claude5h,
 			ClaudeWeekly: acc.ClaudeWeek,
 			LastChecked:  acc.LastChecked,

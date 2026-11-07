@@ -306,7 +306,38 @@ func (qi *QuotaInspector) InspectAccountQuota(vault *Vault, email string) (*Acco
 	}
 
 	origEmail := emailFromCred(origCred)
+	if origEmail == "" && origCred != nil && vault != nil {
+		for _, a := range vault.Accounts {
+			if a.RefreshToken != "" && origCred.Token.RefreshToken != "" && a.RefreshToken == origCred.Token.RefreshToken {
+				origEmail = a.Email
+				break
+			}
+			if a.AccessToken != "" && origCred.Token.AccessToken != "" && a.AccessToken == origCred.Token.AccessToken {
+				origEmail = a.Email
+				break
+			}
+		}
+	}
 	isAlreadyActive := origEmail != "" && strings.EqualFold(origEmail, targetAcc.Email)
+
+	// If target account is active, ensure its token is refreshed if expiring
+	if isAlreadyActive {
+		needsRefresh := targetAcc.AccessToken == "" || targetAcc.Expiry.Before(time.Now().Add(2*time.Minute))
+		if needsRefresh && targetAcc.RefreshToken != "" && qi.RefreshOAuth != nil {
+			if ref, err := qi.RefreshOAuth(targetAcc.RefreshToken); err == nil && ref != nil {
+				targetAcc.AccessToken = ref.AccessToken
+				if ref.IDToken != "" {
+					targetAcc.IDToken = ref.IDToken
+				}
+				targetAcc.Expiry = time.Now().Add(time.Duration(ref.ExpiresIn) * time.Second)
+				vault.Upsert(*targetAcc)
+				_ = vault.Save()
+				if qi.WriteCred != nil {
+					_ = qi.WriteCred(credPayloadFromAccount(targetAcc))
+				}
+			}
+		}
+	}
 
 	// If target account is not already active, perform credential rotation with guaranteed defer restore
 	if !isAlreadyActive {
