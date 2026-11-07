@@ -88,6 +88,10 @@ func encodePowerShellCommand(script string) string {
 func executePowerShellToast(script string) error {
 	encoded := encodePowerShellCommand(script)
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW: 100% silent, no console flash
+	}
 	return cmd.Run()
 }
 
@@ -207,9 +211,17 @@ func (w *WatchDaemon) Step(ctx context.Context) (*GuardResult, error) {
 		case GuardActionSwitched:
 			w.lastExhausted = false
 			title := "⚡ agy-switch: Quota Guard Activated"
+			curPct := res.CurrentGeminiFlash
+			if curPct == 0 {
+				curPct = res.CurrentLowestLimit
+			}
+			tgtPct := res.TargetGeminiFlash
+			if tgtPct == 0 {
+				tgtPct = res.TargetLowestLimit
+			}
 			body := fmt.Sprintf("Switched from %s (%s) to %s (%s).",
-				res.CurrentAccount, formatPct(res.CurrentLowestLimit),
-				res.TargetAccount, formatPct(res.TargetLowestLimit))
+				res.CurrentAccount, formatPct(curPct),
+				res.TargetAccount, formatPct(tgtPct))
 			_ = w.Notifier.Notify(title, body)
 
 		case GuardActionExhausted:

@@ -757,9 +757,9 @@ func renderSplitView(w io.Writer, vault *Vault, activeDisp, daemonTag string, fo
 
 	// Header Box
 	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBorder, box.TopLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TopRight, ColorReset)
-	headerTitle := " AGY-SWITCH v2.0 · MULTI-ACCOUNT CONTROLLER "
+	headerTitle := " AGY-SWITCH v2.1 · MULTI-ACCOUNT CONTROLLER "
 	if asciiMode {
-		headerTitle = " * AGY-SWITCH v2.0 - MULTI-ACCOUNT CONTROLLER * "
+		headerTitle = " * AGY-SWITCH v2.1 - MULTI-ACCOUNT CONTROLLER * "
 	}
 	titleW := VisibleWidth(headerTitle)
 	leftPad := (innerBoxWidth - titleW) / 2
@@ -985,9 +985,9 @@ func renderStackedView(w io.Writer, vault *Vault, activeDisp, daemonTag string, 
 
 	// Header Box
 	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBorder, box.TopLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TopRight, ColorReset)
-	headerTitle := " AGY-SWITCH v2.0 · MULTI-ACCOUNT "
+	headerTitle := " AGY-SWITCH v2.1 · MULTI-ACCOUNT "
 	if asciiMode {
-		headerTitle = " * AGY-SWITCH v2.0 - MULTI-ACCOUNT * "
+		headerTitle = " * AGY-SWITCH v2.1 - MULTI-ACCOUNT * "
 	}
 	titleW := VisibleWidth(headerTitle)
 	leftPad := (innerBoxWidth - titleW) / 2
@@ -1177,12 +1177,12 @@ func renderUltraCompactView(w io.Writer, vault *Vault, activeDisp, daemonTag str
 
 	// Header Box
 	fmt.Fprintf(w, "%s%s%s%s%s\n", ColorBorder, box.TopLeft, strings.Repeat(box.Horizontal, innerBoxWidth), box.TopRight, ColorReset)
-	headerTitle := " AGY-SWITCH v2.0 "
+	headerTitle := " AGY-SWITCH v2.1 "
 	if innerBoxWidth < 45 {
 		headerTitle = " AGY-SWITCH "
 	}
 	if asciiMode {
-		headerTitle = " * AGY-SWITCH v2.0 * "
+		headerTitle = " * AGY-SWITCH v2.1 * "
 		if innerBoxWidth < 45 {
 			headerTitle = " * AGY-SWITCH * "
 		}

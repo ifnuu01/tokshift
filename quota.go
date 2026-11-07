@@ -251,7 +251,10 @@ func FetchActiveQuota(timeout time.Duration) (*AccountQuota, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, "-p", "/quota", "--output-format", "json")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW: prevent console window flicker
+	}
 
 	out, err := cmd.Output()
 	if err != nil {

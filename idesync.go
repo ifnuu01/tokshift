@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -124,6 +125,10 @@ try {
 `, ideStateDB)
 
 	cmd := exec.Command("node", "-e", nodeScript)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW: 100% silent, no terminal flicker
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, fmt.Errorf("node reader execution failed (ensure Node.js is installed): %w", err)
