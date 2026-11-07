@@ -71,7 +71,7 @@ func EmitSwitchEvent(email string, source string) error {
 	return os.WriteFile(targetPath, data, 0644)
 }
 
-const Version = "1.0.0"
+const Version = "2.1.0"
 
 // ANSI Color Tokens
 // Palette follows the agy CLI's "tokyo night" color scheme (24-bit color)
