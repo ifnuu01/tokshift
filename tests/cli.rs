@@ -342,7 +342,7 @@ fn default_invocation_behaves_per_output_format() {
     cli_cmd(dir.path())
         .assert()
         .success()
-        .stdout(contains("TUI is not yet wired"));
+        .stdout(contains("alice@example.com"));
 
     let json_out = cli_cmd(dir.path())
         .arg("--json")

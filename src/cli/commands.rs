@@ -1,5 +1,6 @@
 //! Command execution handlers bridging [`crate::cli::Cli`] to core domain APIs.
 
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -41,12 +42,13 @@ pub async fn execute(cli: &Cli) -> Result<()> {
     let paths = RuntimePaths::resolve();
 
     let Some(command) = &cli.command else {
-        return if cli.effective_format() == OutputFormat::Json {
+        return if cli.effective_format() == OutputFormat::Json
+            || !std::io::stdin().is_terminal()
+            || !std::io::stdout().is_terminal()
+        {
             cmd_status(cli, provider, &paths)
         } else {
-            output::write_stdout_line(
-                "TUI is not yet wired in this build; run `agy-switch --help` for CLI commands.",
-            )
+            super::tui_bridge::launch(cli, provider, &paths).await
         };
     };
 

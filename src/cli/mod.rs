@@ -5,6 +5,7 @@
 
 pub mod commands;
 pub mod output;
+mod tui_bridge;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
