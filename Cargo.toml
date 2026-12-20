@@ -2,18 +2,28 @@
 name = "agy-switch"
 version = "3.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex"
 license = "MIT"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "1"
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.rust]
 unsafe_code = "deny"

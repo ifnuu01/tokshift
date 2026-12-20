@@ -24,11 +24,27 @@ pub enum AppError {
     #[error("invalid config: {0}")]
     InvalidConfig(String),
 
+    #[error("vault is corrupt: {0}")]
+    VaultCorrupt(String),
+
+    #[error("cryptographic operation failed: {0}")]
+    Crypto(String),
+
+    #[error("credential store error: {0}")]
+    Keyring(String),
+
     #[error("application state is corrupted (lock poisoned)")]
     LockPoisoned,
 
     #[error("failed to read file at {path}")]
     ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to write file at {path}")]
+    WriteFile {
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -57,8 +73,11 @@ impl AppError {
             Self::Transient(_) => "transient",
             Self::Unsupported(_) => "unsupported",
             Self::InvalidConfig(_) | Self::TomlDeserialize(_) => "invalidConfig",
+            Self::VaultCorrupt(_) => "vaultCorrupt",
+            Self::Crypto(_) => "crypto",
+            Self::Keyring(_) => "keyring",
             Self::LockPoisoned => "internal",
-            Self::ReadFile { .. } | Self::Io(_) => "io",
+            Self::ReadFile { .. } | Self::WriteFile { .. } | Self::Io(_) => "io",
             Self::Json(_) => "invalidData",
         }
     }
@@ -89,6 +108,12 @@ mod tests {
             AppError::InvalidConfig("x".to_owned()).kind(),
             "invalidConfig"
         );
+        assert_eq!(
+            AppError::VaultCorrupt("x".to_owned()).kind(),
+            "vaultCorrupt"
+        );
+        assert_eq!(AppError::Crypto("x".to_owned()).kind(), "crypto");
+        assert_eq!(AppError::Keyring("x".to_owned()).kind(), "keyring");
         assert_eq!(AppError::LockPoisoned.kind(), "internal");
         assert_eq!(AppError::Io(io::Error::other("disk")).kind(), "io");
     }

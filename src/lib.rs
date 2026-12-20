@@ -4,4 +4,5 @@
 //! and multi-provider trait boundaries.
 
 pub mod core;
+pub mod infra;
 pub mod providers;
