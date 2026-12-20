@@ -25,11 +25,13 @@ pub struct ActiveCredential {
     pub envelope: CredentialEnvelope,
 }
 
-/// Typed refresh outcome distinguishing permanent auth failures from transient errors.
+/// Typed refresh outcome distinguishing permanent auth failures, transient
+/// errors, and providers whose native CLI refreshes credentials on launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshError {
     NeedsReauth { reason: String },
     Transient { reason: String },
+    Unsupported(String),
 }
 
 /// Abstraction over the active OS credential store (e.g., Win `CredMan` / macOS Keychain).
@@ -147,51 +149,54 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
         let mut refreshed = false;
         let mut forced = false;
 
-        if health.needs_refresh() {
-            match self
-                .refresher
-                .refresh(provider, target_id, &target.envelope)
-            {
-                Ok(new_env) => {
-                    merge_refreshed_envelope(&mut target.envelope, &new_env);
-                    target.last_updated = now;
-                    self.vault.upsert(target.clone())?;
-                    health = classify_token_health(
-                        &target.envelope,
-                        now,
-                        opts.expiring_soon_threshold_secs,
-                    );
-                    refreshed = true;
-                }
-                Err(RefreshError::NeedsReauth { reason }) => {
-                    if !opts.force {
-                        return Err(AppError::AuthRequired(format!(
-                            "account {target_id} requires re-authentication: {reason}"
-                        )));
+        if let TokenHealth::NeedsReauth { ref reason } = health {
+            if !opts.force {
+                return Err(AppError::AuthRequired(format!(
+                    "account {target_id} requires re-authentication: {reason}"
+                )));
+            }
+            warnings.push(format!(
+                "forced switch despite NeedsReauth for {target_id}: {reason}"
+            ));
+            forced = true;
+        } else if health.needs_refresh() {
+            let expiring_without_refresh = matches!(health, TokenHealth::ExpiringSoon { .. })
+                && !has_non_empty_refresh_token(&target.envelope);
+            if expiring_without_refresh {
+                warnings.push(format!(
+                    "account {target_id} access token is expiring soon without a refresh token; using unexpired cached token"
+                ));
+            } else {
+                match self
+                    .refresher
+                    .refresh(provider, target_id, &target.envelope)
+                {
+                    Ok(new_env) => {
+                        merge_refreshed_envelope(&mut target.envelope, &new_env);
+                        target.last_updated = now;
+                        self.vault.upsert(target.clone())?;
+                        health = classify_token_health(
+                            &target.envelope,
+                            now,
+                            opts.expiring_soon_threshold_secs,
+                        );
+                        refreshed = true;
                     }
-                    warnings.push(format!(
-                        "forced switch despite NeedsReauth for {target_id}: {reason}"
-                    ));
-                    health = TokenHealth::NeedsReauth { reason };
-                    forced = true;
-                }
-                Err(RefreshError::Transient { reason }) => {
-                    let cached_still_valid = is_access_token_unexpired(&target.envelope, now);
-                    if cached_still_valid {
-                        warnings.push(format!(
-                            "token refresh hit transient error for {target_id} ({reason}); using unexpired cached access token"
-                        ));
-                    } else if opts.force {
-                        warnings.push(format!(
-                            "forced switch despite transient refresh error for {target_id}: {reason}"
-                        ));
-                        forced = true;
-                    } else {
-                        return Err(AppError::Transient(format!(
-                            "token refresh failed for {target_id} and cached token is expired: {reason}"
-                        )));
+                    Err(err) => {
+                        let (warning, was_forced, updated_health) = handle_refresh_error(
+                            err,
+                            provider,
+                            target_id,
+                            &target.envelope,
+                            now,
+                            opts.force,
+                        )?;
+                        warnings.push(warning);
+                        forced |= was_forced;
+                        if let Some(new_health) = updated_health {
+                            health = new_health;
+                        }
                     }
-                    health = TokenHealth::TransientError { reason };
                 }
             }
         }
@@ -254,8 +259,18 @@ pub fn classify_token_health(
     now: DateTime<Utc>,
     expiring_soon_threshold_secs: i64,
 ) -> TokenHealth {
-    let has_refresh = envelope.refresh_token.is_some();
-    let has_access = envelope.access_token.is_some();
+    let has_refresh = has_non_empty_refresh_token(envelope);
+    let has_access = has_non_empty_access_token(envelope);
+
+    if !has_access {
+        return if has_refresh {
+            TokenHealth::ExpiredRefreshable
+        } else {
+            TokenHealth::NeedsReauth {
+                reason: "missing both access and refresh tokens".to_owned(),
+            }
+        };
+    }
 
     match envelope.expiry {
         Some(expiry) => {
@@ -278,22 +293,115 @@ pub fn classify_token_health(
                 }
             }
         }
-        None => {
-            if has_access {
-                TokenHealth::Unknown
-            } else if has_refresh {
-                TokenHealth::ExpiredRefreshable
-            } else {
-                TokenHealth::NeedsReauth {
-                    reason: "missing both access and refresh tokens".to_owned(),
-                }
+        None => TokenHealth::Unknown,
+    }
+}
+
+/// Returns `true` when `envelope` contains a non-empty, non-whitespace `refresh_token`.
+pub(crate) fn has_non_empty_refresh_token(envelope: &CredentialEnvelope) -> bool {
+    envelope
+        .refresh_token
+        .as_ref()
+        .is_some_and(|tok| !tok.expose_secret().trim().is_empty())
+}
+
+/// Returns `true` when `envelope` contains a non-empty, non-whitespace `access_token`.
+pub(crate) fn has_non_empty_access_token(envelope: &CredentialEnvelope) -> bool {
+    envelope
+        .access_token
+        .as_ref()
+        .is_some_and(|tok| !tok.expose_secret().trim().is_empty())
+}
+
+fn handle_refresh_error(
+    err: RefreshError,
+    provider: ProviderKind,
+    target_id: &AccountId,
+    envelope: &CredentialEnvelope,
+    now: DateTime<Utc>,
+    force: bool,
+) -> Result<(String, bool, Option<TokenHealth>), AppError> {
+    match err {
+        RefreshError::NeedsReauth { reason } => {
+            if !force {
+                return Err(AppError::AuthRequired(format!(
+                    "account {target_id} requires re-authentication: {reason}"
+                )));
             }
+            let warning = format!("forced switch despite NeedsReauth for {target_id}: {reason}");
+            Ok((warning, true, Some(TokenHealth::NeedsReauth { reason })))
+        }
+        RefreshError::Transient { reason } => {
+            let (warning, forced) = if is_access_token_unexpired(envelope, now) {
+                (
+                    format!(
+                        "token refresh hit transient error for {target_id} ({reason}); using unexpired cached access token"
+                    ),
+                    false,
+                )
+            } else if force {
+                (
+                    format!(
+                        "forced switch despite transient refresh error for {target_id}: {reason}"
+                    ),
+                    true,
+                )
+            } else {
+                return Err(AppError::Transient(format!(
+                    "token refresh failed for {target_id} and cached token is expired: {reason}"
+                )));
+            };
+            Ok((
+                warning,
+                forced,
+                Some(TokenHealth::TransientError { reason }),
+            ))
+        }
+        RefreshError::Unsupported(reason) => {
+            let (warning, forced) =
+                resolve_unsupported_refresh(provider, target_id, envelope, now, force, &reason)?;
+            Ok((warning, forced, None))
         }
     }
 }
 
+fn resolve_unsupported_refresh(
+    provider: ProviderKind,
+    target_id: &AccountId,
+    envelope: &CredentialEnvelope,
+    now: DateTime<Utc>,
+    force: bool,
+    reason: &str,
+) -> Result<(String, bool), AppError> {
+    if has_non_empty_refresh_token(envelope) {
+        return Ok((
+            format!(
+                "token refresh unsupported for {provider} ({reason}); switching anyway so native CLI can refresh on launch"
+            ),
+            false,
+        ));
+    }
+    if is_access_token_unexpired(envelope, now) {
+        return Ok((
+            format!(
+                "token refresh unsupported for {provider} ({reason}); using unexpired cached access token"
+            ),
+            false,
+        ));
+    }
+    if force {
+        return Ok((
+            format!("forced switch despite unsupported refresh for {target_id}: {reason}"),
+            true,
+        ));
+    }
+    Err(AppError::AuthRequired(format!(
+        "token refresh unsupported for {target_id} ({reason}) and no unexpired access token or refresh token is available"
+    )))
+}
+
 fn is_access_token_unexpired(envelope: &CredentialEnvelope, now: DateTime<Utc>) -> bool {
-    envelope.access_token.is_some() && envelope.expiry.is_some_and(|expiry| expiry > now)
+    has_non_empty_access_token(envelope) && envelope.expiry.is_some_and(|expiry| expiry > now)
 }
 
 fn merge_active_envelope(
@@ -388,5 +496,96 @@ fn merge_refreshed_envelope(target: &mut CredentialEnvelope, refreshed: &Credent
     }
     for (k, v) in &refreshed.extra {
         target.extra.insert(k.clone(), v.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use secrecy::SecretString;
+
+    use super::*;
+
+    #[test]
+    fn resolve_unsupported_refresh_covers_all_branches() {
+        let now = Utc::now();
+        let id = AccountId::parse("user@example.com").expect("valid id");
+
+        let with_refresh = CredentialEnvelope {
+            access_token: Some(SecretString::from("old-access")),
+            refresh_token: Some(SecretString::from("valid-refresh")),
+            expiry: Some(now - Duration::minutes(10)),
+            ..CredentialEnvelope::default()
+        };
+        let (warn, forced) = resolve_unsupported_refresh(
+            ProviderKind::Claude,
+            &id,
+            &with_refresh,
+            now,
+            false,
+            "no endpoint",
+        )
+        .expect("refresh_token allows switch");
+        assert!(!forced);
+        assert!(warn.contains("native CLI can refresh"));
+
+        let unexpired_no_refresh = CredentialEnvelope {
+            access_token: Some(SecretString::from("valid-access")),
+            refresh_token: None,
+            expiry: Some(now + Duration::minutes(10)),
+            ..CredentialEnvelope::default()
+        };
+        let (warn, forced) = resolve_unsupported_refresh(
+            ProviderKind::Claude,
+            &id,
+            &unexpired_no_refresh,
+            now,
+            false,
+            "no endpoint",
+        )
+        .expect("unexpired access allows switch");
+        assert!(!forced);
+        assert!(warn.contains("unexpired cached access token"));
+
+        let expired_no_refresh = CredentialEnvelope {
+            access_token: Some(SecretString::from("expired-access")),
+            refresh_token: Some(SecretString::from("   ")),
+            expiry: Some(now - Duration::minutes(10)),
+            ..CredentialEnvelope::default()
+        };
+        let err = resolve_unsupported_refresh(
+            ProviderKind::Claude,
+            &id,
+            &expired_no_refresh,
+            now,
+            false,
+            "no endpoint",
+        )
+        .expect_err("expired without refresh must fail unless forced");
+        assert!(matches!(err, AppError::AuthRequired(_)));
+
+        let (warn, forced) = resolve_unsupported_refresh(
+            ProviderKind::Claude,
+            &id,
+            &expired_no_refresh,
+            now,
+            true,
+            "no endpoint",
+        )
+        .expect("force overrides unsupported abort");
+        assert!(forced);
+        assert!(warn.contains("forced switch"));
+    }
+
+    #[test]
+    fn classify_token_health_treats_missing_access_and_whitespace_refresh_as_needs_reauth() {
+        let now = Utc::now();
+        let env = CredentialEnvelope {
+            access_token: None,
+            refresh_token: Some(SecretString::from("   ")),
+            expiry: Some(now + Duration::hours(2)),
+            ..CredentialEnvelope::default()
+        };
+        assert!(classify_token_health(&env, now, 300).needs_reauth());
     }
 }

@@ -150,9 +150,9 @@ pub mod secret_serde {
 
 /// Lossless credential envelope preserving unknown upstream JSON fields.
 ///
-/// Secret fields are stored as [`SecretString`] so `Debug` output always
-/// prints `[REDACTED]` instead of raw tokens.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Secret fields are stored as [`SecretString`] and custom [`fmt::Debug`]
+/// prints only `extra` keys (never values) so raw tokens never leak into logs.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CredentialEnvelope {
     #[serde(
         default,
@@ -181,6 +181,19 @@ pub struct CredentialEnvelope {
     /// Unknown/extra fields from upstream CLI payloads (e.g., `auth_method`).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for CredentialEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let extra_keys: Vec<&str> = self.extra.keys().map(String::as_str).collect();
+        f.debug_struct("CredentialEnvelope")
+            .field("access_token", &self.access_token)
+            .field("refresh_token", &self.refresh_token)
+            .field("id_token", &self.id_token)
+            .field("expiry", &self.expiry)
+            .field("extra_keys", &extra_keys)
+            .finish()
+    }
 }
 
 /// Explicit token health classification used to prevent overwriting live
@@ -392,6 +405,26 @@ mod tests {
         assert!(!debug_output.contains("super-secret-access-token"));
         assert!(!debug_output.contains("super-secret-refresh-token"));
         assert!(!debug_output.contains("secret-id-token"));
+        assert!(debug_output.contains("auth_method"));
+        assert!(!debug_output.contains("enterprise"));
+    }
+
+    #[test]
+    fn credential_envelope_debug_prints_only_extra_keys_not_values() {
+        let raw_json = json!({
+            "access_token": "tok-a",
+            "nested_secret": { "token": "super-secret-extra-val" },
+            "plain_key": "never-print-this-value"
+        });
+        let envelope: CredentialEnvelope =
+            serde_json::from_value(raw_json).expect("deserialize envelope");
+        let debug_output = format!("{envelope:?}");
+
+        assert!(debug_output.contains("extra_keys"));
+        assert!(debug_output.contains("nested_secret"));
+        assert!(debug_output.contains("plain_key"));
+        assert!(!debug_output.contains("super-secret-extra-val"));
+        assert!(!debug_output.contains("never-print-this-value"));
     }
 
     #[test]

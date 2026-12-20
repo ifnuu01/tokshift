@@ -183,6 +183,21 @@ pub fn auth_mode_of(envelope: &CredentialEnvelope) -> CodexAuthMode {
     }
 }
 
+/// Derives a deterministic, non-secret [`AccountId`] for a Codex API key
+/// (`codex-api-<12 lowercase hex chars of SHA-256(trimmed_key)>`).
+pub fn api_key_account_id(api_key: &str) -> Result<AccountId, AppError> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "codex API key must not be empty".to_owned(),
+        ));
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let hex_digest = hex::encode(digest);
+    let short_hash = hex_digest.get(..12).unwrap_or(hex_digest.as_str());
+    AccountId::parse(&format!("codex-api-{short_hash}"))
+}
+
 /// Computes the OS keyring account key matching `OpenAI` Codex CLI (`codex-rs`):
 /// `"cli|" + first 16 lowercase hex chars of SHA-256(canonical_codex_home)`.
 pub fn compute_store_key(codex_home: &Path) -> String {
@@ -486,12 +501,12 @@ fn parse_oauth_object(root: &mut Map<String, Value>) -> Result<ActiveCredential,
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .filter(|s| !s.trim().is_empty());
 
-    let expiry = id_token
+    let expiry = access_token
         .as_ref()
         .and_then(|t| decode_jwt_claims(t.expose_secret()))
         .and_then(|c| c.exp)
         .or_else(|| {
-            access_token
+            id_token
                 .as_ref()
                 .and_then(|t| decode_jwt_claims(t.expose_secret()))
                 .and_then(|c| c.exp)
@@ -558,8 +573,10 @@ fn parse_api_key_object(root: &mut Map<String, Value>, api_key: String) -> Activ
         extra.insert(k, v);
     }
 
+    let account_id = api_key_account_id(&api_key).ok();
+
     ActiveCredential {
-        account_id: None,
+        account_id,
         envelope: CredentialEnvelope {
             access_token: Some(SecretString::from(api_key)),
             refresh_token: None,
@@ -671,10 +688,10 @@ fn take_non_empty_secret(map: &mut Map<String, Value>, key: &str) -> Option<Secr
 
 fn decode_jwt_claims(token: &str) -> Option<JwtClaims> {
     let mut parts = token.split('.');
-    let _header = parts.next()?;
+    let header = parts.next()?;
     let payload_b64 = parts.next()?;
     let _signature = parts.next()?;
-    if payload_b64.is_empty() {
+    if parts.next().is_some() || header.is_empty() || payload_b64.is_empty() {
         return None;
     }
 
