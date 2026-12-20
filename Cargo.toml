@@ -11,16 +11,23 @@ aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+hex = "0.4"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 notify-rust = "4"
+open = "5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "process", "signal", "time"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "process", "signal", "macros"] }
 toml = "1"
 tracing = "0.1"
+url = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
