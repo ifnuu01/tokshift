@@ -113,9 +113,9 @@ impl Cli {
 pub enum ProviderArg {
     /// Antigravity CLI & IDE (default).
     Agy,
-    /// Claude Code (Phase 2 — not yet implemented).
+    /// Claude Code CLI (lossless `.credentials.json` / macOS Keychain).
     Claude,
-    /// `OpenAI` Codex (Phase 2 — not yet implemented).
+    /// `OpenAI` Codex CLI (`ChatGPT` OAuth and API key).
     Codex,
 }
 
