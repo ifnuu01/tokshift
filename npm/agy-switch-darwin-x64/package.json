@@ -1,0 +1,15 @@
+{
+  "name": "agy-switch-darwin-x64",
+  "version": "3.0.0",
+  "description": "Prebuilt macOS x64 (Intel) binary for agy-switch",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

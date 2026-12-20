@@ -1,0 +1,18 @@
+{
+  "name": "agy-switch-linux-x64-gnu",
+  "version": "3.0.0",
+  "description": "Prebuilt Linux x64 (glibc) binary for agy-switch",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

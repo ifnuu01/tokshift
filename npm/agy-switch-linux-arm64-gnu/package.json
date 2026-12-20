@@ -1,0 +1,18 @@
+{
+  "name": "agy-switch-linux-arm64-gnu",
+  "version": "3.0.0",
+  "description": "Prebuilt Linux arm64 (glibc) binary for agy-switch",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "agy-switch-win32-x64",
+  "version": "3.0.0",
+  "description": "Prebuilt Windows x64 binary for agy-switch",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

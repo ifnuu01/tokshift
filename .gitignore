@@ -6,7 +6,9 @@
 *.dylib
 dist/
 bin/
+!npm/agy-switch/bin/
 target/
+npm/*/bin/agy-switch*
 
 # Local state & accounts data
 accounts.json
