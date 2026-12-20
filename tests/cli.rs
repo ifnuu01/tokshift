@@ -449,3 +449,74 @@ fn next_short_circuits_cleanly_for_single_account_vault() {
     assert_eq!(parsed["email"], "alice@example.com");
     assert_eq!(parsed["unchanged"], true);
 }
+
+#[test]
+fn switch_accepts_source_flag_and_rejects_invalid_source() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    // Valid `--source ide` is parsed cleanly by clap (reaches account lookup).
+    cli_cmd(dir.path())
+        .args(["switch", "99", "--source", "ide"])
+        .assert()
+        .failure()
+        .stderr(contains("no account #99"));
+
+    // Invalid `--source` value is rejected by clap.
+    cli_cmd(dir.path())
+        .args(["switch", "1", "--source", "invalid"])
+        .assert()
+        .failure()
+        .stderr(contains("invalid value 'invalid'"));
+}
+
+#[test]
+fn add_token_stdin_succeeds_without_warning_and_token_argv_warns() {
+    let dir = TempDir::new().unwrap();
+    let stdin_secret = "sk-codex-stdin-secret-value-111";
+    let argv_secret = "sk-codex-argv-secret-value-222";
+
+    let stdin_out = cli_cmd(dir.path())
+        .args(["--provider", "codex", "add", "--token-stdin", "--json"])
+        .write_stdin(format!("{stdin_secret}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdin_stdout = String::from_utf8(stdin_out.stdout).unwrap();
+    let stdin_stderr = String::from_utf8(stdin_out.stderr).unwrap();
+    assert!(!stdin_stdout.contains(stdin_secret));
+    assert!(!stdin_stderr.contains("prefer --token-stdin"));
+
+    let argv_out = cli_cmd(dir.path())
+        .args([
+            "--provider",
+            "codex",
+            "add",
+            "--token",
+            argv_secret,
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let argv_stdout = String::from_utf8(argv_out.stdout).unwrap();
+    let argv_stderr = String::from_utf8(argv_out.stderr).unwrap();
+    assert!(!argv_stdout.contains(argv_secret));
+    assert!(argv_stderr.contains("prefer --token-stdin"));
+
+    // --token and --token-stdin must conflict.
+    cli_cmd(dir.path())
+        .args([
+            "--provider",
+            "codex",
+            "add",
+            "--token",
+            argv_secret,
+            "--token-stdin",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("cannot be used with"));
+}

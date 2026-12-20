@@ -10,9 +10,11 @@ pub mod ui;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use ratatui::DefaultTerminal;
+use ratatui::Terminal;
+use ratatui::backend::Backend;
 use ratatui::crossterm::event;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
 
 pub use app::App;
 pub use app::{
@@ -55,17 +57,24 @@ pub async fn run_tui(
     event_rx: mpsc::Receiver<BgEvent>,
 ) -> Result<(), AppError> {
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, app, cmd_tx, event_rx).await;
+    let result = run_loop_with_backend(&mut terminal, app, cmd_tx, event_rx, true).await;
     ratatui::restore();
     result
 }
 
-async fn run_loop(
-    terminal: &mut DefaultTerminal,
+/// Runs the TUI event loop against any `ratatui` backend, exiting cleanly when
+/// `event_rx` disconnects so a crashed background worker never causes a busy-spin.
+pub async fn run_loop_with_backend<B>(
+    terminal: &mut Terminal<B>,
     mut app: App,
     cmd_tx: mpsc::Sender<BgCommand>,
     mut event_rx: mpsc::Receiver<BgEvent>,
-) -> Result<(), AppError> {
+    poll_terminal: bool,
+) -> Result<(), AppError>
+where
+    B: Backend,
+    B::Error: std::fmt::Display,
+{
     // Session-safe startup: only refresh the currently active account.
     if app.accounts.iter().any(|acc| acc.is_active) {
         let _ = cmd_tx.try_send(BgCommand::RefreshActive);
@@ -75,23 +84,43 @@ async fn run_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !app.should_quit {
-        terminal.draw(|frame| ui::draw(&mut app, frame))?;
+        if !drain_bg_events(&mut app, &mut event_rx) {
+            break;
+        }
+
+        terminal
+            .draw(|frame| ui::draw(&mut app, frame))
+            .map_err(|err| AppError::Transient(format!("terminal draw failed: {err}")))?;
 
         tokio::select! {
             maybe_event = event_rx.recv() => {
-                if let Some(bg_event) = maybe_event {
-                    app.apply_event(bg_event);
+                match maybe_event {
+                    Some(bg_event) => app.apply_event(bg_event),
+                    None => break,
                 }
             }
             _ = ticker.tick() => {
                 app.now = Utc::now();
                 app.tick(Instant::now());
-                drain_terminal_events(&mut app, &cmd_tx)?;
+                if poll_terminal {
+                    drain_terminal_events(&mut app, &cmd_tx)?;
+                }
             }
         }
     }
 
     Ok(())
+}
+
+/// Drains any buffered background events; returns `false` if the channel disconnected.
+fn drain_bg_events(app: &mut App, event_rx: &mut mpsc::Receiver<BgEvent>) -> bool {
+    loop {
+        match event_rx.try_recv() {
+            Ok(bg_event) => app.apply_event(bg_event),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
 }
 
 fn drain_terminal_events(app: &mut App, cmd_tx: &mpsc::Sender<BgCommand>) -> Result<(), AppError> {
@@ -108,4 +137,36 @@ fn drain_terminal_events(app: &mut App, cmd_tx: &mpsc::Sender<BgCommand>) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::core::ScoringConfig;
+
+    #[tokio::test]
+    async fn run_loop_exits_cleanly_when_bg_channel_disconnects() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
+        let app = App::new(
+            vec![],
+            TuiOptions::default(),
+            ScoringConfig::default(),
+            Utc::now(),
+        );
+        let (cmd_tx, _cmd_rx, event_tx, event_rx) = bg_channels();
+
+        // Simulate background worker crash/exit by dropping sender immediately.
+        drop(event_tx);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_loop_with_backend(&mut terminal, app, cmd_tx, event_rx, false),
+        )
+        .await
+        .expect("run_loop must exit promptly on disconnect instead of busy-spinning");
+        assert!(result.is_ok());
+    }
 }

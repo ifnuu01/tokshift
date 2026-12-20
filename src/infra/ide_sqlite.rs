@@ -4,18 +4,22 @@
 //! merges discovered accounts non-destructively into the vault.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use chrono::{DateTime, TimeZone, Utc};
+use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OpenFlags};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::core::model::secret_serde;
 use crate::core::{
     AccountId, AccountRecord, AccountSource, AppError, CredentialEnvelope, ProviderKind, VaultData,
 };
+use crate::infra::fs as infra_fs;
 
 const IDE_FOLDER_CANDIDATES: [&str; 2] = ["Antigravity IDE", "Antigravity"];
 const IDE_QUERY: &str = "SELECT key, value FROM ItemTable WHERE key LIKE 'secret://%ag.account%'";
@@ -23,6 +27,8 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const V10_PREFIX_LEN: usize = 3;
 const MASTER_KEY_LEN: usize = 32;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LOCAL_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Paths to the local Antigravity IDE SQLite database and Chromium `Local State`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +129,8 @@ pub fn read_encrypted_ide_items_sync(state_db: &Path) -> Result<Vec<IdeSecretRow
             state_db.display()
         ))
     })?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .map_err(|err| AppError::Transient(format!("failed to set SQLite busy_timeout: {err}")))?;
 
     let mut stmt = conn
         .prepare(IDE_QUERY)
@@ -131,21 +139,31 @@ pub fn read_encrypted_ide_items_sync(state_db: &Path) -> Result<Vec<IdeSecretRow
     let rows = stmt
         .query_map([], |row| {
             let key: String = row.get(0)?;
-            let value: String = row.get(1)?;
+            let value = decode_item_table_value(row.get_ref(1)?)?;
             Ok((key, value))
         })
         .map_err(|err| AppError::Transient(format!("failed to read ItemTable rows: {err}")))?;
 
     let mut items = Vec::new();
     for entry in rows {
-        let Ok((key, raw_value)) = entry else {
+        let (key, raw_value) = entry
+            .map_err(|err| AppError::Transient(format!("failed to decode ItemTable row: {err}")))?;
+        let Some(raw_value) = raw_value else {
             continue;
         };
         let Some(email) = extract_email_from_ide_key(&key) else {
             continue;
         };
-        let Ok(parsed) = serde_json::from_str::<IdeValueEnvelope>(&raw_value) else {
-            continue;
+        let parsed = match serde_json::from_str::<IdeValueEnvelope>(&raw_value) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    line = err.line(),
+                    column = err.column(),
+                    "skipping malformed IDE ItemTable JSON entry"
+                );
+                continue;
+            }
         };
         if let Some(data) = parsed.data
             && !data.is_empty()
@@ -159,6 +177,20 @@ pub fn read_encrypted_ide_items_sync(state_db: &Path) -> Result<Vec<IdeSecretRow
     }
 
     Ok(items)
+}
+
+fn decode_item_table_value(value_ref: ValueRef<'_>) -> rusqlite::Result<Option<String>> {
+    match value_ref {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => String::from_utf8(bytes.to_vec())
+            .map(Some)
+            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(1, Type::Blob, Box::new(err))),
+        ValueRef::Null => Ok(None),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            1,
+            "value".to_owned(),
+            other.data_type(),
+        )),
+    }
 }
 
 /// Parses and validates the email from `secret://{"extensionId":"...","key":"ag.account.<email>"}`.
@@ -182,37 +214,48 @@ pub fn extract_email_from_ide_key(raw_key: &str) -> Option<AccountId> {
 
 /// Decrypts the Chromium `Local State` AES-256 master key using OS keystore integration.
 #[cfg(windows)]
-pub fn decrypt_ide_master_key(local_state_path: &Path) -> Result<[u8; MASTER_KEY_LEN], AppError> {
+pub fn decrypt_ide_master_key(
+    local_state_path: &Path,
+) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>, AppError> {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
 
-    let raw = std::fs::read(local_state_path).map_err(|source| AppError::ReadFile {
-        path: local_state_path.to_path_buf(),
-        source,
+    let raw = infra_fs::read_bounded(local_state_path, MAX_LOCAL_STATE_BYTES)?;
+    let state: LocalState = serde_json::from_slice(&raw).map_err(|err| {
+        AppError::Crypto(format!(
+            "invalid IDE Local State json (line {}, column {})",
+            err.line(),
+            err.column()
+        ))
     })?;
-    let state: LocalState = serde_json::from_slice(&raw)
-        .map_err(|err| AppError::Crypto(format!("invalid IDE Local State json: {err}")))?;
-    let encrypted = BASE64
-        .decode(state.os_crypt.encrypted_key.trim())
-        .map_err(|err| AppError::Crypto(format!("invalid base64 IDE master key: {err}")))?;
+    let encrypted = Zeroizing::new(
+        BASE64
+            .decode(state.os_crypt.encrypted_key.trim())
+            .map_err(|_| AppError::Crypto("invalid base64 IDE master key".to_owned()))?,
+    );
     let Some(dpapi_payload) = encrypted.strip_prefix(b"DPAPI") else {
         return Err(AppError::Crypto(
             "IDE Local State key is missing DPAPI prefix".to_owned(),
         ));
     };
 
-    let decrypted = crate::infra::crypto::unprotect_dpapi_bytes(dpapi_payload)?;
-    decrypted.try_into().map_err(|v: Vec<u8>| {
-        AppError::Crypto(format!(
+    let decrypted = Zeroizing::new(crate::infra::crypto::unprotect_dpapi_bytes(dpapi_payload)?);
+    if decrypted.len() != MASTER_KEY_LEN {
+        return Err(AppError::Crypto(format!(
             "IDE master key must be {MASTER_KEY_LEN} bytes, got {}",
-            v.len()
-        ))
-    })
+            decrypted.len()
+        )));
+    }
+    let mut key = Zeroizing::new([0_u8; MASTER_KEY_LEN]);
+    key.copy_from_slice(&decrypted);
+    Ok(key)
 }
 
 /// Non-Windows platforms do not yet have automated Chromium OS keystore decryption.
 #[cfg(not(windows))]
-pub fn decrypt_ide_master_key(_local_state_path: &Path) -> Result<[u8; MASTER_KEY_LEN], AppError> {
+pub fn decrypt_ide_master_key(
+    _local_state_path: &Path,
+) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>, AppError> {
     Err(AppError::Unsupported(
         "automated Antigravity IDE keystore decryption is currently only supported on Windows; add accounts with `agy-switch add`".to_owned(),
     ))
@@ -248,8 +291,13 @@ pub fn decrypt_ide_secret_blob(
 
 /// Converts a decrypted IDE secret JSON payload into a [`CredentialEnvelope`].
 pub fn parse_ide_secret_payload(plaintext: &[u8]) -> Result<CredentialEnvelope, AppError> {
-    let payload: IdeSecretPayload = serde_json::from_slice(plaintext)
-        .map_err(|err| AppError::Crypto(format!("invalid IDE secret json payload: {err}")))?;
+    let payload: IdeSecretPayload = serde_json::from_slice(plaintext).map_err(|err| {
+        AppError::Crypto(format!(
+            "invalid IDE secret json payload (line {}, column {})",
+            err.line(),
+            err.column()
+        ))
+    })?;
 
     let expiry = payload
         .expiry_timestamp
@@ -259,13 +307,11 @@ pub fn parse_ide_secret_payload(plaintext: &[u8]) -> Result<CredentialEnvelope, 
     Ok(CredentialEnvelope {
         access_token: payload
             .access_token
-            .filter(|s| !s.is_empty())
-            .map(SecretString::from),
+            .filter(|s| !s.expose_secret().is_empty()),
         refresh_token: payload
             .refresh_token
-            .filter(|s| !s.is_empty())
-            .map(SecretString::from),
-        id_token: payload.id_token,
+            .filter(|s| !s.expose_secret().is_empty()),
+        id_token: payload.id_token.filter(|s| !s.expose_secret().is_empty()),
         expiry,
         extra: serde_json::Map::new(),
     })
@@ -282,8 +328,6 @@ pub fn merge_ide_account(
     incoming: CredentialEnvelope,
     now: DateTime<Utc>,
 ) -> MergeOutcome {
-    use secrecy::ExposeSecret;
-
     if let Some(existing) = vault.find_mut(provider, &account_id) {
         if existing.source != AccountSource::Ide {
             return MergeOutcome::PreservedExisting;
@@ -347,6 +391,73 @@ pub fn merge_ide_account(
     MergeOutcome::Added
 }
 
+/// Decrypted IDE account batch ready to merge inside an atomic `vault.mutate(...)` closure.
+#[derive(Debug)]
+pub struct DecryptedIdeAccounts {
+    pub discovered: usize,
+    pub skipped: usize,
+    pub accounts: Vec<(AccountId, CredentialEnvelope)>,
+}
+
+/// Reads and decrypts IDE secret entries on a blocking thread pool without holding
+/// any vault lock. Zeroizes the master key and decrypted payload buffers on drop.
+pub async fn read_and_decrypt_ide_accounts(
+    paths: IdePaths,
+) -> Result<DecryptedIdeAccounts, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let master_key = decrypt_ide_master_key(&paths.local_state)?;
+        let rows = read_encrypted_ide_items_sync(&paths.state_db)?;
+        let discovered = rows.len();
+        let mut skipped = 0_usize;
+        let mut accounts = Vec::with_capacity(discovered);
+
+        for row in rows {
+            let Ok(plaintext) = decrypt_ide_secret_blob(&master_key, &row.encrypted_blob) else {
+                skipped += 1;
+                continue;
+            };
+            let plaintext = Zeroizing::new(plaintext);
+            let Ok(envelope) = parse_ide_secret_payload(&plaintext) else {
+                skipped += 1;
+                continue;
+            };
+            accounts.push((row.email, envelope));
+        }
+
+        Ok(DecryptedIdeAccounts {
+            discovered,
+            skipped,
+            accounts,
+        })
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("ide sync task failed: {err}")))?
+}
+
+/// Merges a pre-decrypted batch of IDE accounts non-destructively into `vault`.
+pub fn merge_ide_accounts_into_vault(
+    decrypted: DecryptedIdeAccounts,
+    vault: &mut VaultData,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> IdeSyncReport {
+    let mut report = IdeSyncReport {
+        discovered: decrypted.discovered,
+        skipped: decrypted.skipped,
+        ..IdeSyncReport::default()
+    };
+
+    for (email, envelope) in decrypted.accounts {
+        match merge_ide_account(vault, provider, email, envelope, now) {
+            MergeOutcome::Added => report.added += 1,
+            MergeOutcome::Updated => report.updated += 1,
+            MergeOutcome::PreservedExisting => report.preserved += 1,
+        }
+    }
+
+    report
+}
+
 /// Performs an end-to-end read-only IDE sync on a blocking thread pool.
 pub async fn sync_from_ide(
     paths: IdePaths,
@@ -354,36 +465,10 @@ pub async fn sync_from_ide(
     provider: ProviderKind,
     now: DateTime<Utc>,
 ) -> Result<IdeSyncReport, AppError> {
-    let (master_key, rows) = tokio::task::spawn_blocking(move || {
-        let key = decrypt_ide_master_key(&paths.local_state)?;
-        let rows = read_encrypted_ide_items_sync(&paths.state_db)?;
-        Ok::<_, AppError>((key, rows))
-    })
-    .await
-    .map_err(|err| AppError::Transient(format!("ide sync task failed: {err}")))??;
-
-    let mut report = IdeSyncReport {
-        discovered: rows.len(),
-        ..IdeSyncReport::default()
-    };
-
-    for row in rows {
-        let Ok(plaintext) = decrypt_ide_secret_blob(&master_key, &row.encrypted_blob) else {
-            report.skipped += 1;
-            continue;
-        };
-        let Ok(envelope) = parse_ide_secret_payload(&plaintext) else {
-            report.skipped += 1;
-            continue;
-        };
-        match merge_ide_account(vault, provider, row.email, envelope, now) {
-            MergeOutcome::Added => report.added += 1,
-            MergeOutcome::Updated => report.updated += 1,
-            MergeOutcome::PreservedExisting => report.preserved += 1,
-        }
-    }
-
-    Ok(report)
+    let decrypted = read_and_decrypt_ide_accounts(paths).await?;
+    Ok(merge_ide_accounts_into_vault(
+        decrypted, vault, provider, now,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,10 +495,10 @@ struct OsCrypt {
 
 #[derive(Debug, Deserialize)]
 struct IdeSecretPayload {
-    #[serde(default)]
-    access_token: Option<String>,
-    #[serde(default)]
-    refresh_token: Option<String>,
+    #[serde(default, with = "secret_serde")]
+    access_token: Option<SecretString>,
+    #[serde(default, with = "secret_serde")]
+    refresh_token: Option<SecretString>,
     #[serde(default, with = "secret_serde")]
     id_token: Option<SecretString>,
     #[serde(default)]

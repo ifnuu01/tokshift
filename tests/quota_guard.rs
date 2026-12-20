@@ -4,25 +4,32 @@
     reason = "integration test code"
 )]
 
+use std::collections::HashMap;
 use std::fs;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
+use secrecy::{ExposeSecret, SecretString};
 
-use agy_switch::core::cache::QuotaCache;
+use agy_switch::core::cache::{QuotaCache, cache_key};
 use agy_switch::core::guard::{
-    AllowSwap, GuardContext, GuardDecision, GuardMode, InspectSwapCoordinator, InspectSwapMarker,
-    SwapAcquireOutcome, SwapReleaseOutcome, WatchConfig, evaluate_guard,
+    AllowSwap, GuardContext, GuardDecision, GuardMode, InspectSwapCoordinator, InspectSwapDeps,
+    InspectSwapMarker, SwapAcquireOutcome, SwapReleaseOutcome, WatchConfig, evaluate_guard,
+    inspect_inactive_accounts,
 };
 use agy_switch::core::model::{
-    AccountId, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow, TokenHealth,
-    clamp_fraction, fraction_to_pct,
+    AccountId, CredentialEnvelope, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
+    TokenHealth, clamp_fraction, fraction_to_pct,
 };
-use agy_switch::core::quota::{format_countdown, parse_agy_quota_json};
+use agy_switch::core::quota::{QuotaFetcher, format_countdown, parse_agy_quota_json};
 use agy_switch::core::scoring::{
     AccountCandidate, find_best_account, normalized_bucket_weights, score_report,
 };
-use agy_switch::core::{GuardConfig, ScoringConfig};
+use agy_switch::core::session::{ActiveCredential, CredentialStore};
+use agy_switch::core::vault::{AccountRecord, AccountSource, VaultStore};
+use agy_switch::core::{AppError, GuardConfig, ScoringConfig};
+use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
 
 fn fixed_now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()
@@ -476,24 +483,240 @@ fn quota_cache_recovers_from_corrupt_file_and_enforces_ttl() {
     fs::write(&cache_path, b"{not-valid-json").expect("write corrupt cache");
 
     let cache = QuotaCache::new(cache_path, Duration::from_secs(60));
-    assert!(cache.get_fresh(&acc, now).is_none());
-    assert!(cache.get_stale(&acc).is_none());
+    assert!(cache.get_fresh(ProviderKind::Agy, &acc, now).is_none());
+    assert!(cache.get_stale(ProviderKind::Agy, &acc).is_none());
 
     let report = parse_agy_quota_json(LIVE_TWO_GROUP_FIXTURE, &acc, now).expect("valid report");
     cache.insert(report.clone(), now).expect("insert cache");
 
-    assert_eq!(cache.get_fresh(&acc, now), Some(report.clone()));
     assert_eq!(
-        cache.get_fresh(&acc, now + chrono::Duration::seconds(60)),
+        cache.get_fresh(ProviderKind::Agy, &acc, now),
+        Some(report.clone())
+    );
+    assert_eq!(
+        cache.get_fresh(ProviderKind::Agy, &acc, now + chrono::Duration::seconds(60)),
         Some(report.clone())
     );
     // Past TTL: get_fresh returns None, while get_stale still returns snapshot.
     assert!(
         cache
-            .get_fresh(&acc, now + chrono::Duration::seconds(61))
+            .get_fresh(ProviderKind::Agy, &acc, now + chrono::Duration::seconds(61))
             .is_none()
     );
-    assert_eq!(cache.get_stale(&acc), Some(report));
+    assert_eq!(cache.get_stale(ProviderKind::Agy, &acc), Some(report));
+}
+
+#[test]
+fn quota_cache_isolates_providers_and_only_agy_falls_back_to_legacy_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_path = dir.path().join("quota_cache.json");
+    let now = fixed_now();
+    let email = account("shared@example.com");
+
+    assert_eq!(
+        cache_key(ProviderKind::Agy, &email),
+        "agy:shared@example.com"
+    );
+    assert_eq!(
+        cache_key(ProviderKind::Claude, &email),
+        "claude:shared@example.com"
+    );
+
+    let agy_report = parse_agy_quota_json(LIVE_TWO_GROUP_FIXTURE, &email, now).expect("agy");
+    let mut claude_report = agy_report.clone();
+    claude_report.provider = ProviderKind::Claude;
+    claude_report.account_id = email.clone();
+    claude_report.groups[0].buckets[0] =
+        QuotaBucket::new("c-5h", "5h", QuotaWindow::FiveHour, 0.25, None, None);
+
+    // Seed a legacy unprefixed entry belonging to agy.
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "entries": {
+            "shared@example.com": {
+                "cached_at": now,
+                "report": agy_report
+            }
+        }
+    });
+    fs::write(&cache_path, serde_json::to_vec(&legacy_json).unwrap()).expect("write legacy");
+
+    let cache = QuotaCache::new(cache_path, Duration::from_secs(300));
+    assert_eq!(
+        cache.get_stale(ProviderKind::Agy, &email),
+        Some(agy_report.clone())
+    );
+    assert_eq!(cache.get_stale(ProviderKind::Claude, &email), None);
+    assert_eq!(cache.get_stale(ProviderKind::Codex, &email), None);
+
+    // Inserting claude and agy keeps both isolated.
+    cache
+        .insert(claude_report.clone(), now)
+        .expect("insert claude");
+    cache.insert(agy_report.clone(), now).expect("insert agy");
+
+    assert_eq!(cache.get_stale(ProviderKind::Agy, &email), Some(agy_report));
+    assert_eq!(
+        cache.get_stale(ProviderKind::Claude, &email),
+        Some(claude_report)
+    );
+    assert_eq!(cache.get_stale(ProviderKind::Codex, &email), None);
+}
+
+#[derive(Default)]
+struct MockInspectStore {
+    active: Mutex<Option<ActiveCredential>>,
+}
+
+impl CredentialStore for MockInspectStore {
+    fn read_active(&self, _provider: ProviderKind) -> Result<Option<ActiveCredential>, AppError> {
+        Ok(self.active.lock().unwrap().clone())
+    }
+
+    fn write_active(
+        &self,
+        _provider: ProviderKind,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+    ) -> Result<(), AppError> {
+        *self.active.lock().unwrap() = Some(ActiveCredential {
+            account_id: Some(account_id.clone()),
+            envelope: envelope.clone(),
+        });
+        Ok(())
+    }
+}
+
+struct MockInspectFetcher {
+    results: HashMap<AccountId, Result<QuotaReport, String>>,
+}
+
+impl QuotaFetcher for MockInspectFetcher {
+    fn fetch_quota(
+        &self,
+        account_id: &AccountId,
+        _now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<QuotaReport, AppError>> + Send {
+        let out = match self.results.get(account_id) {
+            Some(Ok(report)) => Ok(report.clone()),
+            Some(Err(msg)) => Err(AppError::Transient(msg.clone())),
+            None => Err(AppError::NotFound(account_id.to_string())),
+        };
+        std::future::ready(out)
+    }
+}
+
+fn make_account_rec(id: &AccountId, at: &str, rt: &str, now: DateTime<Utc>) -> AccountRecord {
+    AccountRecord {
+        id: id.clone(),
+        provider: ProviderKind::Agy,
+        display_name: None,
+        source: AccountSource::Oauth,
+        envelope: CredentialEnvelope {
+            access_token: Some(SecretString::from(at.to_owned())),
+            refresh_token: Some(SecretString::from(rt.to_owned())),
+            id_token: None,
+            expiry: Some(now + chrono::Duration::hours(2)),
+            extra: serde_json::Map::new(),
+        },
+        last_updated: now,
+    }
+}
+
+#[tokio::test]
+async fn inspect_inactive_accounts_captures_caches_and_restores_even_on_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = Utc::now();
+    let active_id = account("active@example.com");
+    let ok_inactive = account("ok@example.com");
+    let err_inactive = account("err@example.com");
+
+    let vault = Arc::new(VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    ));
+    let active_rec = make_account_rec(&active_id, "at-old", "rt-old", now);
+    let ok_rec = make_account_rec(&ok_inactive, "at-ok", "rt-ok", now);
+    let err_rec = make_account_rec(&err_inactive, "at-err", "rt-err", now);
+    vault.upsert(active_rec.clone()).unwrap();
+    vault.upsert(ok_rec.clone()).unwrap();
+    vault.upsert(err_rec.clone()).unwrap();
+
+    // Active keyring has a rotated refresh token that must be captured before swapping.
+    let rotated = make_account_rec(&active_id, "at-rotated", "rt-rotated", now).envelope;
+    let store = Arc::new(MockInspectStore {
+        active: Mutex::new(Some(ActiveCredential {
+            account_id: Some(active_id.clone()),
+            envelope: rotated,
+        })),
+    });
+    let cache = Arc::new(QuotaCache::new(
+        dir.path().join("cache.json"),
+        Duration::from_secs(300),
+    ));
+    let coord = Arc::new(
+        InspectSwapCoordinator::new(dir.path().join("inspect_swap.json"))
+            .with_process_name("__agy_switch_nonexistent_test_proc__"),
+    );
+
+    let ok_report = make_report(
+        &ok_inactive,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            description: None,
+            buckets: vec![QuotaBucket::new(
+                "g-5h",
+                "5h",
+                QuotaWindow::FiveHour,
+                0.75,
+                None,
+                None,
+            )],
+        }],
+        now,
+    );
+    let mut results = HashMap::new();
+    results.insert(ok_inactive.clone(), Ok(ok_report.clone()));
+    results.insert(err_inactive.clone(), Err("transient failure".to_owned()));
+    let fetcher = MockInspectFetcher { results };
+
+    let summary = inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::clone(&coord),
+            vault: Arc::clone(&vault),
+            store: Arc::clone(&store),
+            cache: Arc::clone(&cache),
+            fetcher: &fetcher,
+            provider: ProviderKind::Agy,
+            original_active: active_id.clone(),
+            allow: AllowSwap::OnlyIfIdle,
+            switch_lock_path: dir.path().join("switch-agy.lock"),
+        },
+        &[active_rec, ok_rec, err_rec],
+    )
+    .await
+    .expect("inspect succeeds");
+
+    assert_eq!(summary.reports.len(), 1);
+    assert_eq!(summary.errors.len(), 1);
+    assert_eq!(
+        cache.get_stale(ProviderKind::Agy, &ok_inactive),
+        Some(ok_report)
+    );
+
+    // Active credential must be restored with rotated refresh token preserved.
+    let restored = store.read_active(ProviderKind::Agy).unwrap().unwrap();
+    assert_eq!(restored.account_id, Some(active_id));
+    assert_eq!(
+        restored
+            .envelope
+            .refresh_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("rt-rotated")
+    );
+    assert!(!coord.path().exists());
 }
 
 #[test]

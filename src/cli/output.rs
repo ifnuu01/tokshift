@@ -494,12 +494,12 @@ pub fn render_update(cli: &Cli, result: &UpdateCheckResult) -> Result<()> {
 }
 
 /// Writes a single subtle cached update hint line to stderr without touching stdout.
-pub fn render_update_hint(result: &UpdateCheckResult) {
+pub fn render_update_hint(result: &UpdateCheckResult, running_version: &str) {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "hint: update available ({} -> {}); {}",
-        result.current_version, result.latest_version, result.upgrade_hint
+        "hint: update available ({running_version} -> {}); {}",
+        result.latest_version, result.upgrade_hint
     );
 }
 

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
-use super::vault::{AccountRecord, AccountSource, VaultStore};
+use super::vault::{AccountRecord, VaultStore};
 use super::{AccountId, AppError, CredentialEnvelope, ProviderKind, TokenHealth};
 use crate::infra::crypto::KeyProvider;
 use crate::infra::fs as infra_fs;
@@ -58,6 +58,15 @@ pub trait TokenRefresher: Send + Sync {
     ) -> Result<CredentialEnvelope, RefreshError>;
 }
 
+/// Trigger origin of an account switch written to `active_switch.json`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchSource {
+    #[default]
+    Cli,
+    Ide,
+}
+
 /// Options controlling switch behavior.
 #[derive(Debug, Clone, Copy)]
 pub struct SwitchOptions {
@@ -65,6 +74,8 @@ pub struct SwitchOptions {
     pub force: bool,
     /// Seconds before expiry considered `ExpiringSoon`.
     pub expiring_soon_threshold_secs: i64,
+    /// Trigger origin written into `active_switch.json` (`"cli"` or `"ide"`).
+    pub source: SwitchSource,
 }
 
 impl Default for SwitchOptions {
@@ -72,6 +83,7 @@ impl Default for SwitchOptions {
         Self {
             force: false,
             expiring_soon_threshold_secs: DEFAULT_EXPIRING_SOON_SECS,
+            source: SwitchSource::Cli,
         }
     }
 }
@@ -80,8 +92,13 @@ impl Default for SwitchOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchEvent {
     pub email: AccountId,
-    pub timestamp: DateTime<Utc>,
-    pub source: AccountSource,
+    /// Numeric Unix epoch seconds (required by `agy-ide-switch/extension.js`).
+    pub timestamp: i64,
+    /// Optional RFC3339 timestamp for human/v3 readability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_rfc3339: Option<DateTime<Utc>>,
+    /// Trigger origin (`"cli"` or `"ide"`).
+    pub source: SwitchSource,
     pub provider: ProviderKind,
 }
 
@@ -136,7 +153,7 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
         let mut warnings = Vec::new();
 
         // 1. Capture-Before-Switch: persist rotated tokens / fresher expiry / extra fields.
-        let captured_previous = self.capture_active_if_fresher(provider, now)?;
+        let captured_previous = capture_active_if_fresher(self.vault, self.store, provider, now)?;
 
         // 2. Verify-Before-Activate: load target and evaluate token health.
         let mut target = self
@@ -208,8 +225,9 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
         // 4. Emit Switch Event atomically (`active_switch.json`).
         let event = SwitchEvent {
             email: target.id.clone(),
-            timestamp: now,
-            source: target.source.clone(),
+            timestamp: now.timestamp(),
+            timestamp_rfc3339: Some(now),
+            source: opts.source,
             provider,
         };
         let encoded = serde_json::to_vec_pretty(&event)?;
@@ -225,32 +243,35 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
             forced,
         })
     }
+}
 
-    fn capture_active_if_fresher(
-        &self,
-        provider: ProviderKind,
-        now: DateTime<Utc>,
-    ) -> Result<Option<AccountId>, AppError> {
-        let Some(active) = self.store.read_active(provider)? else {
-            return Ok(None);
+/// Captures the currently active OS credential into `vault` if it contains
+/// fresher expiry, rotated tokens, or additional metadata fields.
+pub(crate) fn capture_active_if_fresher<K: KeyProvider, C: CredentialStore>(
+    vault: &VaultStore<K>,
+    store: &C,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> Result<Option<AccountId>, AppError> {
+    let Some(active) = store.read_active(provider)? else {
+        return Ok(None);
+    };
+    let Some(active_id) = active.account_id else {
+        return Ok(None);
+    };
+
+    let captured = vault.mutate(|data| {
+        let Some(existing) = data.find_mut(provider, &active_id) else {
+            return Ok(false);
         };
-        let Some(active_id) = active.account_id else {
-            return Ok(None);
-        };
+        if merge_active_envelope(existing, &active.envelope, now) {
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })?;
 
-        let captured = self.vault.mutate(|data| {
-            let Some(existing) = data.find_mut(provider, &active_id) else {
-                return Ok(false);
-            };
-            if merge_active_envelope(existing, &active.envelope, now) {
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })?;
-
-        Ok(captured.then_some(active_id))
-    }
+    Ok(captured.then_some(active_id))
 }
 
 /// Classifies a [`CredentialEnvelope`]'s [`TokenHealth`] relative to `now`.

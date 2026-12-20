@@ -1,11 +1,14 @@
 //! Command execution handlers bridging [`crate::cli::Cli`] to core domain APIs.
 
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Read, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::task::spawn_blocking;
+use zeroize::Zeroizing;
 
 use super::output::{
     self, AccountStatusView, QuotaJson, StatusPayload, UsageAccountEntry, UsagePayload,
@@ -15,22 +18,26 @@ use super::{
     RuntimeKeyProvider, RuntimePaths, VaultCommand, load_config_or_default, parse_duration_str,
 };
 use crate::core::cache::QuotaCache;
-use crate::core::guard::{GuardContext, GuardMode, WatchConfig, evaluate_guard, run_watch_loop};
+use crate::core::guard::{
+    AllowSwap, GuardContext, GuardMode, InspectSwapCoordinator, InspectSwapDeps, WatchConfig,
+    evaluate_guard, inspect_inactive_accounts, run_watch_loop,
+};
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
-    CredentialStore, RefreshError, SessionManager, SwitchOptions, TokenRefresher,
+    CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
     classify_token_health,
 };
 use crate::core::update::{
     UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
     is_update_check_disabled,
 };
-use crate::core::vault::{AccountRecord, AccountSource, VaultData, VaultIntegrity, VaultStore};
+use crate::core::vault::{AccountRecord, AccountSource, VaultIntegrity, VaultStore};
 use crate::core::{
     AccountId, AppConfig, AppError, CredentialEnvelope, GuardConfig, ProviderKind, QuotaReport,
     TokenHealth,
 };
+use crate::infra::fs as infra_fs;
 use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
 use crate::infra::notify::{DesktopNotifier, NoopNotifier};
@@ -40,6 +47,8 @@ use crate::providers::agy::{
 };
 use crate::providers::claude::{ClaudeCredentialStore, NoopClaudeRefresher};
 use crate::providers::codex::{CodexCredentialStore, api_key_account_id, envelope_from_api_key};
+
+const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
 
 /// No-op token refresher for Codex so `SessionManager` still performs
 /// Capture-Before-Switch without inventing an unconfigured OAuth endpoint.
@@ -78,14 +87,28 @@ pub async fn execute(cli: &Cli) -> Result<()> {
     let is_update_cmd = matches!(command, Command::Update { .. });
     let outcome = match command {
         Command::Status => cmd_status(cli, provider, &paths),
-        Command::Switch { target } => cmd_switch(cli, provider, &paths, target),
+        Command::Switch { target, source } => {
+            cmd_switch(cli, provider, &paths, target, source.to_core())
+        }
         Command::Best => cmd_best(cli, provider, &paths),
         Command::Next => cmd_next(cli, provider, &paths),
         Command::Usage { target, all } => {
             cmd_usage(cli, provider, &paths, target.as_deref(), *all).await
         }
-        Command::Add { token, browser } => {
-            cmd_add(cli, provider, &paths, token.as_deref(), *browser).await
+        Command::Add {
+            token,
+            token_stdin,
+            browser,
+        } => {
+            cmd_add(
+                cli,
+                provider,
+                &paths,
+                token.as_deref(),
+                *token_stdin,
+                *browser,
+            )
+            .await
         }
         Command::Sync => cmd_sync(cli, provider, &paths).await,
         Command::Remove { target } => cmd_remove(cli, provider, &paths, target),
@@ -120,8 +143,9 @@ pub async fn execute(cli: &Cli) -> Result<()> {
     outcome
 }
 
-fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvider>> {
+pub(super) fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvider>> {
     let key_provider = RuntimeKeyProvider::from_env()?;
+    paths.migrate_legacy_vault_if_needed(&key_provider)?;
     Ok(VaultStore::new(paths.vault.clone(), key_provider))
 }
 
@@ -132,7 +156,7 @@ fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
     )
 }
 
-fn is_isolated_mode() -> bool {
+pub(super) fn is_isolated_mode() -> bool {
     std::env::var_os(ENV_KEY_HEX).is_some_and(|v| !v.is_empty())
 }
 
@@ -224,10 +248,13 @@ pub(super) fn switch_provider_account(
     paths: &RuntimePaths,
     target_id: &AccountId,
     force: bool,
+    source: SwitchSource,
 ) -> Result<crate::core::session::SwitchOutcome> {
+    let _switch_lock = infra_fs::FileLock::acquire(&paths.provider_switch_lock_path(provider))?;
     let vault = open_vault(paths)?;
     let opts = SwitchOptions {
         force,
+        source,
         ..SwitchOptions::default()
     };
     let now = Utc::now();
@@ -251,8 +278,17 @@ pub(super) fn switch_provider_account(
             let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
             session.switch_to(provider, target_id, now, opts)
         }
-    };
-    outcome.map_err(map_switch_error)
+    }
+    .map_err(map_switch_error)?;
+
+    if provider == ProviderKind::Agy {
+        let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
+        if let Err(err) = coord.note_user_switch(&outcome.account_id) {
+            tracing::warn!(error = %err, "failed to record user switch on inspect_swap marker");
+        }
+    }
+
+    Ok(outcome)
 }
 
 fn build_session_and_switch(
@@ -260,8 +296,9 @@ fn build_session_and_switch(
     provider: ProviderKind,
     paths: &RuntimePaths,
     target_id: &AccountId,
+    source: SwitchSource,
 ) -> Result<()> {
-    let outcome = switch_provider_account(provider, paths, target_id, cli.force)?;
+    let outcome = switch_provider_account(provider, paths, target_id, cli.force, source)?;
     output::render_switch(cli, &outcome)
 }
 
@@ -284,7 +321,7 @@ fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result
                 SwitchOptions::default().expiring_soon_threshold_secs,
             );
             let quota = cache
-                .get_stale(&acc.id)
+                .get_stale(provider, &acc.id)
                 .map(|report| QuotaJson::from_report(&report, &config.scoring));
             AccountStatusView {
                 index: idx + 1,
@@ -308,11 +345,17 @@ fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result
     output::render_status(cli, &payload)
 }
 
-fn cmd_switch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths, target: &str) -> Result<()> {
+fn cmd_switch(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target: &str,
+    source: SwitchSource,
+) -> Result<()> {
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let record = resolve_target(&accounts, target)?;
-    build_session_and_switch(cli, provider, paths, &record.id)
+    build_session_and_switch(cli, provider, paths, &record.id, source)
 }
 
 fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
@@ -325,7 +368,7 @@ fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<(
     let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = accounts
         .iter()
         .filter_map(|acc| {
-            let report = cache.get_stale(&acc.id)?;
+            let report = cache.get_stale(provider, &acc.id)?;
             let health = classify_token_health(
                 &acc.envelope,
                 now,
@@ -352,7 +395,7 @@ fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<(
         )
     })?;
 
-    build_session_and_switch(cli, provider, paths, &best.account_id)
+    build_session_and_switch(cli, provider, paths, &best.account_id, SwitchSource::Cli)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -406,7 +449,7 @@ fn cmd_next(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<(
 
     match select_next_account(&accounts, active_id.as_ref(), Utc::now())? {
         NextSelection::SwitchTo(target_id) => {
-            build_session_and_switch(cli, provider, paths, &target_id)
+            build_session_and_switch(cli, provider, paths, &target_id, SwitchSource::Cli)
         }
         NextSelection::AlreadyOnlyAccount(id) => {
             if cli.effective_format() == OutputFormat::Json {
@@ -433,46 +476,122 @@ async fn cmd_usage(
     target: Option<&str>,
     all: bool,
 ) -> Result<()> {
-    let config = load_config_or_default(paths)?;
-    let vault = open_vault(paths)?;
-    let accounts = load_accounts_or_empty(&vault, provider)?;
-    let cache = open_cache(paths, &config);
-    let active_id = read_active_email(provider);
+    let init_paths = paths.clone();
+    let (config, vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
+        let config = load_config_or_default(&init_paths)?;
+        let vault = Arc::new(open_vault(&init_paths)?);
+        let accounts = load_accounts_or_empty(&vault, provider)?;
+        let active_id = read_active_email(provider);
+        Ok((config, vault, accounts, active_id))
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("usage init task failed: {err}")))??;
+
+    let cache = Arc::new(open_cache(paths, &config));
     let now = Utc::now();
 
-    let selected: Vec<&AccountRecord> = if let Some(raw_target) = target {
-        vec![resolve_target(&accounts, raw_target)?]
+    let selected: Vec<AccountRecord> = if let Some(raw_target) = target {
+        vec![resolve_target(&accounts, raw_target)?.clone()]
     } else if all || active_id.is_none() {
-        accounts.iter().collect()
+        accounts.clone()
     } else {
         accounts
             .iter()
             .filter(|a| active_id.as_ref() == Some(&a.id))
+            .cloned()
             .collect()
     };
 
     let fetcher = AgyCliQuotaFetcher::default();
+    let mut reports_by_id: std::collections::HashMap<AccountId, QuotaReport> =
+        std::collections::HashMap::new();
+    let mut inactive_needing_inspect: Vec<AccountRecord> = Vec::new();
+
+    for acc in &selected {
+        let is_active = active_id.as_ref() == Some(&acc.id);
+        let fresh = {
+            let cache_clone = Arc::clone(&cache);
+            let id_clone = acc.id.clone();
+            spawn_blocking(move || cache_clone.get_fresh(provider, &id_clone, now))
+                .await
+                .ok()
+                .flatten()
+        };
+
+        if let Some(report) = fresh {
+            reports_by_id.insert(acc.id.clone(), report);
+            continue;
+        }
+
+        if is_active && provider == ProviderKind::Agy {
+            match fetcher.fetch_quota(&acc.id, now).await {
+                Ok(live) => {
+                    let cache_clone = Arc::clone(&cache);
+                    let live_clone = live.clone();
+                    let _ = spawn_blocking(move || {
+                        let _ = cache_clone.insert(live_clone, now);
+                    })
+                    .await;
+                    reports_by_id.insert(acc.id.clone(), live);
+                }
+                Err(err) => {
+                    tracing::warn!(account = %acc.id, error = %err, "live quota fetch failed; falling back to cache");
+                }
+            }
+        } else if provider == ProviderKind::Agy && !is_isolated_mode() {
+            inactive_needing_inspect.push(acc.clone());
+        }
+    }
+
+    if !inactive_needing_inspect.is_empty()
+        && let Some(orig_active) = active_id.clone()
+    {
+        inspect_inactive_for_usage(
+            cli,
+            paths,
+            provider,
+            Arc::clone(&vault),
+            Arc::clone(&cache),
+            &fetcher,
+            orig_active,
+            &inactive_needing_inspect,
+            &mut reports_by_id,
+        )
+        .await?;
+    }
+
+    let payload = build_usage_payload(
+        provider,
+        &selected,
+        active_id,
+        &cache,
+        &mut reports_by_id,
+        &config,
+    )
+    .await;
+    output::render_usage(cli, &payload)
+}
+
+async fn build_usage_payload(
+    provider: ProviderKind,
+    selected: &[AccountRecord],
+    active_id: Option<AccountId>,
+    cache: &Arc<QuotaCache>,
+    reports_by_id: &mut std::collections::HashMap<AccountId, QuotaReport>,
+    config: &AppConfig,
+) -> UsagePayload {
     let mut entries = Vec::with_capacity(selected.len());
     for acc in selected {
         let is_active = active_id.as_ref() == Some(&acc.id);
-        let report = match cache.get_fresh(&acc.id, now) {
-            Some(fresh) => Some(fresh),
-            None => {
-                if is_active && provider == ProviderKind::Agy {
-                    match fetcher.fetch_quota(&acc.id, now).await {
-                        Ok(live) => {
-                            let _ = cache.insert(live.clone(), now);
-                            Some(live)
-                        }
-                        Err(err) => {
-                            tracing::warn!(account = %acc.id, error = %err, "live quota fetch failed; falling back to cache");
-                            cache.get_stale(&acc.id)
-                        }
-                    }
-                } else {
-                    cache.get_stale(&acc.id)
-                }
-            }
+        let report = if let Some(r) = reports_by_id.remove(&acc.id) {
+            Some(r)
+        } else {
+            let cache_clone = Arc::clone(cache);
+            let id_clone = acc.id.clone();
+            spawn_blocking(move || cache_clone.get_stale(provider, &id_clone))
+                .await
+                .ok()
+                .flatten()
         };
 
         entries.push(UsageAccountEntry {
@@ -488,7 +607,7 @@ async fn cmd_usage(
         .or_else(|| (entries.len() == 1).then(|| entries.first()).flatten())
         .and_then(|e| e.quota.clone());
 
-    let payload = UsagePayload {
+    UsagePayload {
         status: "ok",
         provider,
         active: active_id.map(|id| id.as_str().to_owned()),
@@ -499,8 +618,74 @@ async fn cmd_usage(
         last_checked: primary.as_ref().map(|q| q.last_checked),
         quota: primary,
         accounts: entries,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling usage inspect dependencies"
+)]
+async fn inspect_inactive_for_usage(
+    cli: &Cli,
+    paths: &RuntimePaths,
+    provider: ProviderKind,
+    vault: Arc<VaultStore<RuntimeKeyProvider>>,
+    cache: Arc<QuotaCache>,
+    fetcher: &AgyCliQuotaFetcher,
+    original_active: AccountId,
+    targets: &[AccountRecord],
+    reports_by_id: &mut std::collections::HashMap<AccountId, QuotaReport>,
+) -> Result<()> {
+    let allow = if cli.force {
+        AllowSwap::Force
+    } else {
+        AllowSwap::OnlyIfIdle
     };
-    output::render_usage(cli, &payload)
+    let summary = inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::new(InspectSwapCoordinator::new(paths.inspect_swap_path())),
+            vault,
+            store: Arc::new(AgyKeyringStore::default()),
+            cache,
+            fetcher,
+            provider,
+            original_active,
+            allow,
+            switch_lock_path: paths.provider_switch_lock_path(provider),
+        },
+        targets,
+    )
+    .await?;
+
+    if let Some(pids) = summary.blocked_pids {
+        tracing::warn!(
+            ?pids,
+            "skipping inactive account inspection while agy is running (pass --force to override)"
+        );
+        if !cli.silent && cli.effective_format() != OutputFormat::Json {
+            eprintln!(
+                "warning: active agy process(es) detected ({}); showing cached quota for inactive accounts (pass --force to inspect)",
+                pids.iter()
+                    .take(5)
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    if let Some(holder_pid) = summary.busy_holder_pid {
+        tracing::warn!(
+            holder_pid,
+            "skipping inactive account inspection because another inspect-swap is active"
+        );
+    }
+    for (id, err) in summary.errors {
+        tracing::warn!(account = %id, error = %err, "inactive quota inspection failed; falling back to cache");
+    }
+    for (id, report) in summary.reports {
+        reports_by_id.insert(id, report);
+    }
+    Ok(())
 }
 
 fn import_active_session<K, C>(
@@ -556,10 +741,10 @@ fn render_added_account(
 fn cmd_add_codex_api_key(
     cli: &Cli,
     vault: &VaultStore<RuntimeKeyProvider>,
-    raw_key: &str,
+    raw_key: &SecretString,
     now: chrono::DateTime<Utc>,
 ) -> Result<()> {
-    let trimmed = raw_key.trim();
+    let trimmed = raw_key.expose_secret().trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("API key must not be empty".to_owned()).into());
     }
@@ -579,10 +764,10 @@ fn cmd_add_codex_api_key(
 async fn cmd_add_agy_token(
     cli: &Cli,
     vault: &VaultStore<RuntimeKeyProvider>,
-    raw_token: &str,
+    raw_token: &SecretString,
     now: chrono::DateTime<Utc>,
 ) -> Result<()> {
-    let trimmed = raw_token.trim();
+    let trimmed = raw_token.expose_secret().trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("refresh token must not be empty".to_owned()).into());
     }
@@ -602,10 +787,10 @@ async fn cmd_add_agy_token(
             crate::core::RefreshError::Unsupported(reason) => AppError::Unsupported(reason),
         })?;
     ensure_default_auth_method(&mut envelope);
-    let jwt_email = envelope.id_token.as_ref().and_then(|t| {
-        use secrecy::ExposeSecret;
-        crate::providers::agy::decode_jwt_email(t.expose_secret())
-    });
+    let jwt_email = envelope
+        .id_token
+        .as_ref()
+        .and_then(|t| crate::providers::agy::decode_jwt_email(t.expose_secret()));
     let email = if let Some(found) = jwt_email {
         found
     } else {
@@ -626,19 +811,119 @@ async fn cmd_add_agy_token(
     render_added_account(cli, ProviderKind::Agy, &id, "manual", "manual token")
 }
 
+fn read_token_from_stdin() -> Result<SecretString, AppError> {
+    if !io::stdin().is_terminal() {
+        let mut buf = Zeroizing::new(Vec::new());
+        io::stdin()
+            .take(MAX_STDIN_TOKEN_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_STDIN_TOKEN_BYTES {
+            return Err(AppError::InvalidInput(
+                "stdin token exceeds maximum allowed size of 64 KiB".to_owned(),
+            ));
+        }
+        let text =
+            Zeroizing::new(String::from_utf8(buf.to_vec()).map_err(|_| {
+                AppError::InvalidInput("stdin token must be valid UTF-8".to_owned())
+            })?);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "token read from stdin must not be empty".to_owned(),
+            ));
+        }
+        return Ok(SecretString::from(trimmed.to_owned()));
+    }
+
+    read_hidden_prompt("Enter token/API key (input hidden): ")
+}
+
+fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
+    use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::terminal;
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "{prompt}");
+        let _ = stderr.flush();
+    }
+
+    terminal::enable_raw_mode()?;
+    let raw_guard = RawModeGuard;
+    let mut secret = Zeroizing::new(String::new());
+
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                drop(raw_guard);
+                let _ = writeln!(io::stderr().lock());
+                return Err(AppError::InvalidInput("token input cancelled".to_owned()));
+            }
+            match key.code {
+                KeyCode::Enter => break,
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
+                KeyCode::Char(ch) => {
+                    if u64::try_from(secret.len()).unwrap_or(u64::MAX) >= MAX_STDIN_TOKEN_BYTES {
+                        return Err(AppError::InvalidInput(
+                            "token exceeds maximum allowed size of 64 KiB".to_owned(),
+                        ));
+                    }
+                    secret.push(ch);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    drop(raw_guard);
+    let _ = writeln!(io::stderr().lock());
+
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "token input must not be empty".to_owned(),
+        ));
+    }
+    Ok(SecretString::from(trimmed.to_owned()))
+}
+
 async fn cmd_add(
     cli: &Cli,
     provider: ProviderKind,
     paths: &RuntimePaths,
-    token: Option<&str>,
+    token_arg: Option<&str>,
+    token_stdin: bool,
     browser: BrowserChoice,
 ) -> Result<()> {
+    let manual_token: Option<SecretString> = if token_stdin {
+        Some(read_token_from_stdin()?)
+    } else if let Some(raw_arg) = token_arg {
+        eprintln!(
+            "warning: passing --token on the command line may expose secrets in process listings and shell history; prefer --token-stdin"
+        );
+        Some(SecretString::from(raw_arg.to_owned()))
+    } else {
+        None
+    };
+
     let vault = open_vault(paths)?;
     let now = Utc::now();
 
     match provider {
         ProviderKind::Codex => {
-            if let Some(raw_key) = token {
+            if let Some(ref raw_key) = manual_token {
                 return cmd_add_codex_api_key(cli, &vault, raw_key, now);
             }
             let store = CodexCredentialStore::default_paths()?;
@@ -652,9 +937,9 @@ async fn cmd_add(
             );
         }
         ProviderKind::Claude => {
-            if token.is_some() {
+            if manual_token.is_some() {
                 return Err(AppError::Unsupported(
-                    "manual --token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `agy-switch --provider claude add`".to_owned(),
+                    "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `agy-switch --provider claude add`".to_owned(),
                 )
                 .into());
             }
@@ -671,7 +956,7 @@ async fn cmd_add(
         ProviderKind::Agy => {}
     }
 
-    if let Some(raw_token) = token {
+    if let Some(ref raw_token) = manual_token {
         return cmd_add_agy_token(cli, &vault, raw_token, now).await;
     }
 
@@ -700,17 +985,30 @@ async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Re
         .into());
     }
     let ide_paths = ide_sqlite::find_ide_paths()?;
-    let vault = open_vault(paths)?;
-    let mut data: VaultData = if vault.path().exists() {
-        vault.load()?
-    } else {
-        VaultData::default()
-    };
+    let decrypted = ide_sqlite::read_and_decrypt_ide_accounts(ide_paths).await?;
 
-    let report = ide_sqlite::sync_from_ide(ide_paths, &mut data, provider, Utc::now()).await?;
-    if report.dirty() {
-        vault.save(&data)?;
-    }
+    let vault_paths = paths.clone();
+    let report = spawn_blocking(move || -> Result<ide_sqlite::IdeSyncReport> {
+        let vault = open_vault(&vault_paths)?;
+        if decrypted.accounts.is_empty() {
+            return Ok(ide_sqlite::IdeSyncReport {
+                discovered: decrypted.discovered,
+                skipped: decrypted.skipped,
+                ..ide_sqlite::IdeSyncReport::default()
+            });
+        }
+        let report = vault.mutate(|data| {
+            Ok(ide_sqlite::merge_ide_accounts_into_vault(
+                decrypted,
+                data,
+                provider,
+                Utc::now(),
+            ))
+        })?;
+        Ok(report)
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("ide sync vault task failed: {err}")))??;
 
     if cli.effective_format() == OutputFormat::Json {
         output::write_json(&serde_json::json!({
@@ -777,40 +1075,69 @@ async fn run_guard_cycle(
     config: &AppConfig,
     mode: GuardMode,
 ) -> Result<(crate::core::guard::GuardDecision, Option<f64>)> {
-    let vault = open_vault(paths)?;
-    let accounts = load_accounts_or_empty(&vault, provider)?;
-    let cache = open_cache(paths, config);
-    let active_id = read_active_email(provider).ok_or_else(|| {
-        AppError::NotFound("no active account detected in OS credential store".to_owned())
-    })?;
+    let init_paths = paths.clone();
+    let (vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
+        let vault = Arc::new(open_vault(&init_paths)?);
+        let accounts = load_accounts_or_empty(&vault, provider)?;
+        let active_id = read_active_email(provider).ok_or_else(|| {
+            AppError::NotFound("no active account detected in OS credential store".to_owned())
+        })?;
+        Ok((vault, accounts, active_id))
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("guard init task failed: {err}")))??;
+
+    let cache = Arc::new(open_cache(paths, config));
     let now = Utc::now();
 
     let fetcher = AgyCliQuotaFetcher::default();
-    let active_report = if let Some(fresh) = cache.get_fresh(&active_id, now) {
-        fresh
-    } else {
-        let live = fetcher.fetch_quota(&active_id, now).await?;
-        let _ = cache.insert(live.clone(), now);
-        live
-    };
-    let current_lowest = score_report(&active_report, &config.scoring).lowest_pct;
+    let active_report =
+        fetch_active_guard_report(provider, &fetcher, &cache, &active_id, now).await?;
 
-    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = accounts
-        .iter()
-        .filter_map(|acc| {
-            let report = if acc.id == active_id {
-                active_report.clone()
-            } else {
-                cache.get_stale(&acc.id)?
-            };
-            let health = classify_token_health(
-                &acc.envelope,
-                now,
-                SwitchOptions::default().expiring_soon_threshold_secs,
-            );
-            Some((acc.id.clone(), health, report))
+    let current_lowest = score_report(&active_report, &config.scoring).lowest_pct;
+    let guard_cfg = GuardConfig {
+        threshold_pct: config.guard.threshold_pct,
+        target_group: config.guard.target_group.clone(),
+    };
+    let active_pct =
+        crate::core::guard::effective_guard_pct(&active_report, &guard_cfg, &config.scoring);
+
+    // If active account is low on agy, inspect inactive accounts lacking fresh cached quota.
+    if provider == ProviderKind::Agy
+        && !is_isolated_mode()
+        && active_pct.is_some_and(|pct| pct <= config.guard.threshold_pct)
+    {
+        inspect_stale_inactives_for_guard(
+            cli, paths, provider, &vault, &cache, &fetcher, &active_id, &accounts, now,
+        )
+        .await;
+    }
+
+    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = {
+        let cache_clone = Arc::clone(&cache);
+        let active_clone = active_id.clone();
+        let active_rep_clone = active_report.clone();
+        spawn_blocking(move || {
+            accounts
+                .iter()
+                .filter_map(|acc| {
+                    let report = if acc.id == active_clone {
+                        active_rep_clone.clone()
+                    } else {
+                        cache_clone.get_stale(provider, &acc.id)?
+                    };
+                    let health = classify_token_health(
+                        &acc.envelope,
+                        now,
+                        SwitchOptions::default().expiring_soon_threshold_secs,
+                    );
+                    Some((acc.id.clone(), health, report))
+                })
+                .collect()
         })
-        .collect();
+        .await
+        .map_err(|err| AppError::Transient(format!("guard cache read task failed: {err}")))?
+    };
 
     let candidates: Vec<AccountCandidate<'_>> = prepared
         .iter()
@@ -822,10 +1149,6 @@ async fn run_guard_cycle(
         })
         .collect();
 
-    let guard_cfg = GuardConfig {
-        threshold_pct: config.guard.threshold_pct,
-        target_group: config.guard.target_group.clone(),
-    };
     let decision = evaluate_guard(&GuardContext {
         active_id: &active_id,
         active_report: &active_report,
@@ -837,23 +1160,126 @@ async fn run_guard_cycle(
     });
 
     if let crate::core::guard::GuardDecision::Switch { ref target, .. } = decision {
-        let store = AgyKeyringStore::default();
-        let refresher = build_oauth_client()?;
-        let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
-        session
-            .switch_to(
+        let switch_paths = paths.clone();
+        let target_clone = target.clone();
+        let force = cli.force;
+        spawn_blocking(move || {
+            switch_provider_account(
                 provider,
-                target,
-                now,
-                SwitchOptions {
-                    force: cli.force,
-                    ..SwitchOptions::default()
-                },
+                &switch_paths,
+                &target_clone,
+                force,
+                SwitchSource::Cli,
             )
-            .map_err(map_switch_error)?;
+        })
+        .await
+        .map_err(|err| AppError::Transient(format!("guard switch task failed: {err}")))??;
     }
 
     Ok((decision, Some(current_lowest)))
+}
+
+async fn fetch_active_guard_report(
+    provider: ProviderKind,
+    fetcher: &AgyCliQuotaFetcher,
+    cache: &Arc<QuotaCache>,
+    active_id: &AccountId,
+    now: chrono::DateTime<Utc>,
+) -> Result<QuotaReport> {
+    match provider {
+        ProviderKind::Agy => {
+            // Always fetch fresh quota for the active account during guard checks.
+            let live = fetcher.fetch_quota(active_id, now).await?;
+            let cache_clone = Arc::clone(cache);
+            let live_clone = live.clone();
+            let _ = spawn_blocking(move || {
+                let _ = cache_clone.insert(live_clone, now);
+            })
+            .await;
+            Ok(live)
+        }
+        ProviderKind::Claude | ProviderKind::Codex => {
+            let cache_clone = Arc::clone(cache);
+            let active_clone = active_id.clone();
+            let cached = spawn_blocking(move || cache_clone.get_stale(provider, &active_clone))
+                .await
+                .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
+            cached.ok_or_else(|| {
+                AppError::Unsupported(format!(
+                    "live quota guard fetch is not supported for provider '{provider}' and no cached quota exists"
+                ))
+                .into()
+            })
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling guard inspect dependencies"
+)]
+async fn inspect_stale_inactives_for_guard(
+    cli: &Cli,
+    paths: &RuntimePaths,
+    provider: ProviderKind,
+    vault: &Arc<VaultStore<RuntimeKeyProvider>>,
+    cache: &Arc<QuotaCache>,
+    fetcher: &AgyCliQuotaFetcher,
+    active_id: &AccountId,
+    accounts: &[AccountRecord],
+    now: chrono::DateTime<Utc>,
+) {
+    let mut stale_inactives = Vec::new();
+    for acc in accounts {
+        if acc.id == *active_id {
+            continue;
+        }
+        let cache_clone = Arc::clone(cache);
+        let id_clone = acc.id.clone();
+        let fresh = spawn_blocking(move || cache_clone.get_fresh(provider, &id_clone, now))
+            .await
+            .ok()
+            .flatten();
+        if fresh.is_none() {
+            stale_inactives.push(acc.clone());
+        }
+    }
+    if stale_inactives.is_empty() {
+        return;
+    }
+    let allow = if cli.force {
+        AllowSwap::Force
+    } else {
+        AllowSwap::OnlyIfIdle
+    };
+    match inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::new(InspectSwapCoordinator::new(paths.inspect_swap_path())),
+            vault: Arc::clone(vault),
+            store: Arc::new(AgyKeyringStore::default()),
+            cache: Arc::clone(cache),
+            fetcher,
+            provider,
+            original_active: active_id.clone(),
+            allow,
+            switch_lock_path: paths.provider_switch_lock_path(provider),
+        },
+        &stale_inactives,
+    )
+    .await
+    {
+        Ok(summary) => {
+            if let Some(pids) = summary.blocked_pids {
+                tracing::warn!(
+                    ?pids,
+                    "guard deferred inactive account inspection while agy is running"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "guard inactive inspection failed; using cached quotas");
+        }
+    }
 }
 
 async fn cmd_watch(
@@ -909,7 +1335,15 @@ async fn cmd_watch(
 }
 
 fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
-    let vault = open_vault(paths)?;
+    let key_provider = RuntimeKeyProvider::from_env()?;
+    let target_path = if !paths.vault.exists()
+        && let Some(ref legacy) = paths.legacy_vault
+    {
+        legacy.clone()
+    } else {
+        paths.vault.clone()
+    };
+    let vault = VaultStore::new(target_path, key_provider);
     let integrity = vault.check_integrity();
     if let VaultIntegrity::Corrupt { reason } = integrity {
         return Err(AppError::VaultCorrupt(reason).into());
@@ -950,10 +1384,11 @@ fn maybe_print_update_hint(cli: &Cli, paths: &RuntimePaths) {
         return;
     }
     let cache = UpdateCache::with_default_ttl(paths.update_cache.clone());
+    let running_version = env!("CARGO_PKG_VERSION");
     if let Some(cached) = cache.read_fresh(Utc::now())
-        && cached.update_available
+        && cached.is_update_available_for(running_version)
     {
-        output::render_update_hint(&cached);
+        output::render_update_hint(&cached, running_version);
     }
 }
 

@@ -117,6 +117,15 @@ pub enum BgEvent {
         account_id: AccountId,
         message: String,
     },
+    ActionError {
+        account_id: Option<AccountId>,
+        error: String,
+    },
+    StateReloaded {
+        accounts: Vec<AccountView>,
+        running_agy_pids: Vec<u32>,
+        message: Option<(BannerSeverity, String)>,
+    },
     StatusMessage {
         severity: BannerSeverity,
         message: String,
@@ -288,6 +297,7 @@ impl App {
             }
             Action::RefreshAll => {
                 if self.running_agy_pids.is_empty() {
+                    self.mark_all_refreshing(true);
                     Some(BgCommand::RefreshAll { force_swap: false })
                 } else {
                     self.mode = InputMode::ConfirmGlobalRefresh {
@@ -354,7 +364,19 @@ impl App {
             }
             Action::Up => self.move_selection(-1),
             Action::Down => self.move_selection(1),
-            Action::Quit | Action::ConfirmNo | Action::FilterSubmit => {
+            Action::FilterSubmit => {
+                let target_idx = self
+                    .list_state
+                    .selected()
+                    .and_then(|pos| self.filtered_indices().get(pos).copied());
+                self.mode = InputMode::Normal;
+                if let Some(idx) = target_idx {
+                    self.list_state.select(Some(idx));
+                } else {
+                    self.clamp_selection();
+                }
+            }
+            Action::Quit | Action::ConfirmNo => {
                 self.mode = InputMode::Normal;
                 self.clamp_selection();
             }
@@ -411,6 +433,7 @@ impl App {
         match action {
             Action::ConfirmYes => {
                 self.mode = InputMode::Normal;
+                self.mark_all_refreshing(true);
                 self.set_banner(
                     BannerSeverity::Warning,
                     "Refreshing all accounts (inspect-swap enabled)...",
@@ -506,6 +529,23 @@ impl App {
         }
     }
 
+    fn mark_all_refreshing(&mut self, refreshing: bool) {
+        for acc in &mut self.accounts {
+            acc.is_refreshing = refreshing;
+        }
+    }
+
+    fn clear_refreshing(&mut self, account_id: Option<&AccountId>) {
+        match account_id {
+            Some(id) => {
+                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == *id) {
+                    acc.is_refreshing = false;
+                }
+            }
+            None => self.mark_all_refreshing(false),
+        }
+    }
+
     /// Applies an event received from the background worker task.
     pub fn apply_event(&mut self, event: BgEvent) {
         match event {
@@ -556,7 +596,47 @@ impl App {
                 self.clamp_selection();
                 self.set_banner(BannerSeverity::Success, message);
             }
+            BgEvent::ActionError { account_id, error } => {
+                self.clear_refreshing(account_id.as_ref());
+                self.last_error = Some(error.clone());
+                self.set_banner(BannerSeverity::Error, error);
+            }
+            BgEvent::StateReloaded {
+                accounts,
+                running_agy_pids,
+                message,
+            } => {
+                let previously_selected_id = self.selected_account().map(|a| a.id.clone());
+                self.accounts = accounts;
+                self.running_agy_pids = running_agy_pids;
+                self.mark_all_refreshing(false);
+
+                if let Some(prev_id) = previously_selected_id
+                    && let Some(pos) = self.accounts.iter().position(|a| a.id == prev_id)
+                {
+                    let filtered = self.filtered_indices();
+                    if let Some(filtered_pos) = filtered.iter().position(|&idx| idx == pos) {
+                        self.list_state.select(Some(filtered_pos));
+                    } else {
+                        self.clamp_selection();
+                    }
+                } else {
+                    self.clamp_selection();
+                }
+
+                if let Some((severity, text)) = message {
+                    if severity == BannerSeverity::Error {
+                        self.last_error = Some(text.clone());
+                    } else {
+                        self.last_error = None;
+                    }
+                    self.set_banner(severity, text);
+                }
+            }
             BgEvent::StatusMessage { severity, message } => {
+                if matches!(severity, BannerSeverity::Warning | BannerSeverity::Error) {
+                    self.mark_all_refreshing(false);
+                }
                 if severity == BannerSeverity::Error {
                     self.last_error = Some(message.clone());
                 }
