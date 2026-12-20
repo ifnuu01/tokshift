@@ -1,8 +1,12 @@
 //! Pure domain layer for `agy-switch` (zero OS, UI, or HTTP dependencies).
 
+pub mod cache;
 pub mod config;
 pub mod error;
+pub mod guard;
 pub mod model;
+pub mod quota;
+pub mod scoring;
 pub mod session;
 pub mod vault;
 
