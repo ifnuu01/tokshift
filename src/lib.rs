@@ -6,3 +6,4 @@
 pub mod core;
 pub mod infra;
 pub mod providers;
+pub mod tui;
