@@ -6,6 +6,7 @@
 *.dylib
 dist/
 bin/
+target/
 
 # Local state & accounts data
 accounts.json
