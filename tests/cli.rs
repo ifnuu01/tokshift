@@ -1,0 +1,356 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+
+use std::path::Path;
+
+use agy_switch::core::cache::QuotaCache;
+use agy_switch::core::vault::{AccountRecord, AccountSource, VaultData, VaultStore};
+use agy_switch::core::{
+    AccountId, CredentialEnvelope, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
+};
+use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
+use assert_cmd::Command;
+use chrono::{Duration as ChronoDuration, Utc};
+use predicates::str::{contains, is_empty};
+use secrecy::SecretString;
+use serde_json::Value;
+use tempfile::TempDir;
+
+const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn cli_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("agy-switch").unwrap();
+    cmd.env("AGY_SWITCH_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("AGY_SWITCH_CONFIG_PATH", dir.join("config.toml"))
+        .env("AGY_SWITCH_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("AGY_SWITCH_EVENT_PATH", dir.join("active_switch.json"))
+        .env("AGY_SWITCH_KEY_HEX", TEST_KEY_HEX);
+    cmd
+}
+
+fn seed_vault_and_cache(dir: &Path) {
+    let key_bytes: [u8; 32] = hex::decode(TEST_KEY_HEX).unwrap().try_into().unwrap();
+    let vault = VaultStore::new(
+        dir.join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::from_bytes(key_bytes)),
+    );
+
+    let now = Utc::now();
+    let alice = AccountId::parse("alice@example.com").unwrap();
+    let mut data = VaultData::default();
+    data.upsert(AccountRecord {
+        id: alice.clone(),
+        provider: ProviderKind::Agy,
+        display_name: Some("Alice".to_owned()),
+        source: AccountSource::Oauth,
+        envelope: CredentialEnvelope {
+            access_token: Some(SecretString::from(
+                "ya29.super-secret-access-token".to_owned(),
+            )),
+            refresh_token: Some(SecretString::from(
+                "1//super-secret-refresh-token".to_owned(),
+            )),
+            id_token: Some(SecretString::from("eyJ.super-secret-id-token".to_owned())),
+            expiry: Some(now + ChronoDuration::hours(1)),
+            extra: serde_json::Map::new(),
+        },
+        last_updated: now,
+    });
+    vault.save(&data).unwrap();
+
+    let cache = QuotaCache::new(
+        dir.join("quota_cache.json"),
+        std::time::Duration::from_secs(300),
+    );
+    cache
+        .insert(
+            QuotaReport {
+                provider: ProviderKind::Agy,
+                account_id: alice,
+                groups: vec![QuotaGroup {
+                    id: "gemini".to_owned(),
+                    name: "Gemini Models".to_owned(),
+                    description: None,
+                    buckets: vec![
+                        QuotaBucket::new(
+                            "gemini-5h",
+                            "Gemini 5h",
+                            QuotaWindow::FiveHour,
+                            0.62,
+                            None,
+                            None,
+                        ),
+                        QuotaBucket::new(
+                            "gemini-weekly",
+                            "Gemini Weekly",
+                            QuotaWindow::Weekly,
+                            0.84,
+                            None,
+                            None,
+                        ),
+                    ],
+                }],
+                fetched_at: now,
+            },
+            now,
+        )
+        .unwrap();
+}
+
+#[test]
+fn help_and_version_succeed() {
+    let dir = TempDir::new().unwrap();
+    cli_cmd(dir.path())
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(contains("switch"))
+        .stdout(contains("usage"))
+        .stdout(contains("--provider"))
+        .stdout(contains("--format"));
+
+    cli_cmd(dir.path())
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn to_zero_and_out_of_range_fail_cleanly_in_text_mode() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    cli_cmd(dir.path())
+        .args(["to", "0"])
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains("no account #0"));
+
+    cli_cmd(dir.path())
+        .args(["to", "99"])
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains("no account #99"));
+}
+
+#[test]
+fn json_error_schema_returned_on_failure() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    let output = cli_cmd(dir.path())
+        .args(["to", "99", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["status"], "error");
+    assert_eq!(parsed["kind"], "notFound");
+    assert!(
+        parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains("no account #99")
+    );
+}
+
+#[test]
+fn phase_2_providers_fail_gracefully_without_panic() {
+    let dir = TempDir::new().unwrap();
+
+    cli_cmd(dir.path())
+        .args(["--provider", "claude", "status"])
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains(
+            "provider 'claude' is not yet implemented in this build (Phase 2)",
+        ));
+
+    let codex_out = cli_cmd(dir.path())
+        .args(["--provider", "codex", "status", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&codex_out.stdout).unwrap();
+    assert_eq!(parsed["status"], "error");
+    assert_eq!(parsed["kind"], "unsupported");
+    assert!(
+        parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains("provider 'codex' is not yet implemented in this build (Phase 2)")
+    );
+}
+
+#[test]
+fn numeric_shorthand_rewrites_to_switch() {
+    let dir = TempDir::new().unwrap();
+
+    cli_cmd(dir.path())
+        .arg("1")
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains("no account #1"));
+
+    cli_cmd(dir.path())
+        .args(["0", "--json"])
+        .assert()
+        .failure()
+        .stdout(contains("\"status\": \"error\""))
+        .stdout(contains("no account #0"));
+}
+
+#[test]
+fn status_and_usage_json_contract_has_no_secrets_and_no_static_argon() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    let status_out = cli_cmd(dir.path())
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let status_raw = String::from_utf8(status_out.stdout).unwrap();
+    assert!(!status_raw.contains("super-secret-access-token"));
+    assert!(!status_raw.contains("super-secret-refresh-token"));
+    assert!(!status_raw.contains("super-secret-id-token"));
+    assert!(!status_raw.contains("argon_weekly"));
+
+    let status_json: Value = serde_json::from_str(&status_raw).unwrap();
+    assert_eq!(status_json["status"], "ok");
+    assert_eq!(status_json["total"], 1);
+    let acc = &status_json["accounts"][0];
+    assert_eq!(acc["index"], 1);
+    assert_eq!(acc["email"], "alice@example.com");
+    assert_eq!(acc["name"], "Alice");
+    assert_eq!(acc["source"], "oauth");
+    assert_eq!(acc["active"], false);
+    assert!(acc["token_health"].is_object());
+    assert!(acc["quota"]["groups"].is_array());
+
+    let usage_out = cli_cmd(dir.path())
+        .args(["usage", "--all", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let usage_raw = String::from_utf8(usage_out.stdout).unwrap();
+    assert!(!usage_raw.contains("super-secret-access-token"));
+    assert!(!usage_raw.contains("super-secret-refresh-token"));
+    assert!(!usage_raw.contains("super-secret-id-token"));
+    assert!(!usage_raw.contains("argon_weekly"));
+
+    let usage_json: Value = serde_json::from_str(&usage_raw).unwrap();
+    assert_eq!(usage_json["status"], "ok");
+    assert_eq!(usage_json["email"], "alice@example.com");
+    assert!(usage_json["groups"].is_array());
+    assert!(usage_json["lowest_limit"].is_number());
+    assert!(usage_json["weighted_pct"].is_number());
+    assert!(usage_json["last_checked"].is_string());
+    assert_eq!(usage_json["accounts"][0]["email"], "alice@example.com");
+}
+
+#[test]
+fn no_color_and_non_tty_suppress_ansi_sequences() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    let output = cli_cmd(dir.path())
+        .env("NO_COLOR", "1")
+        .arg("status")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("alice@example.com"));
+    assert!(!text.contains("\x1b["));
+}
+
+#[test]
+fn vault_check_handles_empty_and_populated_vaults() {
+    let dir = TempDir::new().unwrap();
+
+    let empty_out = cli_cmd(dir.path())
+        .args(["vault", "check", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_json["status"], "ok");
+    assert_eq!(empty_json["integrity"], "not_initialized");
+    assert_eq!(empty_json["account_count"], 0);
+
+    seed_vault_and_cache(dir.path());
+
+    let ok_out = cli_cmd(dir.path())
+        .args(["vault", "check", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["status"], "ok");
+    assert_eq!(ok_json["integrity"], "healthy");
+    assert_eq!(ok_json["account_count"], 1);
+}
+
+#[test]
+fn config_show_and_config_path_work_without_vault() {
+    let dir = TempDir::new().unwrap();
+
+    let show_out = cli_cmd(dir.path())
+        .args(["config", "show", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert!(show_json["guard"]["threshold_pct"].is_number());
+    assert!(show_json["quota"]["cache_ttl_secs"].is_number());
+
+    let path_out = cli_cmd(dir.path())
+        .args(["config", "path", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let path_json: Value = serde_json::from_slice(&path_out.stdout).unwrap();
+    assert_eq!(path_json["status"], "ok");
+    assert!(
+        path_json["vault"]
+            .as_str()
+            .unwrap()
+            .contains("vault.v3.enc")
+    );
+}
+
+#[test]
+fn default_invocation_behaves_per_output_format() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    cli_cmd(dir.path())
+        .assert()
+        .success()
+        .stdout(contains("TUI is not yet wired"));
+
+    let json_out = cli_cmd(dir.path())
+        .arg("--json")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["total"], 1);
+}

@@ -1,0 +1,702 @@
+//! Command execution handlers bridging [`crate::cli::Cli`] to core domain APIs.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use secrecy::SecretString;
+
+use super::output::{
+    self, AccountStatusView, QuotaJson, StatusPayload, UsageAccountEntry, UsagePayload,
+};
+use super::{
+    BrowserChoice, Cli, Command, ConfigCommand, ENV_KEY_HEX, OutputFormat, RuntimeKeyProvider,
+    RuntimePaths, VaultCommand, load_config_or_default, parse_duration_str,
+};
+use crate::core::cache::QuotaCache;
+use crate::core::guard::{GuardContext, GuardMode, WatchConfig, evaluate_guard, run_watch_loop};
+use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
+use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
+use crate::core::session::{CredentialStore, SessionManager, SwitchOptions, classify_token_health};
+use crate::core::vault::{AccountRecord, AccountSource, VaultData, VaultIntegrity, VaultStore};
+use crate::core::{
+    AccountId, AppConfig, AppError, CredentialEnvelope, GuardConfig, ProviderKind, QuotaReport,
+    TokenHealth,
+};
+use crate::infra::http::HttpClient;
+use crate::infra::ide_sqlite;
+use crate::infra::notify::{DesktopNotifier, NoopNotifier};
+use crate::providers::agy::{AgyKeyringStore, AgyOAuthClient, OAuthCredentials, OAuthEndpoints};
+
+/// Dispatches a parsed [`Cli`] invocation to its command handler.
+pub async fn execute(cli: &Cli) -> Result<()> {
+    let provider = cli.provider.to_kind();
+    if provider != ProviderKind::Agy {
+        return Err(AppError::Unsupported(format!(
+            "provider '{provider}' is not yet implemented in this build (Phase 2)"
+        ))
+        .into());
+    }
+
+    let paths = RuntimePaths::resolve();
+
+    let Some(command) = &cli.command else {
+        return if cli.effective_format() == OutputFormat::Json {
+            cmd_status(cli, provider, &paths)
+        } else {
+            output::write_stdout_line(
+                "TUI is not yet wired in this build; run `agy-switch --help` for CLI commands.",
+            )
+        };
+    };
+
+    match command {
+        Command::Status => cmd_status(cli, provider, &paths),
+        Command::Switch { target } => cmd_switch(cli, provider, &paths, target),
+        Command::Best => cmd_best(cli, provider, &paths),
+        Command::Next => cmd_next(cli, provider, &paths),
+        Command::Usage { target, all } => {
+            cmd_usage(cli, provider, &paths, target.as_deref(), *all).await
+        }
+        Command::Add { token, browser } => {
+            cmd_add(cli, provider, &paths, token.as_deref(), *browser).await
+        }
+        Command::Sync => cmd_sync(cli, provider, &paths).await,
+        Command::Remove { target } => cmd_remove(cli, provider, &paths, target),
+        Command::Guard { threshold, dry_run } => {
+            cmd_guard(cli, provider, &paths, *threshold, *dry_run).await
+        }
+        Command::Watch {
+            interval,
+            threshold,
+            dry_run,
+            once,
+        } => cmd_watch(cli, provider, &paths, interval, *threshold, *dry_run, *once).await,
+        Command::Vault {
+            command: VaultCommand::Check,
+        } => cmd_vault_check(cli, &paths),
+        Command::Config {
+            command: ConfigCommand::Show,
+        } => {
+            let config = load_config_or_default(&paths)?;
+            output::render_config_show(cli, &config)
+        }
+        Command::Config {
+            command: ConfigCommand::Path,
+        } => output::render_config_path(cli, &paths),
+    }
+}
+
+fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvider>> {
+    let key_provider = RuntimeKeyProvider::from_env()?;
+    Ok(VaultStore::new(paths.vault.clone(), key_provider))
+}
+
+fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
+    QuotaCache::new(
+        paths.cache.clone(),
+        Duration::from_secs(config.quota.cache_ttl_secs),
+    )
+}
+
+fn is_isolated_mode() -> bool {
+    std::env::var_os(ENV_KEY_HEX).is_some_and(|v| !v.is_empty())
+}
+
+fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
+    if is_isolated_mode() {
+        return None;
+    }
+    AgyKeyringStore::default()
+        .read_active(provider)
+        .ok()
+        .flatten()
+        .and_then(|active| active.account_id)
+}
+
+fn load_accounts_or_empty(
+    vault: &VaultStore<RuntimeKeyProvider>,
+    provider: ProviderKind,
+) -> Result<Vec<AccountRecord>> {
+    if !vault.path().exists() {
+        return Ok(Vec::new());
+    }
+    Ok(vault.list(provider)?)
+}
+
+fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a AccountRecord> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("target account must not be empty".to_owned()).into());
+    }
+
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let index = trimmed
+            .parse::<usize>()
+            .with_context(|| format!("invalid account index {trimmed:?}"))?;
+        return index
+            .checked_sub(1)
+            .and_then(|zero_based| accounts.get(zero_based))
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "no account #{index} in vault (see `agy-switch status`)"
+                ))
+                .into()
+            });
+    }
+
+    let account_id = AccountId::parse(trimmed)?;
+    accounts
+        .iter()
+        .find(|acc| acc.id == account_id)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "account {account_id} not found in vault (see `agy-switch status`)"
+            ))
+            .into()
+        })
+}
+
+fn map_switch_error(err: AppError) -> anyhow::Error {
+    match err {
+        AppError::AuthRequired(reason) => AppError::AuthRequired(format!(
+            "{reason}; run `agy-switch add` to re-login, or pass `--force`"
+        ))
+        .into(),
+        other => other.into(),
+    }
+}
+
+fn build_oauth_client() -> Result<AgyOAuthClient> {
+    let http = HttpClient::new()?;
+    Ok(AgyOAuthClient::new(
+        http,
+        OAuthEndpoints::default(),
+        OAuthCredentials::from_env_or_default(),
+    ))
+}
+
+fn build_session_and_switch(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target_id: &AccountId,
+) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let store = AgyKeyringStore::default();
+    let refresher = build_oauth_client()?;
+    let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+    let opts = SwitchOptions {
+        force: cli.force,
+        ..SwitchOptions::default()
+    };
+
+    let outcome = session
+        .switch_to(provider, target_id, Utc::now(), opts)
+        .map_err(map_switch_error)?;
+    output::render_switch(cli, &outcome)
+}
+
+fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    let config = load_config_or_default(paths)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let cache = open_cache(paths, &config);
+    let active_id = read_active_email(provider);
+    let now = Utc::now();
+
+    let rows: Vec<AccountStatusView> = accounts
+        .iter()
+        .enumerate()
+        .map(|(idx, acc)| {
+            let is_active = active_id.as_ref() == Some(&acc.id);
+            let token_health = classify_token_health(
+                &acc.envelope,
+                now,
+                SwitchOptions::default().expiring_soon_threshold_secs,
+            );
+            let quota = cache
+                .get_stale(&acc.id)
+                .map(|report| QuotaJson::from_report(&report, &config.scoring));
+            AccountStatusView {
+                index: idx + 1,
+                email: acc.id.as_str().to_owned(),
+                name: acc.display_name.clone(),
+                source: acc.source.clone(),
+                active: is_active,
+                token_health,
+                quota,
+            }
+        })
+        .collect();
+
+    let payload = StatusPayload {
+        status: "ok",
+        provider,
+        active: active_id.map(|id| id.as_str().to_owned()),
+        total: rows.len(),
+        accounts: rows,
+    };
+    output::render_status(cli, &payload)
+}
+
+fn cmd_switch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths, target: &str) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let record = resolve_target(&accounts, target)?;
+    build_session_and_switch(cli, provider, paths, &record.id)
+}
+
+fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    let config = load_config_or_default(paths)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let cache = open_cache(paths, &config);
+    let now = Utc::now();
+
+    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = accounts
+        .iter()
+        .filter_map(|acc| {
+            let report = cache.get_stale(&acc.id)?;
+            let health = classify_token_health(
+                &acc.envelope,
+                now,
+                SwitchOptions::default().expiring_soon_threshold_secs,
+            );
+            Some((acc.id.clone(), health, report))
+        })
+        .collect();
+
+    let candidates: Vec<AccountCandidate<'_>> = prepared
+        .iter()
+        .map(|(id, health, report)| AccountCandidate {
+            account_id: id,
+            health,
+            report,
+            excluded: false,
+        })
+        .collect();
+
+    let best = find_best_account(&candidates, &config.scoring).ok_or_else(|| {
+        AppError::NotFound(
+            "no eligible healthy account with cached quota found (run `agy-switch usage --all`)"
+                .to_owned(),
+        )
+    })?;
+
+    build_session_and_switch(cli, provider, paths, &best.account_id)
+}
+
+fn cmd_next(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    if accounts.is_empty() {
+        return Err(AppError::NotFound(
+            "no accounts in vault (run `agy-switch add` or `agy-switch sync`)".to_owned(),
+        )
+        .into());
+    }
+
+    let active_id = read_active_email(provider);
+    let current_pos = active_id
+        .as_ref()
+        .and_then(|id| accounts.iter().position(|a| a.id == *id));
+    let next_index = current_pos.map_or(0, |pos| (pos + 1) % accounts.len());
+    let target = accounts
+        .get(next_index)
+        .ok_or_else(|| AppError::NotFound("no next account available".to_owned()))?;
+
+    build_session_and_switch(cli, provider, paths, &target.id)
+}
+
+async fn cmd_usage(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target: Option<&str>,
+    all: bool,
+) -> Result<()> {
+    let config = load_config_or_default(paths)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let cache = open_cache(paths, &config);
+    let active_id = read_active_email(provider);
+    let now = Utc::now();
+
+    let selected: Vec<&AccountRecord> = if let Some(raw_target) = target {
+        vec![resolve_target(&accounts, raw_target)?]
+    } else if all || active_id.is_none() {
+        accounts.iter().collect()
+    } else {
+        accounts
+            .iter()
+            .filter(|a| active_id.as_ref() == Some(&a.id))
+            .collect()
+    };
+
+    let fetcher = AgyCliQuotaFetcher::default();
+    let mut entries = Vec::with_capacity(selected.len());
+    for acc in selected {
+        let is_active = active_id.as_ref() == Some(&acc.id);
+        let report = match cache.get_fresh(&acc.id, now) {
+            Some(fresh) => Some(fresh),
+            None => {
+                if is_active {
+                    match fetcher.fetch_quota(&acc.id, now).await {
+                        Ok(live) => {
+                            let _ = cache.insert(live.clone(), now);
+                            Some(live)
+                        }
+                        Err(err) => {
+                            tracing::warn!(account = %acc.id, error = %err, "live quota fetch failed; falling back to cache");
+                            cache.get_stale(&acc.id)
+                        }
+                    }
+                } else {
+                    cache.get_stale(&acc.id)
+                }
+            }
+        };
+
+        entries.push(UsageAccountEntry {
+            email: acc.id.as_str().to_owned(),
+            active: is_active,
+            quota: report.map(|r| QuotaJson::from_report(&r, &config.scoring)),
+        });
+    }
+
+    let primary = entries
+        .iter()
+        .find(|e| e.active && e.quota.is_some())
+        .or_else(|| (entries.len() == 1).then(|| entries.first()).flatten())
+        .and_then(|e| e.quota.clone());
+
+    let payload = UsagePayload {
+        status: "ok",
+        provider,
+        active: active_id.map(|id| id.as_str().to_owned()),
+        email: primary.as_ref().map(|q| q.email.clone()),
+        groups: primary.as_ref().map(|q| q.groups.clone()),
+        lowest_limit: primary.as_ref().map(|q| q.lowest_limit),
+        weighted_pct: primary.as_ref().map(|q| q.weighted_pct),
+        last_checked: primary.as_ref().map(|q| q.last_checked),
+        quota: primary,
+        accounts: entries,
+    };
+    output::render_usage(cli, &payload)
+}
+
+async fn cmd_add(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    token: Option<&str>,
+    browser: BrowserChoice,
+) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let now = Utc::now();
+
+    if let Some(raw_token) = token {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Err(
+                AppError::InvalidInput("refresh token must not be empty".to_owned()).into(),
+            );
+        }
+        let mut envelope = CredentialEnvelope {
+            refresh_token: Some(SecretString::from(trimmed.to_owned())),
+            ..CredentialEnvelope::default()
+        };
+        let oauth = build_oauth_client()?;
+        let refreshed = oauth
+            .refresh_async(&envelope)
+            .await
+            .map_err(|err| match err {
+                crate::core::RefreshError::NeedsReauth { reason } => {
+                    AppError::AuthRequired(format!(
+                        "{reason}; verify the token or run `agy-switch add` to login via browser"
+                    ))
+                }
+                crate::core::RefreshError::Transient { reason } => AppError::Transient(reason),
+            })?;
+        envelope = refreshed;
+        let email = envelope
+            .id_token
+            .as_ref()
+            .and_then(|t| {
+                use secrecy::ExposeSecret;
+                crate::providers::agy::decode_jwt_email(t.expose_secret())
+            })
+            .ok_or_else(|| {
+                AppError::AuthRequired("could not determine account email from token".to_owned())
+            })?;
+        let id = AccountId::parse(&email)?;
+        vault.upsert(AccountRecord {
+            id: id.clone(),
+            provider,
+            display_name: None,
+            source: AccountSource::Manual,
+            envelope,
+            last_updated: now,
+        })?;
+        return if cli.effective_format() == OutputFormat::Json {
+            output::write_json(&serde_json::json!({
+                "status": "ok",
+                "provider": provider,
+                "email": id.as_str(),
+                "source": "manual"
+            }))
+        } else {
+            output::write_stdout_line(&format!("Added account {id} (manual token)."))
+        };
+    }
+
+    if matches!(browser, BrowserChoice::None) {
+        return Err(AppError::Unsupported(
+            "--browser none is not yet supported in interactive flow; omit --browser or pass --token"
+                .to_owned(),
+        )
+        .into());
+    }
+
+    let oauth = build_oauth_client()?;
+    let (id, envelope) = oauth.browser_login().await?;
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider,
+        display_name: None,
+        source: AccountSource::Oauth,
+        envelope,
+        last_updated: now,
+    })?;
+
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "email": id.as_str(),
+            "source": "oauth"
+        }))
+    } else {
+        output::write_stdout_line(&format!("Added account {id} (OAuth)."))
+    }
+}
+
+async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    let ide_paths = ide_sqlite::find_ide_paths()?;
+    let vault = open_vault(paths)?;
+    let mut data: VaultData = if vault.path().exists() {
+        vault.load()?
+    } else {
+        VaultData::default()
+    };
+
+    let report = ide_sqlite::sync_from_ide(ide_paths, &mut data, provider, Utc::now()).await?;
+    if report.dirty() {
+        vault.save(&data)?;
+    }
+
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "discovered": report.discovered,
+            "added": report.added,
+            "updated": report.updated,
+            "preserved": report.preserved,
+            "skipped": report.skipped
+        }))
+    } else {
+        output::write_stdout_line(&format!(
+            "IDE sync complete: {} discovered, {} added, {} updated, {} preserved, {} skipped.",
+            report.discovered, report.added, report.updated, report.preserved, report.skipped
+        ))
+    }
+}
+
+fn cmd_remove(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths, target: &str) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let record = resolve_target(&accounts, target)?;
+    let removed_id = record.id.clone();
+    vault.remove(provider, &removed_id)?;
+
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "removed": removed_id.as_str()
+        }))
+    } else {
+        output::write_stdout_line(&format!("Removed account {removed_id}."))
+    }
+}
+
+async fn cmd_guard(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    threshold: Option<f64>,
+    dry_run: bool,
+) -> Result<()> {
+    let mut config = load_config_or_default(paths)?;
+    if let Some(pct) = threshold {
+        config.guard.threshold_pct = pct;
+        config.validate()?;
+    }
+    let mode = if dry_run {
+        GuardMode::DryRun
+    } else {
+        GuardMode::Apply
+    };
+
+    let (decision, lowest_limit) = run_guard_cycle(cli, provider, paths, &config, mode).await?;
+    output::render_guard(cli, &decision, lowest_limit)
+}
+
+async fn run_guard_cycle(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+    mode: GuardMode,
+) -> Result<(crate::core::guard::GuardDecision, Option<f64>)> {
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let cache = open_cache(paths, config);
+    let active_id = read_active_email(provider).ok_or_else(|| {
+        AppError::NotFound("no active account detected in OS credential store".to_owned())
+    })?;
+    let now = Utc::now();
+
+    let fetcher = AgyCliQuotaFetcher::default();
+    let active_report = if let Some(fresh) = cache.get_fresh(&active_id, now) {
+        fresh
+    } else {
+        let live = fetcher.fetch_quota(&active_id, now).await?;
+        let _ = cache.insert(live.clone(), now);
+        live
+    };
+    let current_lowest = score_report(&active_report, &config.scoring).lowest_pct;
+
+    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = accounts
+        .iter()
+        .filter_map(|acc| {
+            let report = if acc.id == active_id {
+                active_report.clone()
+            } else {
+                cache.get_stale(&acc.id)?
+            };
+            let health = classify_token_health(
+                &acc.envelope,
+                now,
+                SwitchOptions::default().expiring_soon_threshold_secs,
+            );
+            Some((acc.id.clone(), health, report))
+        })
+        .collect();
+
+    let candidates: Vec<AccountCandidate<'_>> = prepared
+        .iter()
+        .map(|(id, health, report)| AccountCandidate {
+            account_id: id,
+            health,
+            report,
+            excluded: false,
+        })
+        .collect();
+
+    let guard_cfg = GuardConfig {
+        threshold_pct: config.guard.threshold_pct,
+        target_group: config.guard.target_group.clone(),
+    };
+    let decision = evaluate_guard(&GuardContext {
+        active_id: &active_id,
+        active_report: &active_report,
+        candidates: &candidates,
+        guard: &guard_cfg,
+        scoring: &config.scoring,
+        mode,
+        now,
+    });
+
+    if let crate::core::guard::GuardDecision::Switch { ref target, .. } = decision {
+        let store = AgyKeyringStore::default();
+        let refresher = build_oauth_client()?;
+        let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+        session
+            .switch_to(
+                provider,
+                target,
+                now,
+                SwitchOptions {
+                    force: cli.force,
+                    ..SwitchOptions::default()
+                },
+            )
+            .map_err(map_switch_error)?;
+    }
+
+    Ok((decision, Some(current_lowest)))
+}
+
+async fn cmd_watch(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    interval_str: &str,
+    threshold: Option<f64>,
+    dry_run: bool,
+    once: bool,
+) -> Result<()> {
+    let mut config = load_config_or_default(paths)?;
+    if let Some(pct) = threshold {
+        config.guard.threshold_pct = pct;
+        config.validate()?;
+    }
+    let interval = parse_duration_str(interval_str)?;
+    let mode = if dry_run {
+        GuardMode::DryRun
+    } else {
+        GuardMode::Apply
+    };
+
+    if once {
+        let (decision, lowest_limit) = run_guard_cycle(cli, provider, paths, &config, mode).await?;
+        return output::render_guard(cli, &decision, lowest_limit);
+    }
+
+    let watch_cfg = WatchConfig {
+        interval,
+        guard: config.guard.clone(),
+        mode,
+    };
+    if cli.silent {
+        run_watch_loop(&watch_cfg, &NoopNotifier, || async {
+            let (decision, _) = run_guard_cycle(cli, provider, paths, &config, mode)
+                .await
+                .map_err(|err| AppError::Transient(err.to_string()))?;
+            Ok(decision)
+        })
+        .await?;
+    } else {
+        let notifier = DesktopNotifier::default();
+        run_watch_loop(&watch_cfg, &notifier, || async {
+            let (decision, _) = run_guard_cycle(cli, provider, paths, &config, mode)
+                .await
+                .map_err(|err| AppError::Transient(err.to_string()))?;
+            Ok(decision)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let integrity = vault.check_integrity();
+    if let VaultIntegrity::Corrupt { reason } = integrity {
+        return Err(AppError::VaultCorrupt(reason).into());
+    }
+    output::render_vault_check(cli, paths, &integrity)
+}
