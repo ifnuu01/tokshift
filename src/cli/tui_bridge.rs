@@ -1,5 +1,6 @@
 //! Bridge wiring the `clap` CLI runtime to the interactive `ratatui` TUI.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -9,12 +10,18 @@ use tokio::task::spawn_blocking;
 
 use super::{Cli, RuntimePaths, load_config_or_default};
 use crate::core::cache::QuotaCache;
+use crate::core::live_switch::{
+    AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions,
+    ServerReloadOutcome, format_provider_resume_shell_command, reload_orca_pane, run_server_reload,
+    select_orca_target,
+};
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{SwitchOptions, classify_token_health};
 use crate::core::vault::VaultStore;
 use crate::core::{AccountId, AppConfig, ProviderKind};
 use crate::infra::ide_sqlite;
+use crate::infra::orca::{CliOrcaClient, OrcaClient};
 use crate::infra::process::find_running_processes_by_name;
 use crate::tui::{AccountView, App, BannerSeverity, BgCommand, BgEvent, TuiOptions};
 
@@ -141,6 +148,10 @@ async fn handle_bg_command(
         }
         BgCommand::SyncIde => handle_sync_ide(provider, paths.clone(), config.clone()).await,
         BgCommand::DeleteAccount(target) => handle_delete(provider, paths.clone(), target).await,
+        BgCommand::ProbeOrcaReload => handle_probe_orca_reload(provider).await,
+        BgCommand::ConfirmOrcaReload { handle } => {
+            handle_confirm_orca_reload(provider, handle).await
+        }
     };
     event_tx.send(event).await.is_ok()
 }
@@ -196,7 +207,26 @@ async fn handle_switch(
     let res = spawn_blocking(move || -> Result<String> {
         let outcome =
             super::commands::switch_provider_account(provider, &paths, &target_clone, force)?;
-        Ok(format!("Switched to {}", outcome.account_id))
+        let mut message = format!("Switched to {}", outcome.account_id);
+        if provider == ProviderKind::Agy {
+            let live_opts = LiveSwitchOptions {
+                force_server_restart: force,
+                ..LiveSwitchOptions::default()
+            };
+            match run_server_reload(provider, &live_opts, &AgyServerReloader::default()) {
+                ServerReloadOutcome::Reloaded { forced } => {
+                    let mode = if forced { "forced" } else { "wait" };
+                    let _ = write!(message, " (agy server reloaded: {mode})");
+                }
+                ServerReloadOutcome::Failed(err) => {
+                    let _ = write!(message, " (warning: agy server reload failed: {err})");
+                }
+                ServerReloadOutcome::SkippedDisabled
+                | ServerReloadOutcome::SkippedUnsupportedProvider
+                | ServerReloadOutcome::SkippedInactive => {}
+            }
+        }
+        Ok(message)
     })
     .await;
 
@@ -348,6 +378,81 @@ async fn handle_delete(
         Err(join_err) => BgEvent::StatusMessage {
             severity: BannerSeverity::Error,
             message: format!("Delete task failed: {join_err}"),
+        },
+    }
+}
+
+async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
+    let caller_handle = std::env::var("ORCA_TERMINAL_HANDLE").ok();
+    let current_workspace = std::env::current_dir().ok();
+
+    let res = spawn_blocking(move || -> Result<(String, String, String)> {
+        let client = CliOrcaClient::default();
+        let terminals = client.list_terminals()?;
+        let target = select_orca_target(
+            &terminals,
+            caller_handle.as_deref(),
+            current_workspace.as_deref(),
+        )?;
+        let resume_command = format_provider_resume_shell_command(provider, None)?;
+        Ok((target.handle.clone(), target.title.clone(), resume_command))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((handle, title, resume_command))) => BgEvent::OrcaReloadCandidate {
+            handle,
+            title,
+            resume_command,
+        },
+        Ok(Err(err)) => BgEvent::StatusMessage {
+            severity: BannerSeverity::Warning,
+            message: format!("Orca reload unavailable: {err:#}"),
+        },
+        Err(join_err) => BgEvent::StatusMessage {
+            severity: BannerSeverity::Error,
+            message: format!("Orca probe task failed: {join_err}"),
+        },
+    }
+}
+
+async fn handle_confirm_orca_reload(provider: ProviderKind, handle: String) -> BgEvent {
+    let res = spawn_blocking(move || -> Result<String> {
+        let client = CliOrcaClient::default();
+        let outcome = reload_orca_pane(
+            &client,
+            &OrcaReloadOptions {
+                provider,
+                conversation_id: None,
+                explicit_handle: Some(&handle),
+                caller_handle: None,
+                current_workspace: None,
+                delay: DEFAULT_ORCA_RELOAD_DELAY,
+            },
+        )?;
+        match outcome {
+            crate::core::live_switch::OrcaReloadOutcome::Reloaded {
+                handle,
+                resume_command,
+            } => Ok(format!(
+                "Reloaded Orca pane {handle} with `{resume_command}`."
+            )),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(message)) => BgEvent::StatusMessage {
+            severity: BannerSeverity::Success,
+            message,
+        },
+        Ok(Err(err)) => BgEvent::StatusMessage {
+            severity: BannerSeverity::Error,
+            message: format!("Orca reload failed: {err:#}"),
+        },
+        Err(join_err) => BgEvent::StatusMessage {
+            severity: BannerSeverity::Error,
+            message: format!("Orca reload task failed: {join_err}"),
         },
     }
 }

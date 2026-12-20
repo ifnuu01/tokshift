@@ -1,0 +1,737 @@
+//! Live conversation switching across three official, sanctioned mechanisms:
+//!
+//! 1. **Mode 1 (`agy server` shared-server reload):** queries `agy server status`
+//!    and restarts the shared server when active so conversations stay alive.
+//! 2. **Mode 2 (seamless auto-resume & wrapper):** builds and spawns provider-native
+//!    resume commands (`agy -c`, `claude --continue`, `codex resume --last`) with
+//!    safe `PATH` resolution and scrubbed environment variables.
+//! 3. **Mode 3 (opt-in Orca-aware live pane reload):** selects a safe interactive
+//!    Orca terminal pane (strictly excluding caller and worker/orchestrator panes)
+//!    and sends `/exit`, a brief delay, and the resume command.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::{AppError, ProviderKind};
+use crate::infra::fs::{resolve_binary_with_fallbacks, scrub_sensitive_env};
+use crate::infra::orca::{
+    OrcaClient, OrcaTerminal, run_command_with_timeout, validate_orca_terminal_handle,
+};
+
+/// Default timeout when querying `agy server status`.
+pub const DEFAULT_SERVER_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout when running `agy server restart --wait`.
+pub const DEFAULT_SERVER_RESTART_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default timeout when running `agy server restart --force`.
+pub const DEFAULT_SERVER_RESTART_FORCE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Default delay between sending `/exit` and the resume command to an Orca pane.
+pub const DEFAULT_ORCA_RELOAD_DELAY: Duration = Duration::from_millis(600);
+
+/// Maximum allowed length (in bytes) for a conversation or session ID.
+pub const MAX_CONVERSATION_ID_LEN: usize = 256;
+
+/// Substrings disqualifying an Orca pane from automatic interactive reload.
+const FORBIDDEN_ORCA_KEYWORDS: &[&str] = &[
+    "worker",
+    "orchestrat",
+    "subagent",
+    "dispatch",
+    "ticket-",
+    "coordinator",
+    "multi-agent",
+];
+
+/// Non-interactive role labels disqualified from automatic reload.
+const NON_INTERACTIVE_ROLES: &[&str] = &[
+    "non-interactive",
+    "noninteractive",
+    "background",
+    "daemon",
+    "setup",
+    "headless",
+    "ci",
+];
+
+/// Allowed terminal verdict strings for automatic interactive pane selection.
+const ALLOWED_VERDICTS: &[&str] = &["live", "interactive", "idle", "active", "ready"];
+
+/// Status of the shared local `agy server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ServerStatus {
+    Inactive,
+    Active { active_turns: Option<usize> },
+    Unknown(String),
+}
+
+/// Restart strategy passed to `agy server restart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRestartMode {
+    Wait,
+    Force,
+}
+
+/// Outcome of the Mode 1 `agy server` reload step after an account switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ServerReloadOutcome {
+    SkippedDisabled,
+    SkippedUnsupportedProvider,
+    SkippedInactive,
+    Reloaded { forced: bool },
+    Failed(String),
+}
+
+/// Mockable boundary for querying and restarting `agy server`.
+pub trait ServerReloader: Send + Sync {
+    /// Queries whether the shared `agy server` is active.
+    fn status(&self) -> Result<ServerStatus, AppError>;
+
+    /// Restarts the running `agy server` using the requested mode.
+    fn restart(&self, mode: ServerRestartMode) -> Result<(), AppError>;
+}
+
+/// Production [`ServerReloader`] invoking the resolved `agy` binary directly.
+#[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "explicit _timeout suffix clarifies each Duration field"
+)]
+pub struct AgyServerReloader {
+    status_timeout: Duration,
+    restart_wait_timeout: Duration,
+    restart_force_timeout: Duration,
+}
+
+impl Default for AgyServerReloader {
+    fn default() -> Self {
+        Self {
+            status_timeout: DEFAULT_SERVER_STATUS_TIMEOUT,
+            restart_wait_timeout: DEFAULT_SERVER_RESTART_WAIT_TIMEOUT,
+            restart_force_timeout: DEFAULT_SERVER_RESTART_FORCE_TIMEOUT,
+        }
+    }
+}
+
+impl AgyServerReloader {
+    /// Creates a reloader with explicit per-operation subprocess timeouts.
+    pub fn new(
+        status_timeout: Duration,
+        restart_wait_timeout: Duration,
+        restart_force_timeout: Duration,
+    ) -> Self {
+        Self {
+            status_timeout,
+            restart_wait_timeout,
+            restart_force_timeout,
+        }
+    }
+}
+
+impl ServerReloader for AgyServerReloader {
+    fn status(&self) -> Result<ServerStatus, AppError> {
+        let binary = match resolve_provider_binary(ProviderKind::Agy) {
+            Ok(path) => path,
+            Err(AppError::NotFound(_)) => {
+                tracing::debug!("agy binary not found; treating shared server as inactive");
+                return Ok(ServerStatus::Inactive);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut cmd = Command::new(binary);
+        cmd.args(["server", "status"]);
+        scrub_sensitive_env(&mut cmd);
+
+        let output = run_command_with_timeout(&mut cmd, self.status_timeout)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if !output.status.success() {
+            let detail = first_non_empty(&stdout, &stderr);
+            return Err(AppError::Transient(format!(
+                "agy server status exited with {}: {detail}",
+                output.status
+            )));
+        }
+
+        Ok(parse_server_status(&stdout, &stderr))
+    }
+
+    fn restart(&self, mode: ServerRestartMode) -> Result<(), AppError> {
+        let binary = resolve_provider_binary(ProviderKind::Agy)?;
+        let (flag, timeout) = match mode {
+            ServerRestartMode::Wait => ("--wait", self.restart_wait_timeout),
+            ServerRestartMode::Force => ("--force", self.restart_force_timeout),
+        };
+
+        let mut cmd = Command::new(binary);
+        cmd.args(["server", "restart", flag]);
+        scrub_sensitive_env(&mut cmd);
+
+        let output = run_command_with_timeout(&mut cmd, timeout)?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = first_non_empty(&stderr, &stdout);
+            return Err(AppError::Transient(format!(
+                "agy server restart {flag} exited with {}: {detail}",
+                output.status
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+/// Parses output of `agy server status` into a typed [`ServerStatus`].
+pub fn parse_server_status(stdout: &str, stderr: &str) -> ServerStatus {
+    let raw = first_non_empty(stdout, stderr);
+    if raw.is_empty() {
+        return ServerStatus::Unknown("empty output".to_owned());
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let status_line = lower
+        .lines()
+        .find(|line| line.trim_start().starts_with("status:"))
+        .map(str::trim);
+
+    let probe = status_line.unwrap_or(&lower);
+    if probe.contains("inactive") || probe.contains("stopped") || probe.contains("not running") {
+        return ServerStatus::Inactive;
+    }
+    if probe.contains("active") || probe.contains("running") {
+        let active_turns = parse_active_turns(&lower);
+        return ServerStatus::Active { active_turns };
+    }
+
+    ServerStatus::Unknown(raw.to_owned())
+}
+
+fn parse_active_turns(lower: &str) -> Option<usize> {
+    for line in lower.lines() {
+        if !line.contains("turn") {
+            continue;
+        }
+        let after_colon = line.split_once(':').map_or(line, |(_, rest)| rest);
+        if let Some(token) = after_colon
+            .split(|c: char| !c.is_ascii_digit())
+            .find(|s| !s.is_empty())
+            && let Ok(count) = token.parse::<usize>()
+        {
+            return Some(count);
+        }
+    }
+    None
+}
+
+fn first_non_empty<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
+    let p = primary.trim_start_matches('\u{FEFF}').trim();
+    if p.is_empty() {
+        fallback.trim_start_matches('\u{FEFF}').trim()
+    } else {
+        p
+    }
+}
+
+/// Returns known absolute installation fallback directories for `provider`.
+pub fn provider_fallback_dirs(provider: ProviderKind) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if matches!(provider, ProviderKind::Agy)
+            && let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        {
+            let base = PathBuf::from(local_app_data);
+            dirs.push(base.join("Programs").join("Antigravity").join("bin"));
+            dirs.push(base.join("Antigravity").join("bin"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            dirs.push(PathBuf::from(profile).join(".local").join("bin"));
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(app_data).join("npm"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(provider, ProviderKind::Agy) {
+            dirs.push(PathBuf::from(
+                "/Applications/Antigravity.app/Contents/Resources/app/bin",
+            ));
+        }
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join(".local").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = provider;
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join(".local").join("bin"));
+        }
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    dirs
+}
+
+/// Resolves the executable path for `provider` strictly from absolute `PATH`
+/// entries and absolute platform fallback directories.
+pub fn resolve_provider_binary(provider: ProviderKind) -> Result<PathBuf, AppError> {
+    let fallbacks = provider_fallback_dirs(provider);
+    resolve_binary_with_fallbacks(provider.as_str(), &fallbacks)
+}
+
+/// Validates a conversation/session identifier passed via `--conversation`.
+///
+/// Rejects empty/whitespace values, ASCII control characters, and values longer
+/// than [`MAX_CONVERSATION_ID_LEN`] bytes.
+pub fn validate_conversation_id(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::InvalidInput(
+            "conversation id must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "conversation id must not be empty or whitespace".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_CONVERSATION_ID_LEN {
+        return Err(AppError::InvalidInput(format!(
+            "conversation id exceeds maximum length of {MAX_CONVERSATION_ID_LEN} bytes"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds the provider-native CLI arguments to resume the latest or specified conversation.
+pub fn build_resume_command(
+    provider: ProviderKind,
+    conversation_id: Option<&str>,
+) -> Result<Vec<String>, AppError> {
+    let validated_id = match conversation_id {
+        Some(raw) => Some(validate_conversation_id(raw)?),
+        None => None,
+    };
+
+    let args = match (provider, validated_id) {
+        (ProviderKind::Agy, None) => vec!["-c".to_owned()],
+        (ProviderKind::Agy, Some(id)) => vec!["--conversation".to_owned(), id],
+        (ProviderKind::Claude, None) => vec!["--continue".to_owned()],
+        (ProviderKind::Claude, Some(id)) => vec!["--resume".to_owned(), id],
+        (ProviderKind::Codex, None) => vec!["resume".to_owned(), "--last".to_owned()],
+        (ProviderKind::Codex, Some(id)) => vec!["resume".to_owned(), id],
+    };
+
+    Ok(args)
+}
+
+/// Formats a shell-safe single-line command for sending to a live Orca terminal pane.
+///
+/// Rejects conversation IDs containing characters outside `[A-Za-z0-9._:@/-]`
+/// so sending the line to a shell cannot inject additional commands.
+pub fn format_provider_resume_shell_command(
+    provider: ProviderKind,
+    conversation_id: Option<&str>,
+) -> Result<String, AppError> {
+    let args = build_resume_command(provider, conversation_id)?;
+    if let Some(raw_id) = conversation_id {
+        let trimmed = raw_id.trim();
+        if !trimmed.bytes().all(is_shell_safe_id_byte) {
+            return Err(AppError::InvalidInput(format!(
+                "conversation id {trimmed:?} contains characters unsafe for shell reload (allowed: A-Z, a-z, 0-9, '.', '_', ':', '@', '/', '-')"
+            )));
+        }
+    }
+    Ok(format!("{} {}", provider.as_str(), args.join(" ")))
+}
+
+fn is_shell_safe_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'@' | b'/' | b'-')
+}
+
+/// Launches `provider`'s CLI binary with scrubbed environment and inherited stdio,
+/// propagating the child process exit code cleanly.
+pub fn launch_provider_command(
+    provider: ProviderKind,
+    args: &[String],
+) -> Result<ExitCode, AppError> {
+    let binary = resolve_provider_binary(provider)?;
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    scrub_sensitive_env(&mut cmd);
+
+    let status = cmd.status()?;
+    Ok(exit_status_to_exit_code(status))
+}
+
+fn exit_status_to_exit_code(status: ExitStatus) -> ExitCode {
+    if status.success() {
+        return ExitCode::SUCCESS;
+    }
+    match status.code().and_then(|code| u8::try_from(code).ok()) {
+        Some(byte) if byte != 0 => ExitCode::from(byte),
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// Outcome of an opt-in Orca pane reload operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OrcaReloadOutcome {
+    Reloaded {
+        handle: String,
+        resume_command: String,
+    },
+}
+
+/// Returns `true` only when `terminal` is a safe interactive target for automatic reload.
+///
+/// Strictly excludes:
+/// - Invalid handles and the caller's own terminal (`caller_handle`).
+/// - Orphaned, disconnected, non-writable, or non-interactive panes.
+/// - Any pane whose title, role, branch, workspace, or metadata indicates a
+///   worker, orchestrator, coordinator, subagent, dispatch, or ticket workspace.
+pub fn is_safe_interactive_target(terminal: &OrcaTerminal, caller_handle: Option<&str>) -> bool {
+    if validate_orca_terminal_handle(&terminal.handle).is_err() {
+        return false;
+    }
+    if caller_handle.is_some_and(|caller| !caller.is_empty() && caller == terminal.handle) {
+        return false;
+    }
+    if terminal.orphaned || terminal.connected == Some(false) || terminal.writable == Some(false) {
+        return false;
+    }
+    if let Some(verdict) = terminal.verdict.as_deref() {
+        let normalized = verdict.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && !ALLOWED_VERDICTS.contains(&normalized.as_str()) {
+            return false;
+        }
+    }
+    if terminal.title.trim().eq_ignore_ascii_case("setup") {
+        return false;
+    }
+    if let Some(role) = terminal.role.as_deref() {
+        let role_lower = role.trim().to_ascii_lowercase();
+        if NON_INTERACTIVE_ROLES
+            .iter()
+            .any(|label| role_lower.contains(label))
+        {
+            return false;
+        }
+    }
+
+    let metadata_text = terminal.metadata.as_ref().map(serde_json::Value::to_string);
+    let fields = [
+        Some(terminal.title.as_str()),
+        terminal.role.as_deref(),
+        terminal.branch.as_deref(),
+        terminal.workspace_path.as_deref(),
+        metadata_text.as_deref(),
+    ];
+
+    for value in fields.into_iter().flatten() {
+        let lower = value.to_ascii_lowercase();
+        if FORBIDDEN_ORCA_KEYWORDS
+            .iter()
+            .any(|keyword| lower.contains(keyword))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Selects a single unambiguous interactive Orca pane, preferring panes matching
+/// `current_workspace`.
+///
+/// When multiple safe panes remain, returns [`AppError::InvalidInput`] listing
+/// every candidate handle so the caller can pass `--orca-terminal <HANDLE>`.
+pub fn select_orca_target<'a>(
+    terminals: &'a [OrcaTerminal],
+    caller_handle: Option<&str>,
+    current_workspace: Option<&Path>,
+) -> Result<&'a OrcaTerminal, AppError> {
+    let safe_candidates: Vec<&'a OrcaTerminal> = terminals
+        .iter()
+        .filter(|term| is_safe_interactive_target(term, caller_handle))
+        .collect();
+
+    if safe_candidates.is_empty() {
+        return Err(AppError::NotFound(
+            "no safe interactive Orca terminal pane found; pass `--orca-terminal <HANDLE>` to target a pane explicitly".to_owned(),
+        ));
+    }
+
+    let preferred: Vec<&'a OrcaTerminal> = if let Some(workspace) = current_workspace {
+        let matches: Vec<&'a OrcaTerminal> = safe_candidates
+            .iter()
+            .copied()
+            .filter(|term| {
+                term.workspace_path
+                    .as_deref()
+                    .is_some_and(|path| workspace_matches(path, workspace))
+            })
+            .collect();
+        if matches.is_empty() {
+            safe_candidates
+        } else {
+            matches
+        }
+    } else {
+        safe_candidates
+    };
+
+    if let [single] = preferred.as_slice() {
+        return Ok(single);
+    }
+
+    let listing: Vec<String> = preferred
+        .iter()
+        .map(|term| {
+            let title = term.title.trim();
+            if title.is_empty() {
+                term.handle.clone()
+            } else {
+                format!("{} ({title})", term.handle)
+            }
+        })
+        .collect();
+
+    Err(AppError::InvalidInput(format!(
+        "multiple candidate Orca terminal panes found; re-run with `--orca-terminal <HANDLE>`: {}",
+        listing.join(", ")
+    )))
+}
+
+fn workspace_matches(terminal_path: &str, current_workspace: &Path) -> bool {
+    let term_norm = normalize_path_for_compare(terminal_path);
+    let curr_norm = normalize_path_for_compare(&current_workspace.to_string_lossy());
+    if term_norm.is_empty() || curr_norm.is_empty() {
+        return false;
+    }
+    term_norm == curr_norm
+        || curr_norm
+            .strip_prefix(&term_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || term_norm
+            .strip_prefix(&curr_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn normalize_path_for_compare(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Parameters controlling an opt-in Orca terminal reload.
+#[derive(Debug, Clone)]
+pub struct OrcaReloadOptions<'a> {
+    pub provider: ProviderKind,
+    pub conversation_id: Option<&'a str>,
+    pub explicit_handle: Option<&'a str>,
+    pub caller_handle: Option<&'a str>,
+    pub current_workspace: Option<&'a Path>,
+    pub delay: Duration,
+}
+
+/// Executes the opt-in Orca live pane reload sequence: `/exit` -> delay -> resume command.
+pub fn reload_orca_pane<O: OrcaClient>(
+    client: &O,
+    opts: &OrcaReloadOptions<'_>,
+) -> Result<OrcaReloadOutcome, AppError> {
+    let resume_command = format_provider_resume_shell_command(opts.provider, opts.conversation_id)?;
+
+    let target_handle = if let Some(raw_handle) = opts.explicit_handle {
+        validate_orca_terminal_handle(raw_handle)?.to_owned()
+    } else {
+        let terminals = client.list_terminals()?;
+        select_orca_target(&terminals, opts.caller_handle, opts.current_workspace)?
+            .handle
+            .clone()
+    };
+
+    client.send_command(&target_handle, "/exit")?;
+    if !opts.delay.is_zero() {
+        thread::sleep(opts.delay);
+    }
+    client.send_command(&target_handle, &resume_command)?;
+
+    Ok(OrcaReloadOutcome::Reloaded {
+        handle: target_handle,
+        resume_command,
+    })
+}
+
+/// User-requested live switching options bundled across all three modes.
+#[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "mirrors CLI flags (--no-reload-server, --force, --resume, --reload-orca)"
+)]
+pub struct LiveSwitchOptions {
+    pub no_reload_server: bool,
+    pub force_server_restart: bool,
+    pub resume: bool,
+    pub conversation_id: Option<String>,
+    pub reload_orca: bool,
+    pub orca_terminal: Option<String>,
+    pub caller_handle: Option<String>,
+    pub current_workspace: Option<PathBuf>,
+    pub orca_delay: Duration,
+}
+
+impl Default for LiveSwitchOptions {
+    fn default() -> Self {
+        Self {
+            no_reload_server: false,
+            force_server_restart: false,
+            resume: false,
+            conversation_id: None,
+            reload_orca: false,
+            orca_terminal: None,
+            caller_handle: None,
+            current_workspace: None,
+            orca_delay: DEFAULT_ORCA_RELOAD_DELAY,
+        }
+    }
+}
+
+impl LiveSwitchOptions {
+    /// Validates user-supplied options before mutating any credentials or calling subprocesses.
+    pub fn validate(&self) -> Result<(), AppError> {
+        if let Some(conv_id) = self.conversation_id.as_deref() {
+            let _ = validate_conversation_id(conv_id)?;
+            if self.reload_orca {
+                let trimmed = conv_id.trim();
+                if !trimmed.bytes().all(is_shell_safe_id_byte) {
+                    return Err(AppError::InvalidInput(format!(
+                        "conversation id {trimmed:?} contains characters unsafe for shell reload (allowed: A-Z, a-z, 0-9, '.', '_', ':', '@', '/', '-')"
+                    )));
+                }
+            }
+        }
+        if let Some(handle) = self.orca_terminal.as_deref() {
+            let _ = validate_orca_terminal_handle(handle)?;
+        }
+        Ok(())
+    }
+}
+
+/// Structured report emitted in CLI JSON output after live switching runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveSwitchReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_reload: Option<ServerReloadOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_reload: Option<OrcaReloadOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<Vec<String>>,
+}
+
+/// Coordinates Mode 1 (`agy server`), Mode 3 (opt-in Orca reload), and Mode 2 command
+/// preparation after a credential switch has already succeeded.
+///
+/// Server reload failures never fail the credential switch — they are recorded
+/// in [`LiveSwitchReport::server_reload`] as [`ServerReloadOutcome::Failed`].
+pub fn coordinate_live_switch<S: ServerReloader, O: OrcaClient>(
+    provider: ProviderKind,
+    opts: &LiveSwitchOptions,
+    server_reloader: &S,
+    orca_client: &O,
+) -> Result<LiveSwitchReport, AppError> {
+    opts.validate()?;
+
+    let server_reload = run_server_reload(provider, opts, server_reloader);
+
+    let orca_reload = if opts.reload_orca {
+        Some(reload_orca_pane(
+            orca_client,
+            &OrcaReloadOptions {
+                provider,
+                conversation_id: opts.conversation_id.as_deref(),
+                explicit_handle: opts.orca_terminal.as_deref(),
+                caller_handle: opts.caller_handle.as_deref(),
+                current_workspace: opts.current_workspace.as_deref(),
+                delay: opts.orca_delay,
+            },
+        )?)
+    } else {
+        None
+    };
+
+    let resume_command = if opts.resume {
+        Some(build_resume_command(
+            provider,
+            opts.conversation_id.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    Ok(LiveSwitchReport {
+        server_reload: Some(server_reload),
+        orca_reload,
+        resume_command,
+    })
+}
+
+/// Runs only Mode 1 (`agy server` status/restart), returning a non-failing outcome.
+pub fn run_server_reload<S: ServerReloader>(
+    provider: ProviderKind,
+    opts: &LiveSwitchOptions,
+    server_reloader: &S,
+) -> ServerReloadOutcome {
+    if provider != ProviderKind::Agy {
+        return ServerReloadOutcome::SkippedUnsupportedProvider;
+    }
+    if opts.no_reload_server {
+        return ServerReloadOutcome::SkippedDisabled;
+    }
+
+    match server_reloader.status() {
+        Ok(ServerStatus::Inactive) => ServerReloadOutcome::SkippedInactive,
+        Ok(ServerStatus::Active { .. }) => {
+            let mode = if opts.force_server_restart {
+                ServerRestartMode::Force
+            } else {
+                ServerRestartMode::Wait
+            };
+            match server_reloader.restart(mode) {
+                Ok(()) => ServerReloadOutcome::Reloaded {
+                    forced: opts.force_server_restart,
+                },
+                Err(err) => ServerReloadOutcome::Failed(err.to_string()),
+            }
+        }
+        Ok(ServerStatus::Unknown(detail)) => {
+            ServerReloadOutcome::Failed(format!("unrecognized agy server status: {detail}"))
+        }
+        Err(err) => ServerReloadOutcome::Failed(err.to_string()),
+    }
+}
