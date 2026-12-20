@@ -4,13 +4,23 @@ use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::cache::QuotaCache;
+use super::quota::QuotaFetcher;
 use super::scoring::{AccountCandidate, ScoreSummary, find_best_account, score_report};
-use super::{AccountId, AppError, GuardConfig, QuotaGroup, QuotaReport, ScoringConfig};
+use super::session::{
+    CredentialStore, DEFAULT_EXPIRING_SOON_SECS, capture_active_if_fresher, classify_token_health,
+};
+use super::vault::{AccountRecord, VaultStore};
+use super::{
+    AccountId, AppError, GuardConfig, ProviderKind, QuotaGroup, QuotaReport, ScoringConfig,
+};
+use crate::infra::crypto::KeyProvider;
 use crate::infra::fs as infra_fs;
 use crate::infra::notify::Notifier;
 use crate::infra::process as infra_process;
@@ -420,6 +430,258 @@ impl InspectSwapCoordinator {
             }),
         }
     }
+}
+
+/// Dependencies required by [`inspect_inactive_accounts`].
+pub struct InspectSwapDeps<'a, K: KeyProvider, C: CredentialStore, F: QuotaFetcher> {
+    pub coordinator: Arc<InspectSwapCoordinator>,
+    pub vault: Arc<VaultStore<K>>,
+    pub store: Arc<C>,
+    pub cache: Arc<QuotaCache>,
+    pub fetcher: &'a F,
+    pub provider: ProviderKind,
+    pub original_active: AccountId,
+    pub allow: AllowSwap,
+    pub switch_lock_path: PathBuf,
+}
+
+/// Summary returned after safely inspecting inactive accounts via swap-and-restore.
+#[derive(Debug, Default)]
+pub struct InspectSwapSummary {
+    pub reports: Vec<(AccountId, QuotaReport)>,
+    pub errors: Vec<(AccountId, String)>,
+    pub skipped_unhealthy: Vec<AccountId>,
+    pub blocked_pids: Option<Vec<u32>>,
+    pub busy_holder_pid: Option<u32>,
+    pub user_switched: bool,
+    pub recovered_stale_original: Option<AccountId>,
+}
+
+/// Safely inspects inactive accounts by temporarily swapping credentials under
+/// [`InspectSwapCoordinator`] + per-provider [`infra_fs::FileLock`], fetching live
+/// quota, caching results, and always restoring the original account unless the
+/// user explicitly switched accounts mid-inspection.
+///
+/// No lock is ever held across `.await`; all blocking disk/keyring I/O runs via
+/// `tokio::task::spawn_blocking`.
+pub async fn inspect_inactive_accounts<K, C, F>(
+    deps: InspectSwapDeps<'_, K, C, F>,
+    targets: &[AccountRecord],
+) -> Result<InspectSwapSummary, AppError>
+where
+    K: KeyProvider + 'static,
+    C: CredentialStore + 'static,
+    F: QuotaFetcher,
+{
+    let mut summary = InspectSwapSummary::default();
+    let original_active = deps.original_active.clone();
+
+    summary.recovered_stale_original = recover_and_capture(&deps).await?;
+
+    for acc in targets {
+        if acc.id == original_active {
+            continue;
+        }
+        let health = classify_token_health(&acc.envelope, Utc::now(), DEFAULT_EXPIRING_SOON_SECS);
+        if health.needs_reauth() {
+            summary.skipped_unhealthy.push(acc.id.clone());
+            continue;
+        }
+        if !inspect_single_account(&deps, acc, &mut summary).await? {
+            break;
+        }
+    }
+
+    Ok(summary)
+}
+
+async fn recover_and_capture<K, C, F>(
+    deps: &InspectSwapDeps<'_, K, C, F>,
+) -> Result<Option<AccountId>, AppError>
+where
+    K: KeyProvider + 'static,
+    C: CredentialStore + 'static,
+    F: QuotaFetcher,
+{
+    let provider = deps.provider;
+    let coord = Arc::clone(&deps.coordinator);
+    let vault = Arc::clone(&deps.vault);
+    let store = Arc::clone(&deps.store);
+    let lock_path = deps.switch_lock_path.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Option<AccountId>, AppError> {
+        let recovered = coord.recover_stale(Utc::now())?;
+        if let Some(ref orig_id) = recovered {
+            restore_account_locked(&vault, store.as_ref(), &lock_path, provider, orig_id)?;
+        }
+        let _lock = infra_fs::FileLock::acquire(&lock_path)?;
+        let _ = capture_active_if_fresher(&vault, store.as_ref(), provider, Utc::now())?;
+        Ok(recovered)
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("inspect setup task failed: {err}")))?
+}
+
+/// Inspects a single inactive account; returns `false` if iteration should stop.
+async fn inspect_single_account<K, C, F>(
+    deps: &InspectSwapDeps<'_, K, C, F>,
+    acc: &AccountRecord,
+    summary: &mut InspectSwapSummary,
+) -> Result<bool, AppError>
+where
+    K: KeyProvider + 'static,
+    C: CredentialStore + 'static,
+    F: QuotaFetcher,
+{
+    let provider = deps.provider;
+    let acquire_outcome = {
+        let coord = Arc::clone(&deps.coordinator);
+        let orig = deps.original_active.clone();
+        let target_id = acc.id.clone();
+        let allow = deps.allow;
+        tokio::task::spawn_blocking(move || coord.try_acquire(&orig, &target_id, allow, Utc::now()))
+            .await
+            .map_err(|err| AppError::Transient(format!("inspect acquire task failed: {err}")))??
+    };
+
+    let (marker, recovered_original) = match acquire_outcome {
+        SwapAcquireOutcome::Acquired {
+            marker,
+            recovered_original,
+        } => (marker, recovered_original),
+        SwapAcquireOutcome::BlockedByActiveProcess { pids } => {
+            summary.blocked_pids = Some(pids);
+            return Ok(false);
+        }
+        SwapAcquireOutcome::Busy { holder_pid } => {
+            summary.busy_holder_pid = Some(holder_pid);
+            return Ok(false);
+        }
+    };
+
+    // Temporarily activate target credential without emitting `active_switch.json`.
+    let swap_write = {
+        let store = Arc::clone(&deps.store);
+        let lock_path = deps.switch_lock_path.clone();
+        let target_id = acc.id.clone();
+        let target_env = acc.envelope.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let _lock = infra_fs::FileLock::acquire(&lock_path)?;
+            store.write_active(provider, &target_id, &target_env)
+        })
+        .await
+        .map_err(|err| AppError::Transient(format!("inspect write task failed: {err}")))?
+    };
+
+    if let Err(err) = swap_write {
+        let _ = release_and_restore(
+            deps,
+            marker.owner_pid,
+            recovered_original.as_ref(),
+            provider,
+        )
+        .await;
+        summary.errors.push((acc.id.clone(), err.to_string()));
+        return Ok(true);
+    }
+
+    let fetch_result = deps.fetcher.fetch_quota(&acc.id, Utc::now()).await;
+    let user_switched = release_and_restore(
+        deps,
+        marker.owner_pid,
+        recovered_original.as_ref(),
+        provider,
+    )
+    .await?;
+
+    match fetch_result {
+        Ok(report) => {
+            let cache = Arc::clone(&deps.cache);
+            let report_for_cache = report.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = cache.insert(report_for_cache, Utc::now()) {
+                    tracing::warn!(error = %err, "failed to cache inspected quota report");
+                }
+            })
+            .await;
+            summary.reports.push((acc.id.clone(), report));
+        }
+        Err(err) => {
+            summary.errors.push((acc.id.clone(), err.to_string()));
+        }
+    }
+
+    if user_switched {
+        summary.user_switched = true;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn release_and_restore<K, C, F>(
+    deps: &InspectSwapDeps<'_, K, C, F>,
+    owner_pid: u32,
+    recovered_original: Option<&AccountId>,
+    provider: ProviderKind,
+) -> Result<bool, AppError>
+where
+    K: KeyProvider + 'static,
+    C: CredentialStore + 'static,
+    F: QuotaFetcher,
+{
+    let coord = Arc::clone(&deps.coordinator);
+    let vault = Arc::clone(&deps.vault);
+    let store = Arc::clone(&deps.store);
+    let lock_path = deps.switch_lock_path.clone();
+    let fallback_orig = recovered_original.cloned();
+
+    tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+        match coord.release(owner_pid)? {
+            SwapReleaseOutcome::RestoreOriginal(orig_id) => {
+                if let Err(err) =
+                    restore_account_locked(&vault, store.as_ref(), &lock_path, provider, &orig_id)
+                {
+                    if let Some(ref fb_id) = fallback_orig
+                        && fb_id != &orig_id
+                    {
+                        restore_account_locked(
+                            &vault,
+                            store.as_ref(),
+                            &lock_path,
+                            provider,
+                            fb_id,
+                        )?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Ok(false)
+            }
+            SwapReleaseOutcome::SkipRestoreUserSwitched(_) => Ok(true),
+            SwapReleaseOutcome::NotOwner | SwapReleaseOutcome::NoMarker => Ok(false),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("inspect restore task failed: {err}")))?
+}
+
+fn restore_account_locked<K: KeyProvider, C: CredentialStore>(
+    vault: &VaultStore<K>,
+    store: &C,
+    lock_path: &Path,
+    provider: ProviderKind,
+    account_id: &AccountId,
+) -> Result<(), AppError> {
+    let _lock = infra_fs::FileLock::acquire(lock_path)?;
+    let Some(record) = vault.find(provider, account_id)? else {
+        tracing::warn!(
+            account = %account_id,
+            provider = %provider,
+            "cannot restore account after inspect-swap: record not found in vault"
+        );
+        return Ok(());
+    };
+    store.write_active(provider, &record.id, &record.envelope)
 }
 
 /// Validated runtime configuration for [`run_watch_loop`].

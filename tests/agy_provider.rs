@@ -519,3 +519,72 @@ fn escape_html_escapes_all_special_chars() {
         "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
     );
 }
+
+#[test]
+fn ide_sqlite_handles_blob_values_rejects_bad_types_and_redacts_json_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("blob_state.vscdb");
+
+    let key_str =
+        r#"secret://{"extensionId":"google.antigravity","key":"ag.account.blob@example.com"}"#;
+    let blob_val = json!({ "data": [1, 2, 3, 4] }).to_string();
+    let null_key =
+        r#"secret://{"extensionId":"google.antigravity","key":"ag.account.null@example.com"}"#;
+
+    let conn = Connection::open(&db_path).expect("create db");
+    conn.execute(
+        "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)",
+        [],
+    )
+    .expect("create table");
+    conn.execute(
+        "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+        rusqlite::params![key_str, blob_val.as_bytes()],
+    )
+    .expect("insert blob row");
+    conn.execute(
+        "INSERT INTO ItemTable (key, value) VALUES (?1, NULL)",
+        rusqlite::params![null_key],
+    )
+    .expect("insert null row");
+    drop(conn);
+
+    let rows = read_encrypted_ide_items_sync(&db_path).expect("read blob rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].email.as_str(), "blob@example.com");
+    assert_eq!(rows[0].encrypted_blob, vec![1, 2, 3, 4]);
+
+    // Non-text/non-blob SQLite value must NOT be silently swallowed.
+    let bad_db_path = dir.path().join("bad_type.vscdb");
+    let bad_conn = Connection::open(&bad_db_path).expect("create bad db");
+    bad_conn
+        .execute(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value ANY)",
+            [],
+        )
+        .expect("create bad table");
+    bad_conn
+        .execute(
+            "INSERT INTO ItemTable (key, value) VALUES (?1, 12345)",
+            rusqlite::params![key_str],
+        )
+        .expect("insert int row");
+    drop(bad_conn);
+    assert!(read_encrypted_ide_items_sync(&bad_db_path).is_err());
+
+    // Malformed IDE secret JSON must report line/column only without echoing secrets.
+    let secret_payload = br#"{"access_token":"SUPER_SECRET_IDE_TOK","broken"#;
+    let err = parse_ide_secret_payload(secret_payload).expect_err("must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains("SUPER_SECRET_IDE_TOK"));
+    assert!(msg.contains("line"));
+    assert!(msg.contains("column"));
+}
+
+#[test]
+fn constant_time_eq_handles_equal_and_unequal_strings() {
+    use agy_switch::providers::agy::constant_time_eq;
+    assert!(constant_time_eq("abc-123", "abc-123"));
+    assert!(!constant_time_eq("abc-123", "abc-124"));
+    assert!(!constant_time_eq("abc-123", "abc-1234"));
+}

@@ -425,3 +425,30 @@ fn is_update_available_for_compares_against_running_version() {
     assert!(!cached.is_update_available_for("3.5.0"));
     assert!(!cached.is_update_available_for("not-a-semver"));
 }
+
+#[test]
+fn passive_hint_suppressed_when_cached_latest_matches_running_version() {
+    let dir = TempDir::new().unwrap();
+    let cache = UpdateCache::with_default_ttl(dir.path().join("update_check.json"));
+    cache
+        .write(&UpdateCheckResult {
+            current_version: "2.0.0".to_owned(),
+            latest_version: env!("CARGO_PKG_VERSION").to_owned(),
+            update_available: true,
+            source: UpdateSource::Npm,
+            release_url: None,
+            install_method: InstallMethod::Npm,
+            upgrade_hint: NPM_UPGRADE_COMMAND.to_owned(),
+            checked_at: Utc::now(),
+        })
+        .unwrap();
+
+    let out = cli_cmd(dir.path())
+        .args(["config", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(!String::from_utf8(out.stdout).unwrap().contains("hint:"));
+    assert!(!String::from_utf8(out.stderr).unwrap().contains("hint:"));
+}

@@ -5,6 +5,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use agy_switch::core::session::SwitchSource;
 use agy_switch::core::{
     AccountId, AccountRecord, AccountSource, ActiveCredential, AppError, CredentialEnvelope,
     CredentialStore, ProviderKind, RefreshError, SessionManager, SwitchEvent, SwitchOptions,
@@ -227,12 +228,18 @@ fn switch_a_to_b_to_a_preserves_rotated_refresh_token_and_extra_fields() {
     assert_eq!(active_b.account_id.as_ref(), Some(&id_b));
     assert_eq!(active_b.envelope.extra.get("custom_b"), Some(&json!(42)));
 
-    // Verify active_switch.json schema.
+    // Verify active_switch.json schema (numeric Unix epoch timestamp + trigger source).
     let event_raw = fs::read_to_string(&event_path).expect("read active_switch.json");
     let event: SwitchEvent = serde_json::from_str(&event_raw).expect("parse SwitchEvent");
     assert_eq!(event.email, id_b);
     assert_eq!(event.provider, ProviderKind::Agy);
-    assert_eq!(event.source, AccountSource::Ide);
+    assert_eq!(event.source, SwitchSource::Cli);
+    assert_eq!(event.timestamp, now.timestamp());
+    assert_eq!(event.timestamp_rfc3339, Some(now));
+
+    let event_json: Value = serde_json::from_str(&event_raw).expect("parse raw json");
+    assert!(event_json["timestamp"].is_i64());
+    assert_eq!(event_json["source"], json!("cli"));
 
     // Switch B -> A: must restore rt_new and cli_feature_flag (NOT rt_old).
     mgr.switch_to(ProviderKind::Agy, &id_a, now, SwitchOptions::default())
@@ -255,6 +262,51 @@ fn switch_a_to_b_to_a_preserves_rotated_refresh_token_and_extra_fields() {
         active_a.envelope.extra.get("auth_method"),
         Some(&json!("consumer"))
     );
+}
+
+#[test]
+fn switch_event_matches_agy_ide_switch_extension_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.json"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let id = AccountId::parse("ext@example.com").unwrap();
+    vault
+        .upsert(make_record(
+            "ext@example.com",
+            ProviderKind::Agy,
+            AccountSource::Ide,
+            make_envelope("at_ext", "rt_ext", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    let refresher = MockRefresher::new();
+    let event_path = dir.path().join("active_switch.json");
+    let mgr = SessionManager::new(&vault, &store, &refresher, event_path.clone());
+
+    mgr.switch_to(
+        ProviderKind::Agy,
+        &id,
+        now,
+        SwitchOptions {
+            source: SwitchSource::Ide,
+            ..SwitchOptions::default()
+        },
+    )
+    .expect("ide switch succeeds");
+
+    let raw = fs::read_to_string(&event_path).expect("read active_switch.json");
+    let json_val: Value = serde_json::from_str(&raw).expect("parse json");
+    assert_eq!(json_val["email"], json!("ext@example.com"));
+    assert_eq!(json_val["source"], json!("ide"));
+    assert_eq!(json_val["timestamp"], json!(now.timestamp()));
+    assert!(json_val["timestamp"].is_number());
+    assert!(json_val["timestamp_rfc3339"].is_string());
+    assert_eq!(json_val["provider"], json!("agy"));
 }
 
 #[test]

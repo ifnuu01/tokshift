@@ -460,3 +460,145 @@ fn ascii_no_color_mode_and_banner_expiry_work() {
     app.tick(start + BANNER_DURATION);
     assert!(app.banner.is_none());
 }
+
+#[test]
+fn filter_submit_preserves_exact_highlighted_account_index() {
+    let accounts = vec![
+        make_account(
+            "alpha@example.com",
+            true,
+            TokenHealth::Unknown,
+            vec![],
+            false,
+        ),
+        make_account(
+            "beta@example.com",
+            false,
+            TokenHealth::Unknown,
+            vec![],
+            false,
+        ),
+        make_account(
+            "gamma@example.com",
+            false,
+            TokenHealth::Unknown,
+            vec![],
+            false,
+        ),
+    ];
+    let mut app = App::new(
+        accounts,
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+
+    app.handle_action(Action::OpenFilter);
+    app.handle_action(Action::FilterChar('g'));
+    app.handle_action(Action::FilterChar('a'));
+    assert_eq!(app.filtered_indices(), vec![2]);
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("gamma@example.com")
+    );
+
+    app.handle_action(Action::FilterSubmit);
+    assert_eq!(app.mode, InputMode::Normal);
+    assert_eq!(app.list_state.selected(), Some(2));
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("gamma@example.com")
+    );
+}
+
+#[test]
+fn action_error_clears_refreshing_and_state_reloaded_updates_health_and_pids() {
+    let accounts = vec![
+        make_account(
+            "alice@example.com",
+            true,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+        make_account(
+            "bob@example.com",
+            false,
+            TokenHealth::Unknown,
+            vec![],
+            false,
+        ),
+    ];
+    let mut app = App::new(
+        accounts,
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+
+    // Move selection to bob, then start active refresh on alice.
+    app.handle_action(Action::Down);
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("bob@example.com")
+    );
+    app.handle_action(Action::RefreshActive);
+    assert!(app.accounts[0].is_refreshing);
+
+    // ActionError must clear is_refreshing so the spinner never sticks.
+    app.apply_event(BgEvent::ActionError {
+        account_id: Some(AccountId::parse("alice@example.com").unwrap()),
+        error: "refresh timed out".to_owned(),
+    });
+    assert!(!app.accounts[0].is_refreshing);
+    assert_eq!(app.last_error.as_deref(), Some("refresh timed out"));
+
+    // Global refresh sets all refreshing; ActionError(None) clears all.
+    app.handle_action(Action::RefreshAll);
+    assert!(app.accounts.iter().all(|a| a.is_refreshing));
+    app.apply_event(BgEvent::ActionError {
+        account_id: None,
+        error: "unsupported provider".to_owned(),
+    });
+    assert!(app.accounts.iter().all(|a| !a.is_refreshing));
+
+    // StateReloaded updates token_health & running_agy_pids while keeping bob selected.
+    let updated_views = vec![
+        make_account(
+            "alice@example.com",
+            true,
+            TokenHealth::ExpiringSoon {
+                remaining_secs: 120,
+            },
+            vec![],
+            false,
+        ),
+        make_account(
+            "bob@example.com",
+            false,
+            TokenHealth::Healthy {
+                remaining_secs: 7200,
+            },
+            vec![],
+            false,
+        ),
+    ];
+    app.apply_event(BgEvent::StateReloaded {
+        accounts: updated_views,
+        running_agy_pids: vec![4242],
+        message: Some((BannerSeverity::Success, "Reloaded.".to_owned())),
+    });
+    assert_eq!(app.running_agy_pids, vec![4242]);
+    assert_eq!(
+        app.accounts[0].token_health,
+        TokenHealth::ExpiringSoon {
+            remaining_secs: 120
+        }
+    );
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("bob@example.com")
+    );
+}

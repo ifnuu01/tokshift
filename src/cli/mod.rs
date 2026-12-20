@@ -9,16 +9,19 @@ mod tui_bridge;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
-use crate::core::{AppError, ProviderKind};
-use crate::infra::crypto::{KeyProvider, KeyringKeyProvider, MASTER_KEY_LEN, MasterKey};
+use crate::core::session::SwitchSource;
+use crate::core::{AppError, ProviderKind, VaultData, VaultStore};
+use crate::infra::crypto::{self, KeyProvider, KeyringKeyProvider, MASTER_KEY_LEN, MasterKey};
+use crate::infra::fs as infra_fs;
 
 /// Environment variable overriding the vault file path.
 pub const ENV_VAULT_PATH: &str = "AGY_SWITCH_VAULT_PATH";
@@ -152,6 +155,26 @@ pub enum BrowserChoice {
     None,
 }
 
+/// Trigger source argument passed to `agy-switch switch --source`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SwitchSourceArg {
+    /// Initiated by the CLI or terminal user (default).
+    #[default]
+    Cli,
+    /// Initiated by the Antigravity IDE extension.
+    Ide,
+}
+
+impl SwitchSourceArg {
+    /// Converts the CLI argument into the core [`SwitchSource`].
+    pub fn to_core(self) -> SwitchSource {
+        match self {
+            Self::Cli => SwitchSource::Cli,
+            Self::Ide => SwitchSource::Ide,
+        }
+    }
+}
+
 /// Top-level CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -160,6 +183,9 @@ pub enum Command {
     Switch {
         /// Account index (1-based, as shown in `status`) or email address.
         target: String,
+        /// Trigger source written to `active_switch.json` (`cli` or `ide`).
+        #[arg(long, value_enum, default_value_t = SwitchSourceArg::Cli)]
+        source: SwitchSourceArg,
     },
 
     /// Switch to the highest-scoring healthy account based on live/cached quota.
@@ -184,9 +210,12 @@ pub enum Command {
 
     /// Add or re-authenticate an account via OAuth browser flow or manual token.
     Add {
-        /// Import a refresh token manually instead of launching OAuth.
-        #[arg(long)]
+        /// Import a refresh token manually instead of launching OAuth (prefer `--token-stdin`).
+        #[arg(long, conflicts_with = "token_stdin")]
         token: Option<String>,
+        /// Read the manual refresh token or API key from stdin (or hidden terminal prompt).
+        #[arg(long, conflicts_with = "token")]
+        token_stdin: bool,
         /// Browser behavior for interactive OAuth login.
         #[arg(long, value_enum, default_value_t = BrowserChoice::Default)]
         browser: BrowserChoice,
@@ -264,10 +293,21 @@ pub enum ConfigCommand {
     Path,
 }
 
+/// Optional explicit environment path overrides used by [`RuntimePaths::resolve_from`].
+#[derive(Debug, Default, Clone)]
+pub struct PathOverrides {
+    pub vault: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub cache: Option<PathBuf>,
+    pub event: Option<PathBuf>,
+    pub update_cache: Option<PathBuf>,
+}
+
 /// Resolved filesystem paths with environment variable overrides for isolated testing.
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
     pub vault: PathBuf,
+    pub legacy_vault: Option<PathBuf>,
     pub config: PathBuf,
     pub cache: PathBuf,
     pub event: PathBuf,
@@ -284,24 +324,174 @@ impl RuntimePaths {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         let home_dir = dirs::home_dir().unwrap_or_else(|| data_dir.clone());
+        let overrides = PathOverrides {
+            vault: env_path(ENV_VAULT_PATH),
+            config: env_path(ENV_CONFIG_PATH),
+            cache: env_path(ENV_CACHE_PATH),
+            event: env_path(ENV_EVENT_PATH),
+            update_cache: env_path(ENV_UPDATE_CACHE_PATH),
+        };
+        Self::resolve_from(&data_dir, &config_dir, &home_dir, overrides)
+    }
+
+    /// Pure path resolver supporting isolated directory tests and legacy v2.1 auto-discovery.
+    pub fn resolve_from(
+        data_dir: &Path,
+        config_dir: &Path,
+        home_dir: &Path,
+        overrides: PathOverrides,
+    ) -> Self {
+        let default_v3_vault = data_dir.join("agy-switch").join("vault.v3.enc");
+        let legacy_v2_vault = home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("accounts.json");
+
+        let (vault, legacy_vault) = if let Some(explicit) = overrides.vault {
+            (explicit, None)
+        } else {
+            let discovered = (!default_v3_vault.exists() && legacy_v2_vault.is_file())
+                .then_some(legacy_v2_vault);
+            (default_v3_vault, discovered)
+        };
 
         Self {
-            vault: env_path(ENV_VAULT_PATH)
-                .unwrap_or_else(|| data_dir.join("agy-switch").join("vault.v3.enc")),
-            config: env_path(ENV_CONFIG_PATH)
+            vault,
+            legacy_vault,
+            config: overrides
+                .config
                 .unwrap_or_else(|| config_dir.join("agy-switch").join("config.toml")),
-            cache: env_path(ENV_CACHE_PATH).unwrap_or_else(|| {
+            cache: overrides.cache.unwrap_or_else(|| {
                 home_dir
                     .join(".gemini")
                     .join("antigravity-cli")
                     .join("quota_cache.json")
             }),
-            event: env_path(ENV_EVENT_PATH)
+            event: overrides
+                .event
                 .unwrap_or_else(|| home_dir.join(".agy-switch").join("active_switch.json")),
-            update_cache: env_path(ENV_UPDATE_CACHE_PATH)
+            update_cache: overrides
+                .update_cache
                 .unwrap_or_else(|| data_dir.join("agy-switch").join("update_check.json")),
         }
     }
+
+    /// Returns the path to the crash-recoverable `inspect_swap.json` marker file.
+    pub fn inspect_swap_path(&self) -> PathBuf {
+        self.vault_parent_dir().join("inspect_swap.json")
+    }
+
+    /// Returns the per-provider advisory lock file path serializing credential switches.
+    pub fn provider_switch_lock_path(&self, provider: ProviderKind) -> PathBuf {
+        self.vault_parent_dir()
+            .join(format!("switch-{}.lock", provider.as_str()))
+    }
+
+    /// Auto-migrates a discovered legacy v2.1 vault into `self.vault` when the default
+    /// v3 vault does not yet exist. Safe and idempotent under the vault sidecar lock.
+    pub fn migrate_legacy_vault_if_needed<K: KeyProvider>(
+        &self,
+        key_provider: &K,
+    ) -> Result<bool, AppError> {
+        const MAX_LEGACY_VAULT_BYTES: u64 = 16 * 1024 * 1024;
+        let Some(legacy_path) = &self.legacy_vault else {
+            return Ok(false);
+        };
+
+        let lock_path = infra_fs::sidecar_lock_path(&self.vault);
+        let _lock = infra_fs::FileLock::acquire(&lock_path)?;
+
+        if self.vault.exists() || !legacy_path.is_file() {
+            return Ok(false);
+        }
+
+        let raw = infra_fs::read_bounded(legacy_path, MAX_LEGACY_VAULT_BYTES)?;
+        let key = key_provider.get_or_create_key()?;
+
+        let migrated_data: VaultData = match crypto::detect_vault_format(&raw)? {
+            crypto::DetectedVaultFormat::V1Plaintext(_) => {
+                let enc_backup = append_suffix(&self.vault, ".v1-backup.enc");
+                let backup_env = crypto::encrypt(&key, &raw)?;
+                let backup_bytes = serde_json::to_vec_pretty(&backup_env)?;
+                infra_fs::write_atomic(&enc_backup, &backup_bytes)?;
+                decode_legacy_via_temp_store(legacy_path, &raw, key_provider)?
+            }
+            crypto::DetectedVaultFormat::V2Dpapi { .. } => {
+                let v2_backup = append_suffix(&self.vault, ".v2.bak");
+                infra_fs::write_atomic(&v2_backup, &raw)?;
+                decode_legacy_via_temp_store(legacy_path, &raw, key_provider)?
+            }
+            crypto::DetectedVaultFormat::V3(envelope) => {
+                let plaintext = Zeroizing::new(crypto::decrypt(&key, &envelope)?);
+                serde_json::from_slice(&plaintext).map_err(|err| {
+                    AppError::VaultCorrupt(format!(
+                        "invalid migrated v3 vault payload (line {}, column {})",
+                        err.line(),
+                        err.column()
+                    ))
+                })?
+            }
+        };
+
+        let plaintext = Zeroizing::new(serde_json::to_vec(&migrated_data)?);
+        let envelope = crypto::encrypt(&key, &plaintext)?;
+        let encoded = serde_json::to_vec_pretty(&envelope)?;
+        infra_fs::write_atomic(&self.vault, &encoded)?;
+
+        tracing::info!(
+            legacy_path = %legacy_path.display(),
+            vault_path = %self.vault.display(),
+            "auto-migrated legacy v2.1 vault into encrypted v3 vault"
+        );
+        Ok(true)
+    }
+
+    fn vault_parent_dir(&self) -> &Path {
+        self.vault
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn decode_legacy_via_temp_store<K: KeyProvider>(
+    legacy_path: &Path,
+    raw: &[u8],
+    key_provider: &K,
+) -> Result<VaultData, AppError> {
+    use aes_gcm::aead::{OsRng, rand_core::RngCore};
+
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(append_suffix(&self.0, ".v1-backup.enc"));
+            let _ = std::fs::remove_file(append_suffix(&self.0, ".v2.bak"));
+            let _ = std::fs::remove_file(infra_fs::sidecar_lock_path(&self.0));
+        }
+    }
+
+    let key = key_provider.get_or_create_key()?;
+    let mut nonce = [0_u8; 8];
+    OsRng.fill_bytes(&mut nonce);
+    let parent = legacy_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_vault = parent.join(format!(".agy-migrate-{}.json", hex::encode(nonce)));
+    let _cleanup = TempCleanup(tmp_vault.clone());
+    infra_fs::write_atomic(&tmp_vault, raw)?;
+    let store = VaultStore::new(
+        tmp_vault,
+        crate::infra::crypto::InMemoryKeyProvider::new(key),
+    );
+    store.load()
 }
 
 fn env_path(var_name: &str) -> Option<PathBuf> {
@@ -325,17 +515,31 @@ impl RuntimeKeyProvider {
             return Ok(Self::Keyring(KeyringKeyProvider::default()));
         };
 
-        let text = raw.to_string_lossy();
-        let bytes = hex::decode(text.trim())
-            .map_err(|err| AppError::InvalidInput(format!("invalid {ENV_KEY_HEX}: {err}")))?;
-        let key_bytes: [u8; MASTER_KEY_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
-            AppError::InvalidInput(format!(
-                "{ENV_KEY_HEX} must decode to {MASTER_KEY_LEN} bytes, got {}",
-                v.len()
-            ))
-        })?;
-        Ok(Self::EnvHex(MasterKey::from_bytes(key_bytes)))
+        #[cfg(not(debug_assertions))]
+        eprintln!(
+            "warning: {ENV_KEY_HEX} is active; environment master key override is intended for isolated testing only"
+        );
+
+        let text = Zeroizing::new(raw.to_string_lossy().into_owned());
+        Ok(Self::EnvHex(decode_key_hex(&text)?))
     }
+}
+
+/// Decodes a 32-byte hex-encoded master key, zeroizing temporary decode buffers.
+pub fn decode_key_hex(raw: &str) -> Result<MasterKey, AppError> {
+    let decoded = Zeroizing::new(
+        hex::decode(raw.trim())
+            .map_err(|err| AppError::InvalidInput(format!("invalid {ENV_KEY_HEX}: {err}")))?,
+    );
+    if decoded.len() != MASTER_KEY_LEN {
+        return Err(AppError::InvalidInput(format!(
+            "{ENV_KEY_HEX} must decode to {MASTER_KEY_LEN} bytes, got {}",
+            decoded.len()
+        )));
+    }
+    let mut key_bytes = Zeroizing::new([0_u8; MASTER_KEY_LEN]);
+    key_bytes.copy_from_slice(&decoded);
+    Ok(MasterKey::from_bytes(*key_bytes))
 }
 
 impl KeyProvider for RuntimeKeyProvider {
@@ -568,5 +772,82 @@ mod tests {
         assert!(parse_duration_str("5x").is_err());
         assert!(parse_duration_str("10").is_ok());
         assert!(parse_duration_str("").is_err());
+    }
+
+    #[test]
+    fn runtime_paths_auto_discovers_and_migrates_legacy_v2_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("local");
+        let config_dir = dir.path().join("config");
+        let home_dir = dir.path().join("home");
+
+        let legacy_path = home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("accounts.json");
+        std::fs::create_dir_all(legacy_path.parent().expect("parent")).expect("mkdir legacy");
+        std::fs::write(
+            &legacy_path,
+            br#"{"accounts":[{"email":"Legacy@Example.com","refresh_token":"rt_leg","source":"cli"}]}"#,
+        )
+        .expect("write legacy");
+
+        // Explicit env override ignores legacy vault.
+        let explicit_vault = dir.path().join("explicit.enc");
+        let overridden = RuntimePaths::resolve_from(
+            &data_dir,
+            &config_dir,
+            &home_dir,
+            PathOverrides {
+                vault: Some(explicit_vault.clone()),
+                ..PathOverrides::default()
+            },
+        );
+        assert_eq!(overridden.vault, explicit_vault);
+        assert_eq!(overridden.legacy_vault, None);
+
+        // Absent v3 default + present legacy file discovers legacy path.
+        let resolved =
+            RuntimePaths::resolve_from(&data_dir, &config_dir, &home_dir, PathOverrides::default());
+        assert_eq!(
+            resolved.vault,
+            data_dir.join("agy-switch").join("vault.v3.enc")
+        );
+        assert_eq!(
+            resolved.legacy_vault.as_deref(),
+            Some(legacy_path.as_path())
+        );
+
+        // Auto-migration creates encrypted v3 vault and is idempotent on re-run.
+        let key_provider = crate::infra::crypto::InMemoryKeyProvider::new(MasterKey::generate());
+        assert!(
+            resolved
+                .migrate_legacy_vault_if_needed(&key_provider)
+                .expect("migrate")
+        );
+        assert!(resolved.vault.is_file());
+        assert!(
+            !resolved
+                .migrate_legacy_vault_if_needed(&key_provider)
+                .expect("idempotent second migrate")
+        );
+
+        let store = VaultStore::new(resolved.vault.clone(), key_provider);
+        let accounts = store.list(ProviderKind::Agy).expect("list migrated");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id.as_str(), "legacy@example.com");
+
+        // Once default v3 exists, resolve_from does not mark legacy_vault.
+        let after =
+            RuntimePaths::resolve_from(&data_dir, &config_dir, &home_dir, PathOverrides::default());
+        assert_eq!(after.legacy_vault, None);
+    }
+
+    #[test]
+    fn decode_key_hex_validates_exact_length() {
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(decode_key_hex(valid_hex).is_ok());
+        assert!(decode_key_hex("abcd").is_err());
+        assert!(decode_key_hex("not-hex!").is_err());
     }
 }
