@@ -20,8 +20,8 @@
 | 26 | `TKT-845-26-claude-code-provider` | Claude Code Provider (`claude`) Multi-Account Switcher | Phase 2 | P2 | 20, 23, 24 | `ticket-26-claude-provider` | DONE |
 | 27 | `TKT-912-27-openai-codex-provider` | OpenAI Codex Provider (`codex`) Multi-Account Switcher | Phase 2 | P2 | 20, 23, 24 | `ticket-27-codex-provider` | DONE |
 | 28 | `TKT-963-28-update-check-command` | `agy-switch update` Command & Cached 24h Release Notifier | Phase 3 | P1 | 25 | `ticket-28-update-check` | DONE |
-| 29 | `TKT-418-29-p0-runtime-keyring-provider-fixes` | P0 Runtime, Windows Keyring, Nested AGY Format & Provider Fixes | Audit Fix | P0 | 28 | `ticket-29-p0-runtime-fixes` | TODO |
-| 31 | `TKT-634-31-security-hardening-audit-remediation` | Security Hardening & Audit Remediation (HTTP, Vault, DPAPI, CI, npm) | Audit Fix | P0 | 28 | `ticket-31-security-hardening` | TODO |
+| 29 | `TKT-418-29-p0-runtime-keyring-provider-fixes` | P0 Runtime, Windows Keyring, Nested AGY Format & Provider Fixes | Audit Fix | P0 | 28 | `ticket-29-p0-runtime-fixes` | DONE |
+| 31 | `TKT-634-31-security-hardening-audit-remediation` | Security Hardening & Audit Remediation (HTTP, Vault, DPAPI, CI, npm) | Audit Fix | P0 | 28 | `ticket-31-security-hardening` | DONE |
 | 30 | `TKT-529-30-p1-core-ide-sync-tui-reliability` | P1/P2 Core, IDE Sync, Subprocess Safety & TUI Reliability | Audit Fix | P1 | 29, 31 | `ticket-30-p1-core-ide-tui` | TODO |
 | 32 | `TKT-745-32-live-conversation-switching` | Live Conversation Switching (`agy server`, `--resume`, Orca Reload) | Feature | P1 | 29, 31 | `ticket-32-live-conversation-switch` | TODO |
 
