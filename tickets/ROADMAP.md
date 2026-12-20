@@ -10,15 +10,20 @@
 
 | # | Ticket Folder | Title | Phase | Priority | Depends On | Branch / Worktree | Status |
 | :- | :--- | :--- | :---: | :---: | :--- | :--- | :---: |
-| 19 | `TKT-104-19-rust-workspace-core-foundation` | Rust Project Scaffold, Lints & Core Domain Types | MVP | P0 | — | `ticket-19-rust-foundation` | TODO |
-| 20 | `TKT-219-20-cross-platform-vault-and-anti-logout-session` | Cross-Platform AES-GCM Vault & Anti-Logout Session Manager | MVP | P0 | 19 | `ticket-20-vault-anti-logout` | TODO |
-| 21 | `TKT-337-21-agy-provider-oauth-and-ide-sync` | Antigravity Provider, PKCE OAuth & Bundled SQLite IDE Sync | MVP | P0 | 19, 20 | `ticket-21-agy-provider` | TODO |
-| 22 | `TKT-452-22-dynamic-quota-engine-scoring-and-guard` | Dynamic Quota Engine, Adaptive Scoring, Guard & Watcher | MVP | P1 | 19, 20, 21 | `ticket-22-dynamic-quota-guard` | TODO |
-| 23 | `TKT-568-23-cli-commands-and-json-contract` | `clap` CLI Subcommands, Exit Codes & Backward-Compatible JSON | MVP | P1 | 20, 21, 22 | `ticket-23-cli-json-contract` | TODO |
-| 24 | `TKT-684-24-ratatui-tui-ux-redesign` | `ratatui` Cross-Platform TUI Redesign & Session-Safe Refresh | MVP | P1 | 20, 21, 22 | `ticket-24-ratatui-tui` | TODO |
-| 25 | `TKT-791-25-npm-cross-platform-packaging-and-ci` | `npm` Optional-Deps Packaging, GitHub Actions CI & Docs | MVP | P1 | 23, 24 | `ticket-25-npm-packaging-ci` | TODO |
-| 26 | `TKT-845-26-claude-code-provider` | Claude Code Provider (`claude`) Multi-Account Switcher | Phase 2 | P2 | 20, 23, 24 | *(backlog)* | TODO |
-| 27 | `TKT-912-27-openai-codex-provider` | OpenAI Codex Provider (`codex`) Multi-Account Switcher | Phase 2 | P2 | 20, 23, 24 | *(backlog)* | TODO |
+| 19 | `TKT-104-19-rust-workspace-core-foundation` | Rust Project Scaffold, Lints & Core Domain Types | MVP | P0 | — | `ticket-19-rust-foundation` | DONE |
+| 20 | `TKT-219-20-cross-platform-vault-and-anti-logout-session` | Cross-Platform AES-GCM Vault & Anti-Logout Session Manager | MVP | P0 | 19 | `ticket-20-vault-anti-logout` | DONE |
+| 21 | `TKT-337-21-agy-provider-oauth-and-ide-sync` | Antigravity Provider, PKCE OAuth & Bundled SQLite IDE Sync | MVP | P0 | 19, 20 | `ticket-21-agy-provider` | DONE |
+| 22 | `TKT-452-22-dynamic-quota-engine-scoring-and-guard` | Dynamic Quota Engine, Adaptive Scoring, Guard & Watcher | MVP | P1 | 19, 20, 21 | `ticket-22-dynamic-quota-guard` | DONE |
+| 23 | `TKT-568-23-cli-commands-and-json-contract` | `clap` CLI Subcommands, Exit Codes & Backward-Compatible JSON | MVP | P1 | 20, 21, 22 | `ticket-23-cli-json-contract` | DONE |
+| 24 | `TKT-684-24-ratatui-tui-ux-redesign` | `ratatui` Cross-Platform TUI Redesign & Session-Safe Refresh | MVP | P1 | 20, 21, 22 | `ticket-24-ratatui-tui` | DONE |
+| 25 | `TKT-791-25-npm-cross-platform-packaging-and-ci` | `npm` Optional-Deps Packaging, GitHub Actions CI & Docs | MVP | P1 | 23, 24 | `ticket-25-npm-packaging-ci` | DONE |
+| 26 | `TKT-845-26-claude-code-provider` | Claude Code Provider (`claude`) Multi-Account Switcher | Phase 2 | P2 | 20, 23, 24 | `ticket-26-claude-provider` | DONE |
+| 27 | `TKT-912-27-openai-codex-provider` | OpenAI Codex Provider (`codex`) Multi-Account Switcher | Phase 2 | P2 | 20, 23, 24 | `ticket-27-codex-provider` | DONE |
+| 28 | `TKT-963-28-update-check-command` | `agy-switch update` Command & Cached 24h Release Notifier | Phase 3 | P1 | 25 | `ticket-28-update-check` | DONE |
+| 29 | `TKT-418-29-p0-runtime-keyring-provider-fixes` | P0 Runtime, Windows Keyring, Nested AGY Format & Provider Fixes | Audit Fix | P0 | 28 | `ticket-29-p0-runtime-fixes` | TODO |
+| 31 | `TKT-634-31-security-hardening-audit-remediation` | Security Hardening & Audit Remediation (HTTP, Vault, DPAPI, CI, npm) | Audit Fix | P0 | 28 | `ticket-31-security-hardening` | TODO |
+| 30 | `TKT-529-30-p1-core-ide-sync-tui-reliability` | P1/P2 Core, IDE Sync, Subprocess Safety & TUI Reliability | Audit Fix | P1 | 29, 31 | `ticket-30-p1-core-ide-tui` | TODO |
+| 32 | `TKT-745-32-live-conversation-switching` | Live Conversation Switching (`agy server`, `--resume`, Orca Reload) | Feature | P1 | 29, 31 | `ticket-32-live-conversation-switch` | TODO |
 
 ---
 
