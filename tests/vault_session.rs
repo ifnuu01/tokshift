@@ -504,7 +504,7 @@ fn corrupt_primary_recovers_from_valid_bak_and_errors_without_valid_bak() {
 }
 
 #[test]
-fn v1_plaintext_migration_writes_v2_bak_and_converts_to_v3() {
+fn v1_plaintext_migration_writes_encrypted_backup_and_converts_to_v3() {
     let dir = tempfile::tempdir().expect("tempdir");
     let vault_path = dir.path().join("vault.json");
     let legacy_json = br#"{
@@ -520,14 +520,17 @@ fn v1_plaintext_migration_writes_v2_bak_and_converts_to_v3() {
     }"#;
     fs::write(&vault_path, legacy_json).unwrap();
 
-    let vault = VaultStore::new(
-        vault_path.clone(),
-        InMemoryKeyProvider::new(MasterKey::generate()),
-    );
+    let key = MasterKey::generate();
+    let vault = VaultStore::new(vault_path.clone(), InMemoryKeyProvider::new(key.clone()));
     let loaded = vault.load().expect("v1 migration succeeds");
 
-    // .v2.bak contains original plaintext bytes untouched.
-    assert_eq!(fs::read(vault.legacy_backup_path()).unwrap(), legacy_json);
+    // No unencrypted .v2.bak is left behind; encrypted .v1-backup.enc holds original bytes.
+    assert!(!vault.legacy_backup_path().exists());
+    let encrypted_backup_raw = fs::read_to_string(vault.encrypted_legacy_backup_path()).unwrap();
+    assert!(!encrypted_backup_raw.contains("rt_legacy"));
+    assert!(!encrypted_backup_raw.contains("at_legacy"));
+    let backup_env: crypto::EncryptedVaultV3 = serde_json::from_str(&encrypted_backup_raw).unwrap();
+    assert_eq!(crypto::decrypt(&key, &backup_env).unwrap(), legacy_json);
 
     // Migrated account exists under ProviderKind::Agy.
     let agy_accounts = loaded.list(ProviderKind::Agy);
@@ -545,6 +548,103 @@ fn v1_plaintext_migration_writes_v2_bak_and_converts_to_v3() {
     assert_eq!(parsed.get("version"), Some(&json!(3)));
     assert_eq!(parsed.get("alg"), Some(&json!("aes-256-gcm")));
     assert!(!on_disk.contains("rt_legacy"));
+}
+
+#[test]
+fn v1_migration_treats_go_zero_time_and_empty_string_as_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.json");
+    let legacy_json = br#"{
+        "accounts": [
+            {
+                "email": "zero@example.com",
+                "refresh_token": "rt_zero",
+                "expiry": "0001-01-01T00:00:00Z",
+                "last_updated": "",
+                "source": "cli"
+            }
+        ]
+    }"#;
+    fs::write(&vault_path, legacy_json).unwrap();
+
+    let vault = VaultStore::new(vault_path, InMemoryKeyProvider::new(MasterKey::generate()));
+    let loaded = vault.load().expect("zero-time migration succeeds");
+    let account = &loaded.list(ProviderKind::Agy)[0];
+    assert!(account.envelope.expiry.is_none());
+    assert!(account.last_updated.timestamp() > 0);
+}
+
+#[test]
+fn check_integrity_reports_valid_legacy_v1_as_healthy_without_mutating_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.json");
+    let legacy_json = br#"{
+        "accounts": [
+            {
+                "email": "legacy@example.com",
+                "refresh_token": "rt_legacy",
+                "source": "cli"
+            }
+        ]
+    }"#;
+    fs::write(&vault_path, legacy_json).unwrap();
+
+    let vault = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    assert_eq!(
+        vault.check_integrity(),
+        VaultIntegrity::Healthy { account_count: 1 }
+    );
+    // Must not migrate or write backups during read-only check.
+    assert_eq!(fs::read(&vault_path).unwrap(), legacy_json);
+    assert!(!vault.encrypted_legacy_backup_path().exists());
+    assert!(!vault.legacy_backup_path().exists());
+}
+
+#[test]
+fn load_preserves_keyring_error_when_master_key_is_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.json");
+    let now = Utc::now();
+
+    let writer = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    writer
+        .upsert(make_record(
+            "alice@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at", "rt", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let missing_key_vault = VaultStore::new(vault_path, InMemoryKeyProvider::empty());
+    let err = missing_key_vault
+        .load()
+        .expect_err("missing keyring key must error");
+    assert!(matches!(err, AppError::Keyring(_)));
+}
+
+#[test]
+fn corrupt_vault_json_error_does_not_echo_secret_values() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.json");
+    fs::write(
+        &vault_path,
+        br#"{"accounts":[{"email":"a@b.com","refresh_token":"SUPER_SECRET_LEAK_TOKEN""#,
+    )
+    .unwrap();
+
+    let vault = VaultStore::new(vault_path, InMemoryKeyProvider::new(MasterKey::generate()));
+    let err = vault.load().expect_err("malformed json must error");
+    assert!(!err.to_string().contains("SUPER_SECRET_LEAK_TOKEN"));
+    assert!(err.to_string().contains("line"));
+    assert!(err.to_string().contains("column"));
 }
 
 #[test]

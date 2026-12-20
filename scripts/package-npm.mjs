@@ -48,8 +48,13 @@ function checkVersions() {
     if (data.version !== expected) {
       mismatches.push(`${relPath}: version "${data.version}" !== Cargo.toml "${expected}"`);
     }
-    if (data.scripts?.postinstall) {
-      mismatches.push(`${relPath}: forbidden "postinstall" script detected`);
+    if (
+      data.scripts != null &&
+      (typeof data.scripts !== 'object' ||
+        Array.isArray(data.scripts) ||
+        Object.keys(data.scripts).length > 0)
+    ) {
+      mismatches.push(`${relPath}: forbidden "scripts" entries detected`);
     }
   }
 
@@ -74,11 +79,11 @@ function checkVersions() {
 }
 
 function stageBinary(target, explicitBinPath) {
-  const entry = TARGET_MAP[target];
-  if (!entry) {
+  if (!Object.hasOwn(TARGET_MAP, target)) {
     console.error(`Unknown target "${target}". Supported targets:\n  ${Object.keys(TARGET_MAP).join('\n  ')}`);
     process.exit(1);
   }
+  const entry = TARGET_MAP[target];
 
   const sourcePath = explicitBinPath
     ? path.resolve(explicitBinPath)

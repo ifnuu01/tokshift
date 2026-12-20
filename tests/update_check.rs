@@ -5,9 +5,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use agy_switch::core::update::{
-    InstallMethod, NPM_UPGRADE_COMMAND, SemVer, UPDATE_CACHE_TTL_SECS, UpdateCache,
-    UpdateCheckResult, UpdateEndpoints, UpdateSource, check_for_update, detect_install_method,
-    is_update_check_disabled, upgrade_hint,
+    DEFAULT_GITHUB_RELEASES_PAGE, InstallMethod, NPM_UPGRADE_COMMAND, SemVer,
+    UPDATE_CACHE_TTL_SECS, UpdateCache, UpdateCheckResult, UpdateEndpoints, UpdateSource,
+    check_for_update, detect_install_method, is_update_check_disabled, upgrade_hint,
 };
 use agy_switch::infra::http::HttpClient;
 use assert_cmd::Command;
@@ -368,4 +368,60 @@ fn passive_hint_respects_silent_json_and_env_disable() {
         .clone();
     assert!(!String::from_utf8(env_out.stdout).unwrap().contains("hint:"));
     assert!(!String::from_utf8(env_out.stderr).unwrap().contains("hint:"));
+}
+
+#[tokio::test]
+async fn github_release_url_validation_rejects_non_https_and_control_chars() {
+    let invalid_bodies = [
+        r#"{"tag_name":"v3.4.0","html_url":"http://github.com/ifnuu01/agy-switch/releases/tag/v3.4.0"}"#,
+        r#"{"tag_name":"v3.4.0","html_url":"javascript:alert(1)"}"#,
+        "{\"tag_name\":\"v3.4.0\",\"html_url\":\"https://github.com/ok\\u001b[31m\"}",
+        "{\"tag_name\":\"v3.4.0\",\"html_url\":\"https://github.com/ok\\r\\ninjected\"}",
+    ];
+
+    for body in invalid_bodies {
+        let npm_url = spawn_mock_http("503 Service Unavailable", "{}").await;
+        let github_url = spawn_mock_http("200 OK", body).await;
+
+        let endpoints = UpdateEndpoints {
+            npm_latest_url: npm_url,
+            github_latest_url: github_url,
+        };
+        let res = check_for_update(
+            &fast_http_client(),
+            &endpoints,
+            "3.0.0",
+            InstallMethod::Standalone,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.release_url, None, "expected None for {body}");
+        assert!(
+            res.upgrade_hint.contains(DEFAULT_GITHUB_RELEASES_PAGE),
+            "expected fallback releases page for {body}, got {}",
+            res.upgrade_hint
+        );
+    }
+}
+
+#[test]
+fn is_update_available_for_compares_against_running_version() {
+    let cached = UpdateCheckResult {
+        current_version: "3.0.0".to_owned(),
+        latest_version: "3.4.0".to_owned(),
+        update_available: true,
+        source: UpdateSource::Npm,
+        release_url: None,
+        install_method: InstallMethod::Npm,
+        upgrade_hint: NPM_UPGRADE_COMMAND.to_owned(),
+        checked_at: Utc::now(),
+    };
+
+    assert!(cached.is_update_available_for("3.0.0"));
+    assert!(cached.is_update_available_for("3.3.9"));
+    assert!(!cached.is_update_available_for("3.4.0"));
+    assert!(!cached.is_update_available_for("3.5.0"));
+    assert!(!cached.is_update_available_for("not-a-semver"));
 }

@@ -186,6 +186,21 @@ pub struct UpdateCheckResult {
     pub checked_at: DateTime<Utc>,
 }
 
+impl UpdateCheckResult {
+    /// Returns `true` when `self.latest_version` is strictly newer than `running_version`.
+    ///
+    /// Prevents stale update hints after upgrading while the 24-hour cache is still fresh.
+    pub fn is_update_available_for(&self, running_version: &str) -> bool {
+        let (Ok(latest), Ok(running)) = (
+            SemVer::from_str(&self.latest_version),
+            SemVer::from_str(running_version),
+        ) else {
+            return false;
+        };
+        latest > running
+    }
+}
+
 /// Local atomic cache (`update_check.json`) with a 24-hour default TTL.
 #[derive(Debug, Clone)]
 pub struct UpdateCache {
@@ -299,13 +314,19 @@ pub fn upgrade_hint(method: InstallMethod, release_url: Option<&str>) -> String 
     match method {
         InstallMethod::Npm => NPM_UPGRADE_COMMAND.to_owned(),
         InstallMethod::Standalone => {
-            let url = release_url
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_GITHUB_RELEASES_PAGE);
+            let safe_url = release_url.and_then(sanitize_release_url);
+            let url = safe_url.as_deref().unwrap_or(DEFAULT_GITHUB_RELEASES_PAGE);
             format!("Download the latest release from {url}")
         }
     }
+}
+
+fn sanitize_release_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Returns `true` when `AGY_SWITCH_NO_UPDATE_CHECK` requests disabling update hints.
@@ -401,9 +422,7 @@ async fn fetch_github_latest(
     let html_url = payload
         .get("html_url")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .and_then(sanitize_release_url);
 
     Ok((version, html_url))
 }

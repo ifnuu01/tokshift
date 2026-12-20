@@ -3,25 +3,29 @@
 use std::fmt;
 use std::sync::Mutex;
 
-use aes_gcm::aead::{Aead, KeyInit, OsRng, rand_core::RngCore};
+use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::core::AppError;
 
 pub const VAULT_FORMAT_VERSION: u32 = 3;
 pub const VAULT_ALG_AES_256_GCM: &str = "aes-256-gcm";
+pub const VAULT_V3_AAD: &[u8] = b"agy-switch:vault:v3:aes-256-gcm";
 pub const MASTER_KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 
 pub const KEYRING_SERVICE: &str = "agy-switch";
 pub const KEYRING_USER: &str = "vault-master-key-v3";
 
-/// 32-byte AES-256 master key wrapper that redacts its contents in `Debug`.
-#[derive(Clone)]
+/// 32-byte AES-256 master key wrapper that redacts its contents in `Debug`
+/// and zeroes its raw key bytes on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey([u8; MASTER_KEY_LEN]);
 
 impl MasterKey {
@@ -37,23 +41,27 @@ impl MasterKey {
         Self(bytes)
     }
 
-    /// Decodes a base64-encoded 32-byte master key.
+    /// Decodes a base64-encoded 32-byte master key, zeroizing temporary decode buffers.
     pub fn from_base64(encoded: &str) -> Result<Self, AppError> {
-        let decoded = BASE64
-            .decode(encoded.trim())
-            .map_err(|err| AppError::Crypto(format!("invalid base64 master key: {err}")))?;
-        let bytes: [u8; MASTER_KEY_LEN] = decoded.try_into().map_err(|v: Vec<u8>| {
-            AppError::Crypto(format!(
+        let decoded = Zeroizing::new(
+            BASE64
+                .decode(encoded.trim())
+                .map_err(|err| AppError::Crypto(format!("invalid base64 master key: {err}")))?,
+        );
+        if decoded.len() != MASTER_KEY_LEN {
+            return Err(AppError::Crypto(format!(
                 "master key must be {MASTER_KEY_LEN} bytes, got {}",
-                v.len()
-            ))
-        })?;
+                decoded.len()
+            )));
+        }
+        let mut bytes = [0_u8; MASTER_KEY_LEN];
+        bytes.copy_from_slice(&decoded);
         Ok(Self(bytes))
     }
 
-    /// Encodes the key as standard base64 for storage inside the OS keychain.
-    pub fn to_base64(&self) -> String {
-        BASE64.encode(self.0)
+    /// Encodes the key as standard base64 inside a [`SecretString`] for storage in the OS keychain.
+    pub fn to_base64(&self) -> SecretString {
+        SecretString::from(BASE64.encode(self.0))
     }
 
     /// Borrows the raw key bytes at the cryptographic boundary.
@@ -111,7 +119,10 @@ impl KeyProvider for KeyringKeyProvider {
     fn load_key(&self) -> Result<Option<MasterKey>, AppError> {
         let entry = self.entry()?;
         match entry.get_password() {
-            Ok(encoded) => Ok(Some(MasterKey::from_base64(&encoded)?)),
+            Ok(encoded) => {
+                let secret = SecretString::from(encoded);
+                Ok(Some(MasterKey::from_base64(secret.expose_secret())?))
+            }
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(err) => Err(AppError::Keyring(format!(
                 "failed to read master key from keyring: {err}"
@@ -125,8 +136,9 @@ impl KeyProvider for KeyringKeyProvider {
         }
         let key = MasterKey::generate();
         let entry = self.entry()?;
+        let encoded = key.to_base64();
         entry
-            .set_password(&key.to_base64())
+            .set_password(encoded.expose_secret())
             .map_err(|err| AppError::Keyring(format!("failed to store master key: {err}")))?;
         Ok(key)
     }
@@ -186,15 +198,20 @@ pub enum DetectedVaultFormat {
     V1Plaintext(Value),
 }
 
-/// Encrypts `plaintext` using AES-256-GCM with a fresh random 12-byte nonce.
+/// Encrypts `plaintext` using AES-256-GCM with a fresh random 12-byte nonce
+/// and Vault v3 associated authenticated data ([`VAULT_V3_AAD`]).
 pub fn encrypt(key: &MasterKey, plaintext: &[u8]) -> Result<EncryptedVaultV3, AppError> {
     let cipher = Aes256Gcm::new(key.expose_bytes().into());
     let mut nonce_bytes = [0_u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
+    let payload = Payload {
+        msg: plaintext,
+        aad: VAULT_V3_AAD,
+    };
 
     let ciphertext = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(nonce, payload)
         .map_err(|err| AppError::Crypto(format!("aes-256-gcm encryption failed: {err}")))?;
 
     Ok(EncryptedVaultV3 {
@@ -205,7 +222,7 @@ pub fn encrypt(key: &MasterKey, plaintext: &[u8]) -> Result<EncryptedVaultV3, Ap
     })
 }
 
-/// Decrypts a Vault v3 envelope using AES-256-GCM.
+/// Decrypts a Vault v3 envelope using AES-256-GCM and verifies [`VAULT_V3_AAD`].
 pub fn decrypt(key: &MasterKey, envelope: &EncryptedVaultV3) -> Result<Vec<u8>, AppError> {
     if envelope.version != VAULT_FORMAT_VERSION {
         return Err(AppError::VaultCorrupt(format!(
@@ -231,15 +248,24 @@ pub fn decrypt(key: &MasterKey, envelope: &EncryptedVaultV3) -> Result<Vec<u8>, 
         .map_err(|err| AppError::VaultCorrupt(format!("invalid base64 ciphertext: {err}")))?;
 
     let cipher = Aes256Gcm::new(key.expose_bytes().into());
+    let payload = Payload {
+        msg: ciphertext.as_slice(),
+        aad: VAULT_V3_AAD,
+    };
     cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
+        .decrypt(Nonce::from_slice(&nonce_bytes), payload)
         .map_err(|err| AppError::Crypto(format!("aes-256-gcm decryption failed: {err}")))
 }
 
 /// Classifies raw vault file bytes as v3 AES-GCM, v2 DPAPI, or v1 plaintext.
 pub fn detect_vault_format(raw: &[u8]) -> Result<DetectedVaultFormat, AppError> {
-    let value: Value = serde_json::from_slice(raw)
-        .map_err(|err| AppError::VaultCorrupt(format!("invalid vault json: {err}")))?;
+    let value: Value = serde_json::from_slice(raw).map_err(|err| {
+        AppError::VaultCorrupt(format!(
+            "invalid vault json at line {}, column {}",
+            err.line(),
+            err.column()
+        ))
+    })?;
 
     let Some(obj) = value.as_object() else {
         return Err(AppError::VaultCorrupt(
@@ -291,7 +317,33 @@ pub(crate) fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    /// RAII guard that zeroes DPAPI output plaintext before freeing via `LocalFree`.
+    struct DpapiOutputGuard {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl Drop for DpapiOutputGuard {
+        fn drop(&mut self) {
+            if self.ptr.is_null() {
+                return;
+            }
+            // SAFETY:
+            // - `self.ptr` was allocated by `CryptUnprotectData` (`LocalAlloc`) and owns `self.len`
+            //   initialized, writable bytes.
+            // - Zeroing happens before releasing the buffer exactly once with `LocalFree`.
+            unsafe {
+                if self.len > 0 {
+                    std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                }
+                LocalFree(self.ptr.cast());
+            }
+        }
+    }
 
     let cb_data = u32::try_from(input.len())
         .map_err(|_| AppError::VaultCorrupt("dpapi blob exceeds u32::MAX bytes".to_owned()))?;
@@ -310,6 +362,7 @@ pub(crate) fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
     // - `out_blob` is a valid writable stack struct initialized to zero/null.
     // - Optional description, entropy, reserved, and prompt parameters are null as allowed
     //   by the Win32 `CryptUnprotectData` contract.
+    // - `CRYPTPROTECT_UI_FORBIDDEN` prevents blocking modal UI prompts in headless sessions.
     let ok = unsafe {
         CryptUnprotectData(
             &raw mut in_blob,
@@ -317,7 +370,7 @@ pub(crate) fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
             ptr::null(),
             ptr::null(),
             ptr::null(),
-            0,
+            CRYPTPROTECT_UI_FORBIDDEN,
             &raw mut out_blob,
         )
     };
@@ -334,18 +387,21 @@ pub(crate) fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
         ));
     }
 
+    let out_len = usize::try_from(out_blob.cbData).unwrap_or(0);
+    // Attach RAII guard immediately so `out_blob.pbData` is always zeroized and freed,
+    // even on error or allocation failure below.
+    let guard = DpapiOutputGuard {
+        ptr: out_blob.pbData,
+        len: out_len,
+    };
     let out_len = usize::try_from(out_blob.cbData)
         .map_err(|_| AppError::Crypto("dpapi output length overflow".to_owned()))?;
+
     // SAFETY:
-    // - `CryptUnprotectData` succeeded and returned a non-null `out_blob.pbData` buffer
-    //   allocated by `LocalAlloc` containing `out_len` initialized bytes.
-    // - We copy the bytes into an owned `Vec<u8>` before calling `LocalFree` exactly once.
-    let plaintext = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_len);
-        let vec = slice.to_vec();
-        LocalFree(out_blob.pbData.cast());
-        vec
-    };
+    // - `guard.ptr` is non-null, valid for reads of `out_len` initialized bytes, and lives
+    //   until `guard` is dropped after this copy completes.
+    let plaintext = unsafe { std::slice::from_raw_parts(guard.ptr, out_len).to_vec() };
+    drop(guard);
 
     Ok(plaintext)
 }
@@ -413,5 +469,37 @@ mod tests {
             detect_vault_format(&v3_json).expect("v3"),
             DetectedVaultFormat::V3(_)
         ));
+    }
+
+    #[test]
+    fn base64_roundtrip_uses_secret_string() {
+        let key = MasterKey::generate();
+        let encoded: SecretString = key.to_base64();
+        let decoded = MasterKey::from_base64(encoded.expose_secret()).expect("from_base64");
+        assert_eq!(key.expose_bytes(), decoded.expose_bytes());
+    }
+
+    #[test]
+    fn decrypt_rejects_ciphertext_without_aad() {
+        let key = MasterKey::generate();
+        let cipher = Aes256Gcm::new(key.expose_bytes().into());
+        let nonce_bytes = [7_u8; NONCE_LEN];
+        let ciphertext_no_aad = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), b"legacy no-aad".as_ref())
+            .expect("raw encrypt");
+        let env = EncryptedVaultV3 {
+            version: VAULT_FORMAT_VERSION,
+            alg: VAULT_ALG_AES_256_GCM.to_owned(),
+            nonce: BASE64.encode(nonce_bytes),
+            ciphertext: BASE64.encode(ciphertext_no_aad),
+        };
+        assert!(decrypt(&key, &env).is_err());
+    }
+
+    #[test]
+    fn master_key_zeroize_clears_raw_bytes() {
+        let mut key = MasterKey::from_bytes([0xAB_u8; MASTER_KEY_LEN]);
+        key.zeroize();
+        assert_eq!(key.expose_bytes(), &[0_u8; MASTER_KEY_LEN]);
     }
 }
