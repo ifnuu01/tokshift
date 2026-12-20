@@ -366,3 +366,86 @@ fn default_invocation_behaves_per_output_format() {
     assert_eq!(parsed["status"], "ok");
     assert_eq!(parsed["total"], 1);
 }
+
+#[test]
+fn codex_add_multiple_api_keys_do_not_overwrite_each_other() {
+    let dir = TempDir::new().unwrap();
+    let key1 = "sk-codex-first-secret-key-aaa";
+    let key2 = "sk-codex-second-secret-key-bbb";
+
+    let out1 = cli_cmd(dir.path())
+        .args(["--provider", "codex", "add", "--token", key1, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let raw1 = String::from_utf8(out1.stdout).unwrap();
+    assert!(!raw1.contains(key1));
+    let json1: Value = serde_json::from_str(&raw1).unwrap();
+    let id1 = json1["email"].as_str().unwrap().to_owned();
+    assert!(id1.starts_with("codex-api-"));
+
+    let out2 = cli_cmd(dir.path())
+        .args(["--provider", "codex", "add", "--token", key2, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let raw2 = String::from_utf8(out2.stdout).unwrap();
+    assert!(!raw2.contains(key2));
+    let json2: Value = serde_json::from_str(&raw2).unwrap();
+    let id2 = json2["email"].as_str().unwrap().to_owned();
+    assert_ne!(id1, id2);
+
+    let status_out = cli_cmd(dir.path())
+        .args(["--provider", "codex", "status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["total"], 2);
+}
+
+#[test]
+fn codex_add_without_token_imports_active_session_from_codex_home() {
+    let dir = TempDir::new().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("auth.json"),
+        serde_json::json!({ "OPENAI_API_KEY": "sk-codex-imported-secret-999" }).to_string(),
+    )
+    .unwrap();
+
+    let out = cli_cmd(dir.path())
+        .env("CODEX_HOME", &codex_home)
+        .args(["--provider", "codex", "add", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let raw = String::from_utf8(out.stdout).unwrap();
+    assert!(!raw.contains("sk-codex-imported-secret-999"));
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["source"], "cli");
+    assert!(parsed["email"].as_str().unwrap().starts_with("codex-api-"));
+}
+
+#[test]
+fn next_short_circuits_cleanly_for_single_account_vault() {
+    let dir = TempDir::new().unwrap();
+    seed_vault_and_cache(dir.path());
+
+    let out = cli_cmd(dir.path())
+        .args(["next", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["email"], "alice@example.com");
+    assert_eq!(parsed["unchanged"], true);
+}

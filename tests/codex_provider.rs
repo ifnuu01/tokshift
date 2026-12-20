@@ -8,8 +8,8 @@ use agy_switch::core::{
 };
 use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
 use agy_switch::providers::codex::{
-    CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, auth_mode_of,
-    envelope_from_api_key, parse_codex_auth_json,
+    CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
+    auth_mode_of, envelope_from_api_key, parse_codex_auth_json,
 };
 use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 use base64::Engine as _;
@@ -408,5 +408,47 @@ fn secret_redaction_and_provider_namespace_isolation() {
             .find(ProviderKind::Claude, &shared_id)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn multiple_codex_api_keys_have_distinct_deterministic_non_secret_ids() {
+    let key1 = "sk-codex-alpha-secret-value-111";
+    let key2 = "sk-codex-beta-secret-value-222";
+    let id1 = api_key_account_id(key1).expect("id1");
+    let id2 = api_key_account_id(key2).expect("id2");
+
+    assert_ne!(id1, id2);
+    assert_eq!(id1, api_key_account_id(key1).expect("deterministic"));
+    assert!(id1.as_str().starts_with("codex-api-"));
+    assert!(!id1.as_str().contains("alpha"));
+    assert!(!id1.as_str().contains("secret"));
+
+    let raw = json!({ "OPENAI_API_KEY": key1 }).to_string();
+    let active = parse_codex_auth_json(&raw).expect("parse api key");
+    assert_eq!(active.account_id, Some(id1));
+}
+
+#[test]
+fn parse_oauth_prefers_access_token_exp_over_id_token_exp() {
+    let id_exp = 1_900_000_000_i64;
+    let access_exp = 1_800_000_000_i64;
+    let id_token = make_jwt("user@example.com", id_exp);
+    let access_token = make_jwt("user@example.com", access_exp);
+
+    let raw = json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": id_token,
+            "access_token": access_token,
+            "refresh_token": "rt-1"
+        }
+    })
+    .to_string();
+
+    let active = parse_codex_auth_json(&raw).expect("parse oauth");
+    assert_eq!(
+        active.envelope.expiry.map(|dt| dt.timestamp()),
+        Some(access_exp)
     );
 }

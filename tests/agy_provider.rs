@@ -30,7 +30,8 @@ use agy_switch::infra::ide_sqlite::{
 };
 use agy_switch::providers::agy::{
     AgyOAuthClient, AgyProvider, OAuthCredentials, OAuthEndpoints, await_oauth_callback,
-    decode_jwt_email, ensure_default_auth_method, escape_html,
+    await_oauth_callback_with_read_timeout, decode_jwt_email, ensure_default_auth_method,
+    escape_html,
 };
 use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
@@ -110,6 +111,7 @@ async fn oauth_callback_escapes_xss_in_error_query_and_sets_security_headers() {
         .await
         .expect("bind callback");
     let addr = listener.local_addr().expect("addr");
+    let port = addr.port();
     let expected_state = "valid-state-123".to_owned();
 
     let server_state = expected_state.clone();
@@ -118,7 +120,9 @@ async fn oauth_callback_escapes_xss_in_error_query_and_sets_security_headers() {
     });
 
     let mut client = TcpStream::connect(addr).await.expect("connect");
-    let req = "GET /callback?state=valid-state-123&error=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let req = format!(
+        "GET /callback?state=valid-state-123&error=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    );
     client.write_all(req.as_bytes()).await.expect("write");
 
     let mut response = String::new();
@@ -130,6 +134,11 @@ async fn oauth_callback_escapes_xss_in_error_query_and_sets_security_headers() {
     assert!(response.starts_with("HTTP/1.1 400 Bad Request"));
     assert!(response.contains("Cache-Control: no-store"));
     assert!(response.contains("X-Content-Type-Options: nosniff"));
+    assert!(
+        response.contains("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'")
+    );
+    assert!(response.contains("X-Frame-Options: DENY"));
+    assert!(response.contains("Referrer-Policy: no-referrer"));
     assert!(response.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!response.contains("<script>alert(1)</script>"));
 
@@ -138,31 +147,140 @@ async fn oauth_callback_escapes_xss_in_error_query_and_sets_security_headers() {
 }
 
 #[tokio::test]
-async fn oauth_callback_rejects_csrf_state_mismatch_with_403() {
+async fn oauth_callback_rejects_noise_and_continues_until_valid_callback() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind callback");
     let addr = listener.local_addr().expect("addr");
+    let port = addr.port();
 
     let server = tokio::spawn(async move {
         await_oauth_callback(&listener, "expected-state", Duration::from_secs(5)).await
     });
 
-    let mut client = TcpStream::connect(addr).await.expect("connect");
-    let req = "GET /callback?state=wrong-state&code=abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-    client.write_all(req.as_bytes()).await.expect("write");
+    // 1. /favicon.ico -> 404, keeps waiting
+    let mut fav = TcpStream::connect(addr).await.expect("connect fav");
+    fav.write_all(
+        format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .expect("write fav");
+    let mut fav_resp = String::new();
+    fav.read_to_string(&mut fav_resp).await.expect("read fav");
+    assert!(fav_resp.starts_with("HTTP/1.1 404 Not Found"));
 
-    let mut response = String::new();
-    client
-        .read_to_string(&mut response)
+    // 2. Foreign Host (DNS rebinding) -> 403, keeps waiting
+    let mut rebind = TcpStream::connect(addr).await.expect("connect rebind");
+    rebind
+        .write_all(b"GET /callback?state=expected-state&code=evil HTTP/1.1\r\nHost: attacker.evil:1234\r\n\r\n")
         .await
-        .expect("read response");
+        .expect("write rebind");
+    let mut rebind_resp = String::new();
+    rebind
+        .read_to_string(&mut rebind_resp)
+        .await
+        .expect("read rebind");
+    assert!(rebind_resp.starts_with("HTTP/1.1 403 Forbidden"));
 
-    assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
-    assert!(response.contains("Cache-Control: no-store"));
+    // 3. POST method -> 400, keeps waiting
+    let mut post_conn = TcpStream::connect(addr).await.expect("connect post");
+    post_conn
+        .write_all(
+            format!(
+                "POST /callback?state=expected-state&code=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write post");
+    let mut post_reply = String::new();
+    post_conn
+        .read_to_string(&mut post_reply)
+        .await
+        .expect("read post");
+    assert!(post_reply.starts_with("HTTP/1.1 400 Bad Request"));
 
-    let outcome = server.await.expect("join");
-    assert!(outcome.is_err());
+    // 4. CSRF state mismatch -> 403, keeps waiting
+    let mut bad_state = TcpStream::connect(addr).await.expect("connect bad state");
+    bad_state
+        .write_all(
+            format!(
+                "GET /callback?state=wrong-state&code=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write bad state");
+    let mut bad_resp = String::new();
+    bad_state
+        .read_to_string(&mut bad_resp)
+        .await
+        .expect("read bad state");
+    assert!(bad_resp.starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(bad_resp.contains("Cache-Control: no-store"));
+
+    // 5. Valid callback -> 200 OK
+    let mut ok = TcpStream::connect(addr).await.expect("connect valid");
+    ok.write_all(
+        format!(
+            "GET /callback?state=expected-state&code=good-code-42 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write valid");
+    let mut ok_resp = String::new();
+    ok.read_to_string(&mut ok_resp).await.expect("read valid");
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        ok_resp.contains("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'")
+    );
+
+    let outcome = server.await.expect("join").expect("accepted code");
+    assert_eq!(outcome, "good-code-42");
+}
+
+#[tokio::test]
+async fn oauth_callback_times_out_slowloris_connection_and_accepts_next() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind callback");
+    let addr = listener.local_addr().expect("addr");
+    let port = addr.port();
+
+    let server = tokio::spawn(async move {
+        await_oauth_callback_with_read_timeout(
+            &listener,
+            "state-ok",
+            Duration::from_secs(3),
+            Duration::from_millis(120),
+        )
+        .await
+    });
+
+    // Slowloris client sends partial headers and stalls.
+    let mut slow = TcpStream::connect(addr).await.expect("connect slow");
+    slow.write_all(b"GET /callback?state=state-ok&code=stall HTTP/1.1\r\n")
+        .await
+        .expect("write partial");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(slow);
+
+    let mut good = TcpStream::connect(addr).await.expect("connect good");
+    good.write_all(
+        format!(
+            "GET /callback?state=state-ok&code=after-slowloris HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write good");
+    let mut resp = String::new();
+    good.read_to_string(&mut resp).await.expect("read good");
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+    let code = server.await.expect("join").expect("valid code");
+    assert_eq!(code, "after-slowloris");
 }
 
 #[tokio::test]
@@ -232,6 +350,12 @@ fn decode_jwt_email_handles_valid_and_malformed_tokens() {
     assert_eq!(decode_jwt_email(&no_email), None);
 
     assert_eq!(decode_jwt_email("not-a-jwt"), None);
+    assert_eq!(decode_jwt_email(&format!("{header}.{payload}")), None);
+    assert_eq!(
+        decode_jwt_email(&format!("{header}.{payload}.sig.extra")),
+        None
+    );
+    assert_eq!(decode_jwt_email(&format!(".{payload}.sig")), None);
     assert_eq!(decode_jwt_email("a.!!!not-base64!!!.c"), None);
     assert_eq!(decode_jwt_email(""), None);
 }

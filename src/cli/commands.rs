@@ -34,9 +34,12 @@ use crate::core::{
 use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
 use crate::infra::notify::{DesktopNotifier, NoopNotifier};
-use crate::providers::agy::{AgyKeyringStore, AgyOAuthClient, OAuthCredentials, OAuthEndpoints};
+use crate::providers::agy::{
+    AgyKeyringStore, AgyOAuthClient, BrowserOpenMode, OAuthCredentials, OAuthEndpoints,
+    ensure_default_auth_method,
+};
 use crate::providers::claude::{ClaudeCredentialStore, NoopClaudeRefresher};
-use crate::providers::codex::{CodexCredentialStore, envelope_from_api_key};
+use crate::providers::codex::{CodexCredentialStore, api_key_account_id, envelope_from_api_key};
 
 /// No-op token refresher for Codex so `SessionManager` still performs
 /// Capture-Before-Switch without inventing an unconfigured OAuth endpoint.
@@ -50,9 +53,9 @@ impl TokenRefresher for NoopCodexRefresher {
         _account_id: &AccountId,
         _envelope: &CredentialEnvelope,
     ) -> Result<CredentialEnvelope, RefreshError> {
-        Err(RefreshError::Transient {
-            reason: "no external Codex token refresh endpoint configured".to_owned(),
-        })
+        Err(RefreshError::Unsupported(
+            "no external Codex token refresh endpoint configured".to_owned(),
+        ))
     }
 }
 
@@ -352,26 +355,75 @@ fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<(
     build_session_and_switch(cli, provider, paths, &best.account_id)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NextSelection {
+    SwitchTo(AccountId),
+    AlreadyOnlyAccount(AccountId),
+}
+
+fn select_next_account(
+    accounts: &[AccountRecord],
+    active_id: Option<&AccountId>,
+    now: chrono::DateTime<Utc>,
+) -> Result<NextSelection, AppError> {
+    let Some(first) = accounts.first() else {
+        return Err(AppError::NotFound(
+            "no accounts in vault (run `agy-switch add` or `agy-switch sync`)".to_owned(),
+        ));
+    };
+
+    if accounts.len() == 1 {
+        return Ok(NextSelection::AlreadyOnlyAccount(first.id.clone()));
+    }
+
+    let threshold = SwitchOptions::default().expiring_soon_threshold_secs;
+    let current_pos = active_id.and_then(|id| accounts.iter().position(|a| a.id == *id));
+    let start_pos = current_pos.map_or(0, |pos| (pos + 1) % accounts.len());
+
+    for offset in 0..accounts.len() {
+        let idx = (start_pos + offset) % accounts.len();
+        let Some(candidate) = accounts.get(idx) else {
+            continue;
+        };
+        if current_pos == Some(idx) {
+            return Ok(NextSelection::AlreadyOnlyAccount(candidate.id.clone()));
+        }
+        let health = classify_token_health(&candidate.envelope, now, threshold);
+        if !health.needs_reauth() {
+            return Ok(NextSelection::SwitchTo(candidate.id.clone()));
+        }
+    }
+
+    Err(AppError::AuthRequired(
+        "all accounts require re-authentication (run `agy-switch add`)".to_owned(),
+    ))
+}
+
 fn cmd_next(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
-    if accounts.is_empty() {
-        return Err(AppError::NotFound(
-            "no accounts in vault (run `agy-switch add` or `agy-switch sync`)".to_owned(),
-        )
-        .into());
-    }
-
     let active_id = read_active_email(provider);
-    let current_pos = active_id
-        .as_ref()
-        .and_then(|id| accounts.iter().position(|a| a.id == *id));
-    let next_index = current_pos.map_or(0, |pos| (pos + 1) % accounts.len());
-    let target = accounts
-        .get(next_index)
-        .ok_or_else(|| AppError::NotFound("no next account available".to_owned()))?;
 
-    build_session_and_switch(cli, provider, paths, &target.id)
+    match select_next_account(&accounts, active_id.as_ref(), Utc::now())? {
+        NextSelection::SwitchTo(target_id) => {
+            build_session_and_switch(cli, provider, paths, &target_id)
+        }
+        NextSelection::AlreadyOnlyAccount(id) => {
+            if cli.effective_format() == OutputFormat::Json {
+                output::write_json(&serde_json::json!({
+                    "status": "ok",
+                    "provider": provider,
+                    "email": id.as_str(),
+                    "unchanged": true,
+                    "message": "no other eligible account to switch to"
+                }))
+            } else {
+                output::write_stdout_line(&format!(
+                    "Only eligible account is {id}; staying on current account."
+                ))
+            }
+        }
+    }
 }
 
 async fn cmd_usage(
@@ -451,6 +503,56 @@ async fn cmd_usage(
     output::render_usage(cli, &payload)
 }
 
+fn import_active_session<K, C>(
+    vault: &VaultStore<K>,
+    store: &C,
+    provider: ProviderKind,
+    now: chrono::DateTime<Utc>,
+) -> Result<AccountId, AppError>
+where
+    K: crate::infra::crypto::KeyProvider,
+    C: CredentialStore,
+{
+    let active = store.read_active(provider)?.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "no active {provider} session found; sign in via the native '{provider}' CLI first"
+        ))
+    })?;
+    let id = active.account_id.ok_or_else(|| {
+        AppError::AuthRequired(format!(
+            "could not determine account id from active {provider} session"
+        ))
+    })?;
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider,
+        display_name: None,
+        source: AccountSource::Cli,
+        envelope: active.envelope,
+        last_updated: now,
+    })?;
+    Ok(id)
+}
+
+fn render_added_account(
+    cli: &Cli,
+    provider: ProviderKind,
+    id: &AccountId,
+    source: &str,
+    label: &str,
+) -> Result<()> {
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "email": id.as_str(),
+            "source": source
+        }))
+    } else {
+        output::write_stdout_line(&format!("Added account {id} ({label})."))
+    }
+}
+
 fn cmd_add_codex_api_key(
     cli: &Cli,
     vault: &VaultStore<RuntimeKeyProvider>,
@@ -461,7 +563,7 @@ fn cmd_add_codex_api_key(
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("API key must not be empty".to_owned()).into());
     }
-    let id = AccountId::parse("codex-api-key")?;
+    let id = api_key_account_id(trimmed)?;
     let envelope = envelope_from_api_key(SecretString::from(trimmed.to_owned()));
     vault.upsert(AccountRecord {
         id: id.clone(),
@@ -471,16 +573,57 @@ fn cmd_add_codex_api_key(
         envelope,
         last_updated: now,
     })?;
-    if cli.effective_format() == OutputFormat::Json {
-        output::write_json(&serde_json::json!({
-            "status": "ok",
-            "provider": ProviderKind::Codex,
-            "email": id.as_str(),
-            "source": "manual"
-        }))
-    } else {
-        output::write_stdout_line(&format!("Added account {id} (Codex API key)."))
+    render_added_account(cli, ProviderKind::Codex, &id, "manual", "Codex API key")
+}
+
+async fn cmd_add_agy_token(
+    cli: &Cli,
+    vault: &VaultStore<RuntimeKeyProvider>,
+    raw_token: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("refresh token must not be empty".to_owned()).into());
     }
+    let mut envelope = CredentialEnvelope {
+        refresh_token: Some(SecretString::from(trimmed.to_owned())),
+        ..CredentialEnvelope::default()
+    };
+    let oauth = build_oauth_client()?;
+    envelope = oauth
+        .refresh_async(&envelope)
+        .await
+        .map_err(|err| match err {
+            crate::core::RefreshError::NeedsReauth { reason } => AppError::AuthRequired(format!(
+                "{reason}; verify the token or run `agy-switch add` to login via browser"
+            )),
+            crate::core::RefreshError::Transient { reason } => AppError::Transient(reason),
+            crate::core::RefreshError::Unsupported(reason) => AppError::Unsupported(reason),
+        })?;
+    ensure_default_auth_method(&mut envelope);
+    let jwt_email = envelope.id_token.as_ref().and_then(|t| {
+        use secrecy::ExposeSecret;
+        crate::providers::agy::decode_jwt_email(t.expose_secret())
+    });
+    let email = if let Some(found) = jwt_email {
+        found
+    } else {
+        let access = envelope.access_token.as_ref().ok_or_else(|| {
+            AppError::AuthRequired("could not determine account email from token".to_owned())
+        })?;
+        oauth.fetch_userinfo(access).await?.email
+    };
+    let id = AccountId::parse(&email)?;
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider: ProviderKind::Agy,
+        display_name: None,
+        source: AccountSource::Manual,
+        envelope,
+        last_updated: now,
+    })?;
+    render_added_account(cli, ProviderKind::Agy, &id, "manual", "manual token")
 }
 
 async fn cmd_add(
@@ -493,84 +636,51 @@ async fn cmd_add(
     let vault = open_vault(paths)?;
     let now = Utc::now();
 
-    if provider == ProviderKind::Codex
-        && let Some(raw_key) = token
-    {
-        return cmd_add_codex_api_key(cli, &vault, raw_key, now);
-    }
-
-    if provider != ProviderKind::Agy {
-        return Err(AppError::Unsupported(format!(
-            "interactive login for provider '{provider}' is not supported; sign in via the native '{provider}' CLI first"
-        ))
-        .into());
+    match provider {
+        ProviderKind::Codex => {
+            if let Some(raw_key) = token {
+                return cmd_add_codex_api_key(cli, &vault, raw_key, now);
+            }
+            let store = CodexCredentialStore::default_paths()?;
+            let id = import_active_session(&vault, &store, provider, now)?;
+            return render_added_account(
+                cli,
+                provider,
+                &id,
+                "cli",
+                "imported active codex session",
+            );
+        }
+        ProviderKind::Claude => {
+            if token.is_some() {
+                return Err(AppError::Unsupported(
+                    "manual --token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `agy-switch --provider claude add`".to_owned(),
+                )
+                .into());
+            }
+            let store = ClaudeCredentialStore::default_paths()?;
+            let id = import_active_session(&vault, &store, provider, now)?;
+            return render_added_account(
+                cli,
+                provider,
+                &id,
+                "cli",
+                "imported active claude session",
+            );
+        }
+        ProviderKind::Agy => {}
     }
 
     if let Some(raw_token) = token {
-        let trimmed = raw_token.trim();
-        if trimmed.is_empty() {
-            return Err(
-                AppError::InvalidInput("refresh token must not be empty".to_owned()).into(),
-            );
-        }
-        let mut envelope = CredentialEnvelope {
-            refresh_token: Some(SecretString::from(trimmed.to_owned())),
-            ..CredentialEnvelope::default()
-        };
-        let oauth = build_oauth_client()?;
-        let refreshed = oauth
-            .refresh_async(&envelope)
-            .await
-            .map_err(|err| match err {
-                crate::core::RefreshError::NeedsReauth { reason } => {
-                    AppError::AuthRequired(format!(
-                        "{reason}; verify the token or run `agy-switch add` to login via browser"
-                    ))
-                }
-                crate::core::RefreshError::Transient { reason } => AppError::Transient(reason),
-            })?;
-        envelope = refreshed;
-        let email = envelope
-            .id_token
-            .as_ref()
-            .and_then(|t| {
-                use secrecy::ExposeSecret;
-                crate::providers::agy::decode_jwt_email(t.expose_secret())
-            })
-            .ok_or_else(|| {
-                AppError::AuthRequired("could not determine account email from token".to_owned())
-            })?;
-        let id = AccountId::parse(&email)?;
-        vault.upsert(AccountRecord {
-            id: id.clone(),
-            provider,
-            display_name: None,
-            source: AccountSource::Manual,
-            envelope,
-            last_updated: now,
-        })?;
-        return if cli.effective_format() == OutputFormat::Json {
-            output::write_json(&serde_json::json!({
-                "status": "ok",
-                "provider": provider,
-                "email": id.as_str(),
-                "source": "manual"
-            }))
-        } else {
-            output::write_stdout_line(&format!("Added account {id} (manual token)."))
-        };
+        return cmd_add_agy_token(cli, &vault, raw_token, now).await;
     }
 
-    if matches!(browser, BrowserChoice::None) {
-        return Err(AppError::Unsupported(
-            "--browser none is not yet supported in interactive flow; omit --browser or pass --token"
-                .to_owned(),
-        )
-        .into());
-    }
-
+    let open_mode = match browser {
+        BrowserChoice::Default => BrowserOpenMode::OpenDefault,
+        BrowserChoice::None => BrowserOpenMode::PrintOnly,
+    };
     let oauth = build_oauth_client()?;
-    let (id, envelope) = oauth.browser_login().await?;
+    let (id, envelope) = oauth.browser_login_with_mode(open_mode).await?;
     vault.upsert(AccountRecord {
         id: id.clone(),
         provider,
@@ -579,17 +689,7 @@ async fn cmd_add(
         envelope,
         last_updated: now,
     })?;
-
-    if cli.effective_format() == OutputFormat::Json {
-        output::write_json(&serde_json::json!({
-            "status": "ok",
-            "provider": provider,
-            "email": id.as_str(),
-            "source": "oauth"
-        }))
-    } else {
-        output::write_stdout_line(&format!("Added account {id} (OAuth)."))
-    }
+    render_added_account(cli, provider, &id, "oauth", "OAuth")
 }
 
 async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
@@ -854,5 +954,157 @@ fn maybe_print_update_hint(cli: &Cli, paths: &RuntimePaths) {
         && cached.update_available
     {
         output::render_update_hint(&cached);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::infra::crypto::{InMemoryKeyProvider, MasterKey};
+
+    fn make_record(
+        provider: ProviderKind,
+        id: &str,
+        access: Option<&str>,
+        refresh: Option<&str>,
+        expiry: Option<chrono::DateTime<Utc>>,
+    ) -> AccountRecord {
+        AccountRecord {
+            id: AccountId::parse(id).expect("valid id"),
+            provider,
+            display_name: None,
+            source: AccountSource::Oauth,
+            envelope: CredentialEnvelope {
+                access_token: access.map(|s| SecretString::from(s.to_owned())),
+                refresh_token: refresh.map(|s| SecretString::from(s.to_owned())),
+                id_token: None,
+                expiry,
+                extra: serde_json::Map::new(),
+            },
+            last_updated: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn select_next_account_short_circuits_and_skips_needs_reauth() {
+        let now = Utc::now();
+        let future = now + Duration::hours(1);
+        let past = now - Duration::hours(1);
+
+        assert!(select_next_account(&[], None, now).is_err());
+
+        let single = vec![make_record(
+            ProviderKind::Agy,
+            "only@example.com",
+            Some("a"),
+            Some("r"),
+            Some(future),
+        )];
+        assert_eq!(
+            select_next_account(&single, Some(&single[0].id), now).expect("single"),
+            NextSelection::AlreadyOnlyAccount(single[0].id.clone())
+        );
+
+        let mixed = vec![
+            make_record(
+                ProviderKind::Agy,
+                "a@example.com",
+                Some("a"),
+                Some("r"),
+                Some(future),
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "dead@example.com",
+                Some("expired"),
+                None,
+                Some(past),
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "c@example.com",
+                Some("c"),
+                Some("r"),
+                Some(future),
+            ),
+        ];
+        assert_eq!(
+            select_next_account(&mixed, Some(&mixed[0].id), now).expect("skip dead"),
+            NextSelection::SwitchTo(mixed[2].id.clone())
+        );
+
+        let all_dead = vec![
+            make_record(
+                ProviderKind::Agy,
+                "dead1@example.com",
+                Some("e"),
+                None,
+                Some(past),
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "dead2@example.com",
+                Some("e"),
+                None,
+                Some(past),
+            ),
+        ];
+        assert!(matches!(
+            select_next_account(&all_dead, None, now),
+            Err(AppError::AuthRequired(_))
+        ));
+    }
+
+    #[test]
+    fn import_active_session_supports_claude_and_errors_when_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+
+        assert!(matches!(
+            import_active_session(&vault, &store, ProviderKind::Claude, now),
+            Err(AppError::NotFound(_))
+        ));
+
+        let future_ms = (now + Duration::hours(2)).timestamp_millis();
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-test",
+                    "refreshToken": "sk-ant-rt",
+                    "expiresAt": future_ms
+                }
+            })
+            .to_string(),
+        )
+        .expect("write creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": { "emailAddress": "claude.user@example.com" }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let imported = import_active_session(&vault, &store, ProviderKind::Claude, now)
+            .expect("import active claude session");
+        assert_eq!(imported.as_str(), "claude.user@example.com");
+        assert!(
+            vault
+                .find(ProviderKind::Claude, &imported)
+                .expect("find")
+                .is_some()
+        );
     }
 }

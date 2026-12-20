@@ -62,6 +62,7 @@ enum MockRefreshBehavior {
     Succeed(CredentialEnvelope),
     NeedsReauth(String),
     Transient(String),
+    Unsupported(String),
 }
 
 struct MockRefresher {
@@ -108,6 +109,9 @@ impl TokenRefresher for MockRefresher {
             Some(MockRefreshBehavior::Transient(reason)) => Err(RefreshError::Transient {
                 reason: reason.clone(),
             }),
+            Some(MockRefreshBehavior::Unsupported(reason)) => {
+                Err(RefreshError::Unsupported(reason.clone()))
+            }
             None => Err(RefreshError::Transient {
                 reason: "unconfigured mock refresher".to_owned(),
             }),
@@ -694,4 +698,209 @@ fn successful_refresh_persists_rotated_token_and_preserves_extra() {
         secret_str(persisted.envelope.refresh_token.as_ref()),
         Some("rt_fresh")
     );
+}
+
+#[test]
+fn needs_reauth_without_refresh_token_blocks_unless_forced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.json"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let id_a = AccountId::parse("healthy@example.com").unwrap();
+    let id_b = AccountId::parse("dead@example.com").unwrap();
+
+    let env_a = make_envelope("at_a", "rt_a", now + Duration::hours(1), vec![]);
+    let env_b = CredentialEnvelope {
+        access_token: Some(SecretString::from("expired_only")),
+        refresh_token: None,
+        id_token: None,
+        expiry: Some(now - Duration::minutes(5)),
+        extra: Map::new(),
+    };
+    vault
+        .upsert(make_record(
+            "healthy@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            env_a.clone(),
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            "dead@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            env_b,
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    store.set(ProviderKind::Agy, id_a.clone(), env_a);
+    let refresher = MockRefresher::new();
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    let err = mgr
+        .switch_to(ProviderKind::Agy, &id_b, now, SwitchOptions::default())
+        .expect_err("NeedsReauth must block without --force");
+    assert!(matches!(err, AppError::AuthRequired(_)));
+    assert_eq!(refresher.call_count(&id_b), 0);
+    assert_eq!(
+        store.get(ProviderKind::Agy).unwrap().account_id.as_ref(),
+        Some(&id_a)
+    );
+
+    let outcome = mgr
+        .switch_to(
+            ProviderKind::Agy,
+            &id_b,
+            now,
+            SwitchOptions {
+                force: true,
+                ..SwitchOptions::default()
+            },
+        )
+        .expect("force overrides NeedsReauth");
+    assert!(outcome.forced);
+    assert!(outcome.health.needs_reauth());
+    assert_ne!(outcome.warnings, Vec::<String>::new(), "expected warning");
+    assert_eq!(refresher.call_count(&id_b), 0);
+    assert_eq!(
+        store.get(ProviderKind::Agy).unwrap().account_id.as_ref(),
+        Some(&id_b)
+    );
+}
+
+#[test]
+fn expiring_soon_without_refresh_token_skips_refresher_and_warns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.json"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let id = AccountId::parse("soon@example.com").unwrap();
+    vault
+        .upsert(make_record(
+            "soon@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            CredentialEnvelope {
+                access_token: Some(SecretString::from("still-valid")),
+                refresh_token: None,
+                id_token: None,
+                expiry: Some(now + Duration::seconds(120)),
+                extra: Map::new(),
+            },
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    let refresher = MockRefresher::new();
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    let outcome = mgr
+        .switch_to(ProviderKind::Agy, &id, now, SwitchOptions::default())
+        .expect("expiring soon without refresh_token should succeed");
+    assert_eq!(refresher.call_count(&id), 0);
+    assert_ne!(outcome.warnings, Vec::<String>::new(), "expected warning");
+    assert_eq!(
+        store.get(ProviderKind::Agy).unwrap().account_id.as_ref(),
+        Some(&id)
+    );
+}
+
+#[test]
+fn unsupported_refresh_allows_switch_with_refresh_token_and_blocks_without() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.json"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let id_with_rt = AccountId::parse("claude-rt@example.com").unwrap();
+    let id_no_rt = AccountId::parse("claude-nort@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            "claude-rt@example.com",
+            ProviderKind::Claude,
+            AccountSource::Oauth,
+            make_envelope(
+                "expired_at",
+                "valid_rt",
+                now - Duration::minutes(10),
+                vec![],
+            ),
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            "claude-nort@example.com",
+            ProviderKind::Claude,
+            AccountSource::Oauth,
+            CredentialEnvelope {
+                access_token: Some(SecretString::from("expired_at")),
+                refresh_token: None,
+                id_token: None,
+                expiry: Some(now - Duration::minutes(10)),
+                extra: Map::new(),
+            },
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    let refresher = MockRefresher::new()
+        .with_behavior(
+            id_with_rt.clone(),
+            MockRefreshBehavior::Unsupported("native CLI refreshes on launch".to_owned()),
+        )
+        .with_behavior(
+            id_no_rt.clone(),
+            MockRefreshBehavior::Unsupported("native CLI refreshes on launch".to_owned()),
+        );
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    let outcome = mgr
+        .switch_to(
+            ProviderKind::Claude,
+            &id_with_rt,
+            now,
+            SwitchOptions::default(),
+        )
+        .expect("Unsupported with refresh_token must proceed with warning");
+    assert_eq!(refresher.call_count(&id_with_rt), 1);
+    assert!(!outcome.forced);
+    assert_ne!(outcome.warnings, Vec::<String>::new(), "expected warning");
+
+    let err = mgr
+        .switch_to(
+            ProviderKind::Claude,
+            &id_no_rt,
+            now,
+            SwitchOptions::default(),
+        )
+        .expect_err("NeedsReauth without refresh_token must fail");
+    assert!(matches!(err, AppError::AuthRequired(_)));
 }

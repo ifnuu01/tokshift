@@ -76,13 +76,13 @@ impl TokenRefresher for NoopClaudeRefresher {
         _envelope: &CredentialEnvelope,
     ) -> Result<CredentialEnvelope, RefreshError> {
         if provider != ProviderKind::Claude {
-            return Err(RefreshError::Transient {
-                reason: format!("NoopClaudeRefresher does not support provider {provider}"),
-            });
+            return Err(RefreshError::Unsupported(format!(
+                "NoopClaudeRefresher does not support provider {provider}"
+            )));
         }
-        Err(RefreshError::Transient {
-            reason: "no external Claude token refresh endpoint configured".to_owned(),
-        })
+        Err(RefreshError::Unsupported(
+            "no external Claude token refresh endpoint configured".to_owned(),
+        ))
     }
 }
 
@@ -183,6 +183,16 @@ impl ClaudeCredentialStore {
     /// - If `~/.claude.json` exists and is corrupt or not an object, returns `Err`
     ///   without overwriting the file.
     pub fn sync_oauth_account(&self, oauth_account: &Value) -> Result<(), AppError> {
+        if !self.claude_json_path.exists() {
+            tracing::debug!(
+                path = %self.claude_json_path.display(),
+                "skipping oauthAccount sync because .claude.json does not exist"
+            );
+            return Ok(());
+        }
+
+        let _cj_lock =
+            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
         let Some(mut root) = read_json_object_if_exists(&self.claude_json_path)? else {
             tracing::debug!(
                 path = %self.claude_json_path.display(),
@@ -289,6 +299,17 @@ impl CredentialStore for ClaudeCredentialStore {
     ) -> Result<(), AppError> {
         ensure_claude_provider(provider)?;
 
+        // Acquire sidecar locks in deterministic order before reading to prevent
+        // concurrent `watch` + `switch` from clobbering `mcpOAuth` or settings.
+        let _creds_lock = match &self.backend {
+            CredentialBackend::File { creds_path } => Some(infra_fs::FileLock::acquire(
+                &infra_fs::sidecar_lock_path(creds_path),
+            )?),
+            CredentialBackend::Keychain { .. } => None,
+        };
+        let _claude_json_lock =
+            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+
         let mut root = match self.read_raw_credentials()? {
             Some(raw) => parse_json_object(&raw, "Claude credentials")?,
             None => Map::new(),
@@ -317,7 +338,10 @@ impl CredentialStore for ClaudeCredentialStore {
                 .and_then(|v| v.get(EMAIL_ADDRESS_KEY))
                 .and_then(Value::as_str);
             if current_email != Some(account_id.as_str()) {
-                let mut account_obj = Map::new();
+                let mut account_obj = match cj_root.remove(CLAUDE_OAUTH_ACCOUNT_KEY) {
+                    Some(Value::Object(existing)) => existing,
+                    Some(_) | None => Map::new(),
+                };
                 account_obj.insert(
                     EMAIL_ADDRESS_KEY.to_owned(),
                     Value::String(account_id.as_str().to_owned()),
@@ -358,7 +382,13 @@ fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>,
 }
 
 fn parse_json_object(raw: &str, label: &str) -> Result<Map<String, Value>, AppError> {
-    let value: Value = serde_json::from_str(raw)?;
+    let value: Value = serde_json::from_str(raw).map_err(|err| {
+        AppError::VaultCorrupt(format!(
+            "{label} is not valid JSON (line {}, column {})",
+            err.line(),
+            err.column()
+        ))
+    })?;
     match value {
         Value::Object(map) => Ok(map),
         _ => Err(AppError::InvalidInput(format!(
