@@ -296,10 +296,11 @@ fn draw_account_list(
         return;
     }
 
+    let inner_width = usize::from(area.width.saturating_sub(4));
     let items: Vec<ListItem<'_>> = indices
         .iter()
         .filter_map(|&idx| app.accounts.get(idx))
-        .map(|acc| build_account_item(acc, palette, glyphs))
+        .map(|acc| build_account_item(acc, palette, glyphs, inner_width))
         .collect();
 
     let list = List::new(items)
@@ -310,7 +311,12 @@ fn draw_account_list(
     frame.render_stateful_widget(list, area, &mut app.list_state);
 }
 
-fn build_account_item(acc: &AccountView, palette: Palette, glyphs: Glyphs) -> ListItem<'static> {
+fn build_account_item(
+    acc: &AccountView,
+    palette: Palette,
+    glyphs: Glyphs,
+    inner_width: usize,
+) -> ListItem<'static> {
     let marker = if acc.is_active {
         glyphs.active
     } else {
@@ -329,9 +335,17 @@ fn build_account_item(acc: &AccountView, palette: Palette, glyphs: Glyphs) -> Li
     let badge = format_health_badge(&acc.token_health);
     let badge_color = palette.health_color(&acc.token_health);
 
+    let stale_len = if acc.is_stale { 6 } else { 0 };
+    let refreshing_len = if acc.is_refreshing { 4 } else { 0 };
+    // Reserve space for cursor (2) + marker (2) + " [badge] " + score + optional tags.
+    let fixed_len =
+        2 + 2 + badge.chars().count() + 4 + score_text.chars().count() + stale_len + refreshing_len;
+    let max_label = inner_width.saturating_sub(fixed_len).max(10);
+    let label = truncate(acc.label(), max_label);
+
     let mut spans = vec![
         Span::styled(format!("{marker} "), palette.level_style(marker_color)),
-        Span::styled(acc.label().to_owned(), palette.text_style()),
+        Span::styled(label, palette.text_style()),
         Span::raw(" "),
         Span::styled(format!("[{badge}]"), palette.level_style(badge_color)),
         Span::raw(" "),
@@ -468,9 +482,15 @@ fn render_bucket_line(
     let countdown = format_countdown(bucket.reset_at, now);
     let color = palette.pct_color(pct);
 
+    let clean_label = bucket
+        .label
+        .trim()
+        .strip_suffix(" Remaining")
+        .unwrap_or_else(|| bucket.label.trim());
+
     Line::from(vec![
         Span::styled(
-            format!("  {:<18} ", truncate(&bucket.label, 18)),
+            format!("  {:<18} ", truncate(clean_label, 18)),
             palette.text_style(),
         ),
         Span::styled(bar, palette.level_style(color)),
@@ -522,7 +542,11 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         }
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
-            " j/k move  Enter switch  b best  r refresh  R all  s sync  d del  / filter  ? help  q quit "
+            if area.width < 82 {
+                " j/k  Enter  b:best  r/R:ref  s:sync  d:del  /:find  ?:help  q:quit "
+            } else {
+                " j/k move  Enter switch  b best  r refresh  R all  s sync  d del  / filter  ? help  q quit "
+            }
         }
     };
     frame.render_widget(Paragraph::new(hints).style(palette.muted_style()), area);
