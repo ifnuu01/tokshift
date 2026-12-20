@@ -85,6 +85,13 @@ impl HttpClient {
         .await
     }
 
+    /// Sends an unauthenticated GET request with bounded retry strictly on
+    /// transient network errors, HTTP 429, or HTTP 5xx.
+    pub async fn get(&self, url: &str) -> Result<HttpResponse, AppError> {
+        self.execute_with_retry("GET", url, || self.inner.get(url))
+            .await
+    }
+
     /// Sends an authenticated GET request with a `Bearer` token header and bounded retry.
     pub async fn get_bearer(
         &self,

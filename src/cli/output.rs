@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::{Cli, OutputFormat, RuntimePaths, error_kind, format_error_message};
 use crate::core::guard::GuardDecision;
 use crate::core::scoring::score_report;
+use crate::core::update::{InstallMethod, UpdateCheckResult, UpdateSource};
 use crate::core::{
     AccountId, AccountSource, AppConfig, ProviderKind, QuotaGroup, QuotaReport, ScoringConfig,
     SwitchOutcome, TokenHealth, VaultIntegrity,
@@ -140,6 +141,19 @@ struct VaultCheckPayload {
     account_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+}
+
+/// Update check JSON response payload.
+#[derive(Debug, Serialize)]
+struct UpdatePayload<'a> {
+    status: &'static str,
+    current_version: &'a str,
+    latest_version: &'a str,
+    update_available: bool,
+    source: UpdateSource,
+    release_url: Option<&'a str>,
+    install_method: InstallMethod,
+    upgrade_hint: &'a str,
 }
 
 /// Writes an error according to the CLI output format.
@@ -445,6 +459,48 @@ pub fn render_config_path(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
     writeln!(out, "cache:  {}", paths.cache.display())?;
     writeln!(out, "event:  {}", paths.event.display())?;
     Ok(())
+}
+
+/// Renders `update` / `update --check` in JSON or human-readable text mode.
+pub fn render_update(cli: &Cli, result: &UpdateCheckResult) -> Result<()> {
+    if cli.effective_format() == OutputFormat::Json {
+        let payload = UpdatePayload {
+            status: "ok",
+            current_version: &result.current_version,
+            latest_version: &result.latest_version,
+            update_available: result.update_available,
+            source: result.source,
+            release_url: result.release_url.as_deref(),
+            install_method: result.install_method,
+            upgrade_hint: &result.upgrade_hint,
+        };
+        return write_json(&payload);
+    }
+
+    let mut out = io::stdout().lock();
+    writeln!(out, "current version: {}", result.current_version)?;
+    writeln!(
+        out,
+        "latest version:  {} ({})",
+        result.latest_version, result.source
+    )?;
+    if result.update_available {
+        writeln!(out, "status:          update available")?;
+        writeln!(out, "upgrade:         {}", result.upgrade_hint)?;
+    } else {
+        writeln!(out, "status:          up to date")?;
+    }
+    Ok(())
+}
+
+/// Writes a single subtle cached update hint line to stderr without touching stdout.
+pub fn render_update_hint(result: &UpdateCheckResult) {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "hint: update available ({} -> {}); {}",
+        result.current_version, result.latest_version, result.upgrade_hint
+    );
 }
 
 fn source_label(source: &AccountSource) -> &'static str {
