@@ -159,33 +159,45 @@ fn json_error_schema_returned_on_failure() {
 }
 
 #[test]
-fn phase_2_providers_fail_gracefully_without_panic() {
+fn multi_provider_status_works_and_unsupported_sync_fails_cleanly() {
     let dir = TempDir::new().unwrap();
 
-    cli_cmd(dir.path())
-        .args(["--provider", "claude", "status"])
+    let claude_out = cli_cmd(dir.path())
+        .args(["--provider", "claude", "status", "--json"])
         .assert()
-        .failure()
-        .stdout(is_empty())
-        .stderr(contains(
-            "provider 'claude' is not yet implemented in this build (Phase 2)",
-        ));
+        .success()
+        .get_output()
+        .clone();
+    let claude_json: Value = serde_json::from_slice(&claude_out.stdout).unwrap();
+    assert_eq!(claude_json["status"], "ok");
+    assert_eq!(claude_json["provider"], "claude");
 
     let codex_out = cli_cmd(dir.path())
         .args(["--provider", "codex", "status", "--json"])
         .assert()
+        .success()
+        .get_output()
+        .clone();
+    let codex_json: Value = serde_json::from_slice(&codex_out.stdout).unwrap();
+    assert_eq!(codex_json["status"], "ok");
+    assert_eq!(codex_json["provider"], "codex");
+
+    cli_cmd(dir.path())
+        .args(["--provider", "claude", "sync"])
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains("IDE sync is not supported for provider 'claude'"));
+
+    let codex_sync = cli_cmd(dir.path())
+        .args(["--provider", "codex", "sync", "--json"])
+        .assert()
         .failure()
         .get_output()
         .clone();
-    let parsed: Value = serde_json::from_slice(&codex_out.stdout).unwrap();
+    let parsed: Value = serde_json::from_slice(&codex_sync.stdout).unwrap();
     assert_eq!(parsed["status"], "error");
     assert_eq!(parsed["kind"], "unsupported");
-    assert!(
-        parsed["message"]
-            .as_str()
-            .unwrap()
-            .contains("provider 'codex' is not yet implemented in this build (Phase 2)")
-    );
 }
 
 #[test]

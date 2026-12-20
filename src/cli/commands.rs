@@ -18,7 +18,10 @@ use crate::core::cache::QuotaCache;
 use crate::core::guard::{GuardContext, GuardMode, WatchConfig, evaluate_guard, run_watch_loop};
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
-use crate::core::session::{CredentialStore, SessionManager, SwitchOptions, classify_token_health};
+use crate::core::session::{
+    CredentialStore, RefreshError, SessionManager, SwitchOptions, TokenRefresher,
+    classify_token_health,
+};
 use crate::core::vault::{AccountRecord, AccountSource, VaultData, VaultIntegrity, VaultStore};
 use crate::core::{
     AccountId, AppConfig, AppError, CredentialEnvelope, GuardConfig, ProviderKind, QuotaReport,
@@ -28,17 +31,30 @@ use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
 use crate::infra::notify::{DesktopNotifier, NoopNotifier};
 use crate::providers::agy::{AgyKeyringStore, AgyOAuthClient, OAuthCredentials, OAuthEndpoints};
+use crate::providers::claude::{ClaudeCredentialStore, NoopClaudeRefresher};
+use crate::providers::codex::{CodexCredentialStore, envelope_from_api_key};
+
+/// No-op token refresher for Codex so `SessionManager` still performs
+/// Capture-Before-Switch without inventing an unconfigured OAuth endpoint.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct NoopCodexRefresher;
+
+impl TokenRefresher for NoopCodexRefresher {
+    fn refresh(
+        &self,
+        _provider: ProviderKind,
+        _account_id: &AccountId,
+        _envelope: &CredentialEnvelope,
+    ) -> Result<CredentialEnvelope, RefreshError> {
+        Err(RefreshError::Transient {
+            reason: "no external Codex token refresh endpoint configured".to_owned(),
+        })
+    }
+}
 
 /// Dispatches a parsed [`Cli`] invocation to its command handler.
 pub async fn execute(cli: &Cli) -> Result<()> {
     let provider = cli.provider.to_kind();
-    if provider != ProviderKind::Agy {
-        return Err(AppError::Unsupported(format!(
-            "provider '{provider}' is not yet implemented in this build (Phase 2)"
-        ))
-        .into());
-    }
-
     let paths = RuntimePaths::resolve();
 
     let Some(command) = &cli.command else {
@@ -105,15 +121,25 @@ fn is_isolated_mode() -> bool {
     std::env::var_os(ENV_KEY_HEX).is_some_and(|v| !v.is_empty())
 }
 
-fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
+pub(super) fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
     if is_isolated_mode() {
         return None;
     }
-    AgyKeyringStore::default()
-        .read_active(provider)
-        .ok()
-        .flatten()
-        .and_then(|active| active.account_id)
+    match provider {
+        ProviderKind::Agy => AgyKeyringStore::default()
+            .read_active(provider)
+            .ok()
+            .flatten()
+            .and_then(|active| active.account_id),
+        ProviderKind::Claude => ClaudeCredentialStore::default_paths()
+            .ok()
+            .and_then(|store| store.read_active(provider).ok().flatten())
+            .and_then(|active| active.account_id),
+        ProviderKind::Codex => CodexCredentialStore::default_paths()
+            .ok()
+            .and_then(|store| store.read_active(provider).ok().flatten())
+            .and_then(|active| active.account_id),
+    }
 }
 
 fn load_accounts_or_empty(
@@ -178,24 +204,49 @@ fn build_oauth_client() -> Result<AgyOAuthClient> {
     ))
 }
 
+pub(super) fn switch_provider_account(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target_id: &AccountId,
+    force: bool,
+) -> Result<crate::core::session::SwitchOutcome> {
+    let vault = open_vault(paths)?;
+    let opts = SwitchOptions {
+        force,
+        ..SwitchOptions::default()
+    };
+    let now = Utc::now();
+
+    let outcome = match provider {
+        ProviderKind::Agy => {
+            let store = AgyKeyringStore::default();
+            let refresher = build_oauth_client()?;
+            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+            session.switch_to(provider, target_id, now, opts)
+        }
+        ProviderKind::Claude => {
+            let store = ClaudeCredentialStore::default_paths()?;
+            let refresher = NoopClaudeRefresher;
+            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+            session.switch_to(provider, target_id, now, opts)
+        }
+        ProviderKind::Codex => {
+            let store = CodexCredentialStore::default_paths()?;
+            let refresher = NoopCodexRefresher;
+            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+            session.switch_to(provider, target_id, now, opts)
+        }
+    };
+    outcome.map_err(map_switch_error)
+}
+
 fn build_session_and_switch(
     cli: &Cli,
     provider: ProviderKind,
     paths: &RuntimePaths,
     target_id: &AccountId,
 ) -> Result<()> {
-    let vault = open_vault(paths)?;
-    let store = AgyKeyringStore::default();
-    let refresher = build_oauth_client()?;
-    let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
-    let opts = SwitchOptions {
-        force: cli.force,
-        ..SwitchOptions::default()
-    };
-
-    let outcome = session
-        .switch_to(provider, target_id, Utc::now(), opts)
-        .map_err(map_switch_error)?;
+    let outcome = switch_provider_account(provider, paths, target_id, cli.force)?;
     output::render_switch(cli, &outcome)
 }
 
@@ -343,7 +394,7 @@ async fn cmd_usage(
         let report = match cache.get_fresh(&acc.id, now) {
             Some(fresh) => Some(fresh),
             None => {
-                if is_active {
+                if is_active && provider == ProviderKind::Agy {
                     match fetcher.fetch_quota(&acc.id, now).await {
                         Ok(live) => {
                             let _ = cache.insert(live.clone(), now);
@@ -388,6 +439,38 @@ async fn cmd_usage(
     output::render_usage(cli, &payload)
 }
 
+fn cmd_add_codex_api_key(
+    cli: &Cli,
+    vault: &VaultStore<RuntimeKeyProvider>,
+    raw_key: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("API key must not be empty".to_owned()).into());
+    }
+    let id = AccountId::parse("codex-api-key")?;
+    let envelope = envelope_from_api_key(SecretString::from(trimmed.to_owned()));
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider: ProviderKind::Codex,
+        display_name: Some("Codex API Key".to_owned()),
+        source: AccountSource::Manual,
+        envelope,
+        last_updated: now,
+    })?;
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": ProviderKind::Codex,
+            "email": id.as_str(),
+            "source": "manual"
+        }))
+    } else {
+        output::write_stdout_line(&format!("Added account {id} (Codex API key)."))
+    }
+}
+
 async fn cmd_add(
     cli: &Cli,
     provider: ProviderKind,
@@ -397,6 +480,19 @@ async fn cmd_add(
 ) -> Result<()> {
     let vault = open_vault(paths)?;
     let now = Utc::now();
+
+    if provider == ProviderKind::Codex
+        && let Some(raw_key) = token
+    {
+        return cmd_add_codex_api_key(cli, &vault, raw_key, now);
+    }
+
+    if provider != ProviderKind::Agy {
+        return Err(AppError::Unsupported(format!(
+            "interactive login for provider '{provider}' is not supported; sign in via the native '{provider}' CLI first"
+        ))
+        .into());
+    }
 
     if let Some(raw_token) = token {
         let trimmed = raw_token.trim();
@@ -485,6 +581,12 @@ async fn cmd_add(
 }
 
 async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    if provider != ProviderKind::Agy {
+        return Err(AppError::Unsupported(format!(
+            "IDE sync is not supported for provider '{provider}'"
+        ))
+        .into());
+    }
     let ide_paths = ide_sqlite::find_ide_paths()?;
     let vault = open_vault(paths)?;
     let mut data: VaultData = if vault.path().exists() {

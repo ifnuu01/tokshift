@@ -11,13 +11,11 @@ use super::{Cli, RuntimePaths, load_config_or_default};
 use crate::core::cache::QuotaCache;
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
-use crate::core::session::{CredentialStore, SessionManager, SwitchOptions, classify_token_health};
+use crate::core::session::{SwitchOptions, classify_token_health};
 use crate::core::vault::VaultStore;
 use crate::core::{AccountId, AppConfig, ProviderKind};
-use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
 use crate::infra::process::find_running_processes_by_name;
-use crate::providers::agy::{AgyKeyringStore, AgyOAuthClient, OAuthCredentials, OAuthEndpoints};
 use crate::tui::{AccountView, App, BannerSeverity, BgCommand, BgEvent, TuiOptions};
 
 /// Builds initial TUI state, spawns the bounded background worker, and runs the TUI.
@@ -74,14 +72,7 @@ fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
 }
 
 fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
-    if std::env::var_os(super::ENV_KEY_HEX).is_some_and(|v| !v.is_empty()) {
-        return None;
-    }
-    AgyKeyringStore::default()
-        .read_active(provider)
-        .ok()
-        .flatten()
-        .and_then(|active| active.account_id)
+    super::commands::read_active_email(provider)
 }
 
 fn load_account_views(
@@ -203,24 +194,8 @@ async fn handle_switch(
 ) -> BgEvent {
     let target_clone = target_id.clone();
     let res = spawn_blocking(move || -> Result<String> {
-        let vault = open_vault(&paths)?;
-        let store = AgyKeyringStore::default();
-        let http = HttpClient::new()?;
-        let refresher = AgyOAuthClient::new(
-            http,
-            OAuthEndpoints::default(),
-            OAuthCredentials::from_env_or_default(),
-        );
-        let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
-        let outcome = session.switch_to(
-            provider,
-            &target_clone,
-            Utc::now(),
-            SwitchOptions {
-                force,
-                ..SwitchOptions::default()
-            },
-        )?;
+        let outcome =
+            super::commands::switch_provider_account(provider, &paths, &target_clone, force)?;
         Ok(format!("Switched to {}", outcome.account_id))
     })
     .await;
