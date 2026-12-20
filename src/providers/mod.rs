@@ -5,6 +5,7 @@
 //! implement unsupported features.
 
 pub mod agy;
+pub mod claude;
 
 use serde::{Deserialize, Serialize};
 
