@@ -30,6 +30,10 @@ pub const ENV_CACHE_PATH: &str = "AGY_SWITCH_CACHE_PATH";
 pub const ENV_EVENT_PATH: &str = "AGY_SWITCH_EVENT_PATH";
 /// Environment variable supplying a 32-byte hex master key (isolated tests).
 pub const ENV_KEY_HEX: &str = "AGY_SWITCH_KEY_HEX";
+/// Environment variable overriding the update check cache JSON file path.
+pub const ENV_UPDATE_CACHE_PATH: &str = "AGY_SWITCH_UPDATE_CACHE_PATH";
+/// Environment variable disabling passive update hints when set to `1` or `true`.
+pub const ENV_NO_UPDATE_CHECK: &str = "AGY_SWITCH_NO_UPDATE_CHECK";
 
 /// Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex.
 #[derive(Debug, Parser)]
@@ -235,6 +239,13 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+
+    /// Check for a newer agy-switch release without overwriting binaries.
+    Update {
+        /// Check for updates without modifying any files or binaries.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 /// Subcommands under `agy-switch vault`.
@@ -260,6 +271,7 @@ pub struct RuntimePaths {
     pub config: PathBuf,
     pub cache: PathBuf,
     pub event: PathBuf,
+    pub update_cache: PathBuf,
 }
 
 impl RuntimePaths {
@@ -286,6 +298,8 @@ impl RuntimePaths {
             }),
             event: env_path(ENV_EVENT_PATH)
                 .unwrap_or_else(|| home_dir.join(".agy-switch").join("active_switch.json")),
+            update_cache: env_path(ENV_UPDATE_CACHE_PATH)
+                .unwrap_or_else(|| data_dir.join("agy-switch").join("update_check.json")),
         }
     }
 }

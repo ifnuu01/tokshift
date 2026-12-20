@@ -8,6 +8,7 @@ pub mod model;
 pub mod quota;
 pub mod scoring;
 pub mod session;
+pub mod update;
 pub mod vault;
 
 pub use config::{AppConfig, GuardConfig, QuotaConfig, ScoringConfig, TuiConfig, WindowWeights};

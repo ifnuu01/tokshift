@@ -11,8 +11,8 @@ use super::output::{
     self, AccountStatusView, QuotaJson, StatusPayload, UsageAccountEntry, UsagePayload,
 };
 use super::{
-    BrowserChoice, Cli, Command, ConfigCommand, ENV_KEY_HEX, OutputFormat, RuntimeKeyProvider,
-    RuntimePaths, VaultCommand, load_config_or_default, parse_duration_str,
+    BrowserChoice, Cli, Command, ConfigCommand, ENV_KEY_HEX, ENV_NO_UPDATE_CHECK, OutputFormat,
+    RuntimeKeyProvider, RuntimePaths, VaultCommand, load_config_or_default, parse_duration_str,
 };
 use crate::core::cache::QuotaCache;
 use crate::core::guard::{GuardContext, GuardMode, WatchConfig, evaluate_guard, run_watch_loop};
@@ -21,6 +21,10 @@ use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
     CredentialStore, RefreshError, SessionManager, SwitchOptions, TokenRefresher,
     classify_token_health,
+};
+use crate::core::update::{
+    UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
+    is_update_check_disabled,
 };
 use crate::core::vault::{AccountRecord, AccountSource, VaultData, VaultIntegrity, VaultStore};
 use crate::core::{
@@ -68,7 +72,8 @@ pub async fn execute(cli: &Cli) -> Result<()> {
         };
     };
 
-    match command {
+    let is_update_cmd = matches!(command, Command::Update { .. });
+    let outcome = match command {
         Command::Status => cmd_status(cli, provider, &paths),
         Command::Switch { target } => cmd_switch(cli, provider, &paths, target),
         Command::Best => cmd_best(cli, provider, &paths),
@@ -102,7 +107,14 @@ pub async fn execute(cli: &Cli) -> Result<()> {
         Command::Config {
             command: ConfigCommand::Path,
         } => output::render_config_path(cli, &paths),
+        Command::Update { check: _ } => cmd_update(cli, &paths).await,
+    };
+
+    if outcome.is_ok() && !is_update_cmd {
+        maybe_print_update_hint(cli, &paths);
     }
+
+    outcome
 }
 
 fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvider>> {
@@ -803,4 +815,44 @@ fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
         return Err(AppError::VaultCorrupt(reason).into());
     }
     output::render_vault_check(cli, paths, &integrity)
+}
+
+async fn cmd_update(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
+    let http = HttpClient::new()?;
+    let endpoints = UpdateEndpoints::from_env_or_default();
+    let install_method = detect_current_install_method();
+    let result = check_for_update(
+        &http,
+        &endpoints,
+        env!("CARGO_PKG_VERSION"),
+        install_method,
+        Utc::now(),
+    )
+    .await?;
+
+    let cache = UpdateCache::with_default_ttl(paths.update_cache.clone());
+    if let Err(err) = cache.write(&result) {
+        tracing::warn!(
+            path = %cache.path().display(),
+            error = %err,
+            "failed to persist update check cache"
+        );
+    }
+
+    output::render_update(cli, &result)
+}
+
+fn maybe_print_update_hint(cli: &Cli, paths: &RuntimePaths) {
+    if cli.silent || cli.effective_format() == OutputFormat::Json {
+        return;
+    }
+    if is_update_check_disabled(std::env::var(ENV_NO_UPDATE_CHECK).ok().as_deref()) {
+        return;
+    }
+    let cache = UpdateCache::with_default_ttl(paths.update_cache.clone());
+    if let Some(cached) = cache.read_fresh(Utc::now())
+        && cached.update_available
+    {
+        output::render_update_hint(&cached);
+    }
 }
