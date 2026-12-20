@@ -32,9 +32,9 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Option<Action> {
     match mode {
         InputMode::Normal => map_normal_key(key.code),
         InputMode::Filter { .. } => map_filter_key(key.code),
-        InputMode::ConfirmDelete { .. } | InputMode::ConfirmGlobalRefresh { .. } => {
-            map_confirm_key(key.code)
-        }
+        InputMode::ConfirmDelete { .. }
+        | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::ConfirmOrcaReload { .. } => map_confirm_key(key.code),
         InputMode::Help => map_help_key(key.code),
     }
 }
@@ -48,6 +48,7 @@ fn map_normal_key(code: KeyCode) -> Option<Action> {
         KeyCode::Char('r') => Some(Action::RefreshActive),
         KeyCode::Char('R') => Some(Action::RefreshAll),
         KeyCode::Char('s') => Some(Action::SyncIde),
+        KeyCode::Char('l') => Some(Action::RequestOrcaReload),
         KeyCode::Char('a') => Some(Action::AddInfo),
         KeyCode::Char('d') => Some(Action::RequestDelete),
         KeyCode::Char('/') => Some(Action::OpenFilter),

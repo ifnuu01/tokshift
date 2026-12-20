@@ -59,9 +59,20 @@ impl AccountView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
-    Filter { query: String },
-    ConfirmDelete { account_id: AccountId },
-    ConfirmGlobalRefresh { running_pids: Vec<u32> },
+    Filter {
+        query: String,
+    },
+    ConfirmDelete {
+        account_id: AccountId,
+    },
+    ConfirmGlobalRefresh {
+        running_pids: Vec<u32>,
+    },
+    ConfirmOrcaReload {
+        handle: String,
+        title: String,
+        resume_command: String,
+    },
     Help,
 }
 
@@ -91,6 +102,8 @@ pub enum BgCommand {
     SwitchBest,
     SyncIde,
     DeleteAccount(AccountId),
+    ProbeOrcaReload,
+    ConfirmOrcaReload { handle: String },
 }
 
 /// Events sent back from the background async worker to the UI thread.
@@ -126,6 +139,11 @@ pub enum BgEvent {
         running_agy_pids: Vec<u32>,
         message: Option<(BannerSeverity, String)>,
     },
+    OrcaReloadCandidate {
+        handle: String,
+        title: String,
+        resume_command: String,
+    },
     StatusMessage {
         severity: BannerSeverity,
         message: String,
@@ -142,6 +160,7 @@ pub enum Action {
     RefreshActive,
     RefreshAll,
     SyncIde,
+    RequestOrcaReload,
     AddInfo,
     RequestDelete,
     OpenFilter,
@@ -205,6 +224,7 @@ impl App {
             InputMode::Normal
             | InputMode::ConfirmDelete { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
             | InputMode::Help => return (0..self.accounts.len()).collect(),
         };
 
@@ -272,6 +292,7 @@ impl App {
             }
             InputMode::ConfirmDelete { .. } => self.handle_confirm_delete_action(action),
             InputMode::ConfirmGlobalRefresh { .. } => self.handle_confirm_refresh_action(action),
+            InputMode::ConfirmOrcaReload { .. } => self.handle_confirm_orca_reload_action(action),
             InputMode::Help => {
                 self.handle_help_action(action);
                 None
@@ -309,6 +330,10 @@ impl App {
             Action::SyncIde => {
                 self.set_banner(BannerSeverity::Info, "Syncing accounts from IDE...");
                 Some(BgCommand::SyncIde)
+            }
+            Action::RequestOrcaReload => {
+                self.set_banner(BannerSeverity::Info, "Inspecting Orca panes...");
+                Some(BgCommand::ProbeOrcaReload)
             }
             Action::AddInfo => {
                 self.set_banner(
@@ -385,6 +410,7 @@ impl App {
             | Action::RefreshActive
             | Action::RefreshAll
             | Action::SyncIde
+            | Action::RequestOrcaReload
             | Action::AddInfo
             | Action::RequestDelete
             | Action::OpenFilter
@@ -399,6 +425,7 @@ impl App {
             InputMode::Normal
             | InputMode::Filter { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
             | InputMode::Help => return None,
         };
 
@@ -419,6 +446,7 @@ impl App {
             | Action::RefreshActive
             | Action::RefreshAll
             | Action::SyncIde
+            | Action::RequestOrcaReload
             | Action::AddInfo
             | Action::RequestDelete
             | Action::OpenFilter
@@ -452,6 +480,46 @@ impl App {
             | Action::RefreshActive
             | Action::RefreshAll
             | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::AddInfo
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => None,
+        }
+    }
+
+    fn handle_confirm_orca_reload_action(&mut self, action: Action) -> Option<BgCommand> {
+        let handle = match &self.mode {
+            InputMode::ConfirmOrcaReload { handle, .. } => handle.clone(),
+            InputMode::Normal
+            | InputMode::Filter { .. }
+            | InputMode::ConfirmDelete { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::Help => return None,
+        };
+
+        match action {
+            Action::ConfirmYes => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Reloading Orca pane...");
+                Some(BgCommand::ConfirmOrcaReload { handle })
+            }
+            Action::ConfirmNo | Action::Quit => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Orca pane reload cancelled.");
+                None
+            }
+            Action::Up
+            | Action::Down
+            | Action::Select
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
             | Action::AddInfo
             | Action::RequestDelete
             | Action::OpenFilter
@@ -473,6 +541,7 @@ impl App {
             | Action::RefreshActive
             | Action::RefreshAll
             | Action::SyncIde
+            | Action::RequestOrcaReload
             | Action::AddInfo
             | Action::RequestDelete
             | Action::OpenFilter
@@ -605,32 +674,19 @@ impl App {
                 accounts,
                 running_agy_pids,
                 message,
+            } => self.apply_state_reloaded(accounts, running_agy_pids, message),
+            BgEvent::OrcaReloadCandidate {
+                handle,
+                title,
+                resume_command,
             } => {
-                let previously_selected_id = self.selected_account().map(|a| a.id.clone());
-                self.accounts = accounts;
-                self.running_agy_pids = running_agy_pids;
-                self.mark_all_refreshing(false);
-
-                if let Some(prev_id) = previously_selected_id
-                    && let Some(pos) = self.accounts.iter().position(|a| a.id == prev_id)
-                {
-                    let filtered = self.filtered_indices();
-                    if let Some(filtered_pos) = filtered.iter().position(|&idx| idx == pos) {
-                        self.list_state.select(Some(filtered_pos));
-                    } else {
-                        self.clamp_selection();
-                    }
-                } else {
-                    self.clamp_selection();
-                }
-
-                if let Some((severity, text)) = message {
-                    if severity == BannerSeverity::Error {
-                        self.last_error = Some(text.clone());
-                    } else {
-                        self.last_error = None;
-                    }
-                    self.set_banner(severity, text);
+                if self.mode == InputMode::Normal {
+                    self.banner = None;
+                    self.mode = InputMode::ConfirmOrcaReload {
+                        handle,
+                        title,
+                        resume_command,
+                    };
                 }
             }
             BgEvent::StatusMessage { severity, message } => {
@@ -642,6 +698,40 @@ impl App {
                 }
                 self.set_banner(severity, message);
             }
+        }
+    }
+
+    fn apply_state_reloaded(
+        &mut self,
+        accounts: Vec<AccountView>,
+        running_agy_pids: Vec<u32>,
+        message: Option<(BannerSeverity, String)>,
+    ) {
+        let previously_selected_id = self.selected_account().map(|a| a.id.clone());
+        self.accounts = accounts;
+        self.running_agy_pids = running_agy_pids;
+        self.mark_all_refreshing(false);
+
+        if let Some(prev_id) = previously_selected_id
+            && let Some(pos) = self.accounts.iter().position(|a| a.id == prev_id)
+        {
+            let filtered = self.filtered_indices();
+            if let Some(filtered_pos) = filtered.iter().position(|&idx| idx == pos) {
+                self.list_state.select(Some(filtered_pos));
+            } else {
+                self.clamp_selection();
+            }
+        } else {
+            self.clamp_selection();
+        }
+
+        if let Some((severity, text)) = message {
+            if severity == BannerSeverity::Error {
+                self.last_error = Some(text.clone());
+            } else {
+                self.last_error = None;
+            }
+            self.set_banner(severity, text);
         }
     }
 }

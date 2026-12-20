@@ -1,6 +1,7 @@
 //! Command execution handlers bridging [`crate::cli::Cli`] to core domain APIs.
 
 use std::io::{self, IsTerminal, Read, Write};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +15,18 @@ use super::output::{
     self, AccountStatusView, QuotaJson, StatusPayload, UsageAccountEntry, UsagePayload,
 };
 use super::{
-    BrowserChoice, Cli, Command, ConfigCommand, ENV_KEY_HEX, ENV_NO_UPDATE_CHECK, OutputFormat,
-    RuntimeKeyProvider, RuntimePaths, VaultCommand, load_config_or_default, parse_duration_str,
+    BrowserChoice, Cli, Command, ConfigCommand, ENV_KEY_HEX, ENV_NO_UPDATE_CHECK, LiveSwitchArgs,
+    OutputFormat, RuntimeKeyProvider, RuntimePaths, VaultCommand, load_config_or_default,
+    parse_duration_str,
 };
 use crate::core::cache::QuotaCache;
 use crate::core::guard::{
     AllowSwap, GuardContext, GuardMode, InspectSwapCoordinator, InspectSwapDeps, WatchConfig,
     evaluate_guard, inspect_inactive_accounts, run_watch_loop,
+};
+use crate::core::live_switch::{
+    AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, coordinate_live_switch,
+    launch_provider_command,
 };
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
@@ -41,6 +47,7 @@ use crate::infra::fs as infra_fs;
 use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
 use crate::infra::notify::{DesktopNotifier, NoopNotifier};
+use crate::infra::orca::CliOrcaClient;
 use crate::providers::agy::{
     AgyKeyringStore, AgyOAuthClient, BrowserOpenMode, OAuthCredentials, OAuthEndpoints,
     ensure_default_auth_method,
@@ -69,12 +76,12 @@ impl TokenRefresher for NoopCodexRefresher {
 }
 
 /// Dispatches a parsed [`Cli`] invocation to its command handler.
-pub async fn execute(cli: &Cli) -> Result<()> {
+pub async fn execute(cli: &Cli) -> Result<ExitCode> {
     let provider = cli.provider.to_kind();
     let paths = RuntimePaths::resolve();
 
     let Some(command) = &cli.command else {
-        return if cli.effective_format() == OutputFormat::Json
+        let res = if cli.effective_format() == OutputFormat::Json
             || !std::io::stdin().is_terminal()
             || !std::io::stdout().is_terminal()
         {
@@ -82,61 +89,72 @@ pub async fn execute(cli: &Cli) -> Result<()> {
         } else {
             super::tui_bridge::launch(cli, provider, &paths).await
         };
+        return res.map(|()| ExitCode::SUCCESS);
     };
 
     let is_update_cmd = matches!(command, Command::Update { .. });
-    let outcome = match command {
-        Command::Status => cmd_status(cli, provider, &paths),
-        Command::Switch { target, source } => {
-            cmd_switch(cli, provider, &paths, target, source.to_core())
-        }
-        Command::Best => cmd_best(cli, provider, &paths),
-        Command::Next => cmd_next(cli, provider, &paths),
-        Command::Usage { target, all } => {
-            cmd_usage(cli, provider, &paths, target.as_deref(), *all).await
-        }
+    let outcome: Result<ExitCode> = match command {
+        Command::Status => cmd_status(cli, provider, &paths).map(|()| ExitCode::SUCCESS),
+        Command::Switch {
+            target,
+            source,
+            live,
+        } => cmd_switch(cli, provider, &paths, target, source.to_core(), live),
+        Command::Best { live } => cmd_best(cli, provider, &paths, live),
+        Command::Next { live } => cmd_next(cli, provider, &paths, live),
+        Command::Run { args } => cmd_run(provider, args),
+        Command::Usage { target, all } => cmd_usage(cli, provider, &paths, target.as_deref(), *all)
+            .await
+            .map(|()| ExitCode::SUCCESS),
         Command::Add {
             token,
             token_stdin,
             browser,
-        } => {
-            cmd_add(
-                cli,
-                provider,
-                &paths,
-                token.as_deref(),
-                *token_stdin,
-                *browser,
-            )
+        } => cmd_add(
+            cli,
+            provider,
+            &paths,
+            token.as_deref(),
+            *token_stdin,
+            *browser,
+        )
+        .await
+        .map(|()| ExitCode::SUCCESS),
+        Command::Sync => cmd_sync(cli, provider, &paths)
             .await
+            .map(|()| ExitCode::SUCCESS),
+        Command::Remove { target } => {
+            cmd_remove(cli, provider, &paths, target).map(|()| ExitCode::SUCCESS)
         }
-        Command::Sync => cmd_sync(cli, provider, &paths).await,
-        Command::Remove { target } => cmd_remove(cli, provider, &paths, target),
         Command::Guard { threshold, dry_run } => {
-            cmd_guard(cli, provider, &paths, *threshold, *dry_run).await
+            cmd_guard(cli, provider, &paths, *threshold, *dry_run)
+                .await
+                .map(|()| ExitCode::SUCCESS)
         }
         Command::Watch {
             interval,
             threshold,
             dry_run,
             once,
-        } => cmd_watch(cli, provider, &paths, interval, *threshold, *dry_run, *once).await,
+        } => cmd_watch(cli, provider, &paths, interval, *threshold, *dry_run, *once)
+            .await
+            .map(|()| ExitCode::SUCCESS),
         Command::Vault {
             command: VaultCommand::Check,
-        } => cmd_vault_check(cli, &paths),
+        } => cmd_vault_check(cli, &paths).map(|()| ExitCode::SUCCESS),
         Command::Config {
             command: ConfigCommand::Show,
         } => {
             let config = load_config_or_default(&paths)?;
-            output::render_config_show(cli, &config)
+            output::render_config_show(cli, &config).map(|()| ExitCode::SUCCESS)
         }
         Command::Config {
             command: ConfigCommand::Path,
-        } => output::render_config_path(cli, &paths),
-        Command::Update { check: _ } => cmd_update(cli, &paths).await,
+        } => output::render_config_path(cli, &paths).map(|()| ExitCode::SUCCESS),
+        Command::Update { check: _ } => cmd_update(cli, &paths).await.map(|()| ExitCode::SUCCESS),
     };
 
-    if outcome.is_ok() && !is_update_cmd {
+    if outcome.is_ok() && !is_update_cmd && !matches!(command, Command::Run { .. }) {
         maybe_print_update_hint(cli, &paths);
     }
 
@@ -291,15 +309,46 @@ pub(super) fn switch_provider_account(
     Ok(outcome)
 }
 
+fn build_live_switch_options(cli: &Cli, live: &LiveSwitchArgs) -> Result<LiveSwitchOptions> {
+    let opts = LiveSwitchOptions {
+        no_reload_server: live.no_reload_server,
+        force_server_restart: cli.force,
+        resume: live.resume,
+        conversation_id: live.conversation.clone(),
+        reload_orca: live.reload_orca,
+        orca_terminal: live.orca_terminal.clone(),
+        caller_handle: std::env::var("ORCA_TERMINAL_HANDLE").ok(),
+        current_workspace: std::env::current_dir().ok(),
+        orca_delay: DEFAULT_ORCA_RELOAD_DELAY,
+    };
+    opts.validate()?;
+    Ok(opts)
+}
+
 fn build_session_and_switch(
     cli: &Cli,
     provider: ProviderKind,
     paths: &RuntimePaths,
     target_id: &AccountId,
     source: SwitchSource,
-) -> Result<()> {
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let live_opts = build_live_switch_options(cli, live)?;
     let outcome = switch_provider_account(provider, paths, target_id, cli.force, source)?;
-    output::render_switch(cli, &outcome)
+    let server_reloader = AgyServerReloader::default();
+    let orca_client = CliOrcaClient::default();
+    let report = coordinate_live_switch(provider, &live_opts, &server_reloader, &orca_client)?;
+    output::render_switch(cli, &outcome, Some(&report))?;
+
+    if let Some(resume_args) = &report.resume_command {
+        Ok(launch_provider_command(provider, resume_args)?)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn cmd_run(provider: ProviderKind, args: &[String]) -> Result<ExitCode> {
+    Ok(launch_provider_command(provider, args)?)
 }
 
 fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
@@ -351,14 +400,22 @@ fn cmd_switch(
     paths: &RuntimePaths,
     target: &str,
     source: SwitchSource,
-) -> Result<()> {
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let _ = build_live_switch_options(cli, live)?;
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let record = resolve_target(&accounts, target)?;
-    build_session_and_switch(cli, provider, paths, &record.id, source)
+    build_session_and_switch(cli, provider, paths, &record.id, source, live)
 }
 
-fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+fn cmd_best(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let _ = build_live_switch_options(cli, live)?;
     let config = load_config_or_default(paths)?;
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
@@ -395,7 +452,14 @@ fn cmd_best(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<(
         )
     })?;
 
-    build_session_and_switch(cli, provider, paths, &best.account_id, SwitchSource::Cli)
+    build_session_and_switch(
+        cli,
+        provider,
+        paths,
+        &best.account_id,
+        SwitchSource::Cli,
+        live,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -442,14 +506,20 @@ fn select_next_account(
     ))
 }
 
-fn cmd_next(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+fn cmd_next(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let _ = build_live_switch_options(cli, live)?;
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let active_id = read_active_email(provider);
 
     match select_next_account(&accounts, active_id.as_ref(), Utc::now())? {
         NextSelection::SwitchTo(target_id) => {
-            build_session_and_switch(cli, provider, paths, &target_id, SwitchSource::Cli)
+            build_session_and_switch(cli, provider, paths, &target_id, SwitchSource::Cli, live)
         }
         NextSelection::AlreadyOnlyAccount(id) => {
             if cli.effective_format() == OutputFormat::Json {
@@ -459,12 +529,13 @@ fn cmd_next(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<(
                     "email": id.as_str(),
                     "unchanged": true,
                     "message": "no other eligible account to switch to"
-                }))
+                }))?;
             } else {
                 output::write_stdout_line(&format!(
                     "Only eligible account is {id}; staying on current account."
-                ))
+                ))?;
             }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

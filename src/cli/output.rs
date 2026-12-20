@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::{Cli, OutputFormat, RuntimePaths, error_kind, format_error_message};
 use crate::core::guard::GuardDecision;
+use crate::core::live_switch::{LiveSwitchReport, OrcaReloadOutcome, ServerReloadOutcome};
 use crate::core::scoring::score_report;
 use crate::core::update::{InstallMethod, UpdateCheckResult, UpdateSource};
 use crate::core::{
@@ -114,6 +115,8 @@ struct SwitchPayload<'a> {
     forced: bool,
     captured_previous: Option<&'a str>,
     warnings: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_switch: Option<&'a LiveSwitchReport>,
 }
 
 /// Guard evaluation response payload.
@@ -281,7 +284,18 @@ pub fn render_usage(cli: &Cli, payload: &UsagePayload) -> Result<()> {
 }
 
 /// Renders a successful switch outcome without leaking raw OAuth tokens.
-pub fn render_switch(cli: &Cli, outcome: &SwitchOutcome) -> Result<()> {
+pub fn render_switch(
+    cli: &Cli,
+    outcome: &SwitchOutcome,
+    live_switch: Option<&LiveSwitchReport>,
+) -> Result<()> {
+    if let Some(ServerReloadOutcome::Failed(msg)) =
+        live_switch.and_then(|report| report.server_reload.as_ref())
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "warning: agy server reload failed: {msg}");
+    }
+
     if cli.effective_format() == OutputFormat::Json {
         let payload = SwitchPayload {
             status: "ok",
@@ -292,6 +306,7 @@ pub fn render_switch(cli: &Cli, outcome: &SwitchOutcome) -> Result<()> {
             forced: outcome.forced,
             captured_previous: outcome.captured_previous.as_ref().map(AccountId::as_str),
             warnings: &outcome.warnings,
+            live_switch,
         };
         return write_json(&payload);
     }
@@ -304,6 +319,21 @@ pub fn render_switch(cli: &Cli, outcome: &SwitchOutcome) -> Result<()> {
     )?;
     for warning in &outcome.warnings {
         writeln!(out, "warning: {warning}")?;
+    }
+    if !cli.silent
+        && let Some(report) = live_switch
+    {
+        if let Some(ServerReloadOutcome::Reloaded { forced }) = &report.server_reload {
+            let mode = if *forced { "forced" } else { "wait" };
+            writeln!(out, "Reloaded agy server ({mode}).")?;
+        }
+        if let Some(OrcaReloadOutcome::Reloaded {
+            handle,
+            resume_command,
+        }) = &report.orca_reload
+        {
+            writeln!(out, "Reloaded Orca pane {handle} with `{resume_command}`.")?;
+        }
     }
     Ok(())
 }

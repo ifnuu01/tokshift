@@ -175,6 +175,30 @@ impl SwitchSourceArg {
     }
 }
 
+/// Shared live-switching flags supported on `switch`, `best`, and `next`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct LiveSwitchArgs {
+    /// Skip automatic `agy server restart` after switching.
+    #[arg(long)]
+    pub no_reload_server: bool,
+
+    /// Launch the provider's native resume command in-place after switching.
+    #[arg(long)]
+    pub resume: bool,
+
+    /// Optional explicit conversation/session ID to resume.
+    #[arg(long, value_name = "ID")]
+    pub conversation: Option<String>,
+
+    /// Opt-in: reload an interactive Orca terminal pane via `/exit` + resume command.
+    #[arg(long)]
+    pub reload_orca: bool,
+
+    /// Explicit Orca terminal handle to reload (used with `--reload-orca`).
+    #[arg(long, value_name = "HANDLE", requires = "reload_orca")]
+    pub orca_terminal: Option<String>,
+}
+
 /// Top-level CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -186,13 +210,28 @@ pub enum Command {
         /// Trigger source written to `active_switch.json` (`cli` or `ide`).
         #[arg(long, value_enum, default_value_t = SwitchSourceArg::Cli)]
         source: SwitchSourceArg,
+        #[command(flatten)]
+        live: LiveSwitchArgs,
     },
 
     /// Switch to the highest-scoring healthy account based on live/cached quota.
-    Best,
+    Best {
+        #[command(flatten)]
+        live: LiveSwitchArgs,
+    },
 
     /// Rotate to the next healthy account in vault order.
-    Next,
+    Next {
+        #[command(flatten)]
+        live: LiveSwitchArgs,
+    },
+
+    /// Launch the active provider CLI with scrubbed environment variables.
+    Run {
+        /// Optional arguments forwarded verbatim to the provider CLI (after `--`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 
     /// Show vault accounts, active status, token health, and cached quotas.
     #[command(aliases = ["list", "ls"])]
@@ -698,7 +737,7 @@ pub async fn run_entrypoint() -> ExitCode {
     init_tracing(cli.verbose, cli.silent);
 
     match commands::execute(&cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             output::write_error(&cli, &err);
             ExitCode::FAILURE

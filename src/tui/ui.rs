@@ -212,6 +212,13 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         InputMode::ConfirmGlobalRefresh { running_pids } => {
             draw_global_refresh_modal(frame, area, running_pids, palette);
         }
+        InputMode::ConfirmOrcaReload {
+            handle,
+            title,
+            resume_command,
+        } => {
+            draw_orca_reload_modal(frame, area, handle, title, resume_command, palette);
+        }
         InputMode::Normal | InputMode::Filter { .. } | InputMode::ConfirmDelete { .. } => {}
     }
 }
@@ -267,6 +274,7 @@ fn draw_account_list(
         | InputMode::Filter { .. }
         | InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::ConfirmOrcaReload { .. }
         | InputMode::Help => " Accounts ".to_owned(),
     };
 
@@ -513,7 +521,10 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
             ),
             Span::styled("(y confirm, n/Esc cancel)", palette.muted_style()),
         ]),
-        InputMode::Normal | InputMode::ConfirmGlobalRefresh { .. } | InputMode::Help => {
+        InputMode::Normal
+        | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::ConfirmOrcaReload { .. }
+        | InputMode::Help => {
             if let Some(banner) = &app.banner {
                 let color = match banner.severity {
                     BannerSeverity::Info => palette.accent,
@@ -537,15 +548,15 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
 fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
     let hints = match &app.mode {
         InputMode::Filter { .. } => " Type to filter  Up/Down move  Enter/Esc done ",
-        InputMode::ConfirmDelete { .. } | InputMode::ConfirmGlobalRefresh { .. } => {
-            " y confirm  n/Esc cancel "
-        }
+        InputMode::ConfirmDelete { .. }
+        | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::ConfirmOrcaReload { .. } => " y confirm  n/Esc cancel ",
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
             if area.width < 82 {
-                " j/k  Enter  b:best  r/R:ref  s:sync  d:del  /:find  ?:help  q:quit "
+                " j/k  Enter  b:best  r/R:ref  s:sync  l:orca  d:del  /:find  ?:help  q:quit "
             } else {
-                " j/k move  Enter switch  b best  r refresh  R all  s sync  d del  / filter  ? help  q quit "
+                " j/k move  Enter switch  b best  r refresh  R all  s sync  l orca  d del  / filter  ? help  q quit "
             }
         }
     };
@@ -553,7 +564,7 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
 }
 
 fn draw_help_modal(frame: &mut Frame, area: Rect, palette: Palette) {
-    let popup = centered_rect(area, 56, 14);
+    let popup = centered_rect(area, 56, 15);
     frame.render_widget(Clear, popup);
 
     let lines = vec![
@@ -565,6 +576,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, palette: Palette) {
         Line::from("  r                    Refresh active account quota"),
         Line::from("  R                    Refresh all accounts (opt-in swap)"),
         Line::from("  s                    Sync accounts from IDE"),
+        Line::from("  l                    Reload live Orca pane [y/N]"),
         Line::from("  a                    Show shell command to add account"),
         Line::from("  d                    Delete selected account [y/N]"),
         Line::from("  /                    Filter accounts"),
@@ -617,6 +629,52 @@ fn draw_global_refresh_modal(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.warn))
         .title(" Confirm Global Refresh ");
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(palette.text_style())
+            .wrap(Wrap { trim: false })
+            .block(block),
+        popup,
+    );
+}
+
+fn draw_orca_reload_modal(
+    frame: &mut Frame,
+    area: Rect,
+    handle: &str,
+    title: &str,
+    resume_command: &str,
+    palette: Palette,
+) {
+    let popup = centered_rect(area, 64, 10);
+    frame.render_widget(Clear, popup);
+
+    let display_title = if title.trim().is_empty() {
+        "(untitled)"
+    } else {
+        title.trim()
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            "Reload live Orca terminal pane",
+            palette.accent_style(),
+        )),
+        Line::from(""),
+        Line::from(format!("  Target:  {handle} ({display_title})")),
+        Line::from(format!(
+            "  Action:  send `/exit`, wait, then `{resume_command}`"
+        )),
+        Line::from(""),
+        Line::from("  This restarts the CLI session inside that pane."),
+        Line::from("  Proceed? [y/N]"),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border_active))
+        .title(" Confirm Orca Reload ");
 
     frame.render_widget(
         Paragraph::new(lines)
