@@ -285,9 +285,9 @@ pub fn decrypt_legacy_dpapi(protected_b64: &str) -> Result<Vec<u8>, AppError> {
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "Windows DPAPI FFI for legacy v2 vault migration"
+    reason = "Windows DPAPI FFI for legacy v2 vault migration and IDE Local State key decryption"
 )]
-fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
+pub(crate) fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::LocalFree;
@@ -351,7 +351,7 @@ fn unprotect_dpapi_bytes(input: &[u8]) -> Result<Vec<u8>, AppError> {
 }
 
 #[cfg(not(windows))]
-fn unprotect_dpapi_bytes(_input: &[u8]) -> Result<Vec<u8>, AppError> {
+pub(crate) fn unprotect_dpapi_bytes(_input: &[u8]) -> Result<Vec<u8>, AppError> {
     Err(AppError::Unsupported(
         "legacy Windows DPAPI v2 vault migration is only supported on Windows".to_owned(),
     ))

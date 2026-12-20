@@ -4,6 +4,8 @@
 //! decoupled behind explicit capability enums without forcing providers to
 //! implement unsupported features.
 
+pub mod agy;
+
 use serde::{Deserialize, Serialize};
 
 use crate::core::ProviderKind;

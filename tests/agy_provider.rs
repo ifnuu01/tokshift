@@ -1,0 +1,397 @@
+//! Integration tests for TKT-337-21: `AgyProvider`, `HttpClient`, `AgyOAuthClient`,
+//! callback XSS/CSRF protection, JWT decoding, and bundled SQLite IDE sync.
+//!
+//! Uses only local mock `TcpListener` sockets and `tempdir` SQLite databases —
+//! zero real network or OS keychain calls.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use rusqlite::Connection;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use agy_switch::core::{
+    AccountId, AccountRecord, AccountSource, CredentialEnvelope, ProviderKind, RefreshError,
+    VaultData,
+};
+use agy_switch::infra::http::HttpClient;
+use agy_switch::infra::ide_sqlite::{
+    MergeOutcome, decrypt_ide_secret_blob, extract_email_from_ide_key, merge_ide_account,
+    parse_ide_secret_payload, read_encrypted_ide_items_sync,
+};
+use agy_switch::providers::agy::{
+    AgyOAuthClient, AgyProvider, OAuthCredentials, OAuthEndpoints, await_oauth_callback,
+    decode_jwt_email, ensure_default_auth_method, escape_html,
+};
+use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+
+fn test_oauth_client(token_url: String) -> AgyOAuthClient {
+    let http = HttpClient::new()
+        .expect("build http client")
+        .with_retry_base_delay(Duration::from_millis(5));
+    let endpoints = OAuthEndpoints {
+        auth_url: "http://127.0.0.1:1/auth".to_owned(),
+        token_url,
+        userinfo_url: "http://127.0.0.1:1/userinfo".to_owned(),
+    };
+    let credentials = OAuthCredentials::new("test-client-id", "super-secret-client-value");
+    AgyOAuthClient::new(http, endpoints, credentials)
+}
+
+async fn spawn_mock_token_server(
+    responses: Vec<(u16, &'static str)>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock token server");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    let handle = tokio::spawn(async move {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+
+            let mut buf = vec![0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                503 => "Service Unavailable",
+                _ => "Status",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    (format!("http://{addr}/token"), hits, handle)
+}
+
+#[test]
+fn agy_provider_reports_expected_capabilities() {
+    let provider = AgyProvider;
+    assert_eq!(provider.kind(), ProviderKind::Agy);
+    assert_eq!(provider.display_name(), "Antigravity");
+    let caps = provider.capabilities();
+    assert_eq!(caps.quota, QuotaSupport::NativeCli);
+    assert_eq!(caps.oauth, OAuthSupport::Supported);
+    assert_eq!(caps.ide_sync, IdeSyncSupport::Supported);
+}
+
+#[test]
+fn oauth_credentials_debug_redacts_client_secret() {
+    let creds = OAuthCredentials::new("client-abc", "my-very-secret-value");
+    let dbg = format!("{creds:?}");
+    assert!(dbg.contains("client-abc"));
+    assert!(!dbg.contains("my-very-secret-value"));
+}
+
+#[tokio::test]
+async fn oauth_callback_escapes_xss_in_error_query_and_sets_security_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind callback");
+    let addr = listener.local_addr().expect("addr");
+    let expected_state = "valid-state-123".to_owned();
+
+    let server_state = expected_state.clone();
+    let server = tokio::spawn(async move {
+        await_oauth_callback(&listener, &server_state, Duration::from_secs(5)).await
+    });
+
+    let mut client = TcpStream::connect(addr).await.expect("connect");
+    let req = "GET /callback?state=valid-state-123&error=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    client.write_all(req.as_bytes()).await.expect("write");
+
+    let mut response = String::new();
+    client
+        .read_to_string(&mut response)
+        .await
+        .expect("read response");
+
+    assert!(response.starts_with("HTTP/1.1 400 Bad Request"));
+    assert!(response.contains("Cache-Control: no-store"));
+    assert!(response.contains("X-Content-Type-Options: nosniff"));
+    assert!(response.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!response.contains("<script>alert(1)</script>"));
+
+    let outcome = server.await.expect("join");
+    assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn oauth_callback_rejects_csrf_state_mismatch_with_403() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind callback");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        await_oauth_callback(&listener, "expected-state", Duration::from_secs(5)).await
+    });
+
+    let mut client = TcpStream::connect(addr).await.expect("connect");
+    let req = "GET /callback?state=wrong-state&code=abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    client.write_all(req.as_bytes()).await.expect("write");
+
+    let mut response = String::new();
+    client
+        .read_to_string(&mut response)
+        .await
+        .expect("read response");
+
+    assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(response.contains("Cache-Control: no-store"));
+
+    let outcome = server.await.expect("join");
+    assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn refresh_400_invalid_grant_returns_needs_reauth_with_zero_retries() {
+    let (token_url, hits, server) =
+        spawn_mock_token_server(vec![(400, r#"{"error":"invalid_grant"}"#)]).await;
+    let client = test_oauth_client(token_url);
+    let env = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("refresh-tok")),
+        ..CredentialEnvelope::default()
+    };
+
+    let err = client
+        .refresh_async(&env)
+        .await
+        .expect_err("expected NeedsReauth");
+    assert!(matches!(err, RefreshError::NeedsReauth { .. }));
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "400 must never be retried");
+
+    server.await.expect("server join");
+}
+
+#[tokio::test]
+async fn refresh_503_then_200_succeeds_after_retry() {
+    let (token_url, hits, server) = spawn_mock_token_server(vec![
+        (503, r#"{"error":"temporarily_unavailable"}"#),
+        (
+            200,
+            r#"{"access_token":"fresh-access","expires_in":3600,"token_type":"Bearer"}"#,
+        ),
+    ])
+    .await;
+    let client = test_oauth_client(token_url);
+    let env = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("refresh-tok")),
+        ..CredentialEnvelope::default()
+    };
+
+    let refreshed = client
+        .refresh_async(&env)
+        .await
+        .expect("should succeed on retry");
+    assert_eq!(
+        refreshed
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("fresh-access")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server.await.expect("server join");
+}
+
+#[test]
+fn decode_jwt_email_handles_valid_and_malformed_tokens() {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(br#"{"email":"alice@example.com"}"#);
+    let valid = format!("{header}.{payload}.sig");
+    assert_eq!(
+        decode_jwt_email(&valid).as_deref(),
+        Some("alice@example.com")
+    );
+
+    let no_email_payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"12345"}"#);
+    let no_email = format!("{header}.{no_email_payload}.sig");
+    assert_eq!(decode_jwt_email(&no_email), None);
+
+    assert_eq!(decode_jwt_email("not-a-jwt"), None);
+    assert_eq!(decode_jwt_email("a.!!!not-base64!!!.c"), None);
+    assert_eq!(decode_jwt_email(""), None);
+}
+
+#[test]
+fn lossless_credential_envelope_preserves_existing_auth_method_and_extra() {
+    let raw = json!({
+        "access_token": "tok-a",
+        "refresh_token": "tok-r",
+        "auth_method": "enterprise",
+        "custom_flag": true
+    });
+    let mut env: CredentialEnvelope = serde_json::from_value(raw).expect("parse");
+    ensure_default_auth_method(&mut env);
+
+    assert_eq!(env.extra.get("auth_method"), Some(&json!("enterprise")));
+    assert_eq!(env.extra.get("custom_flag"), Some(&json!(true)));
+
+    let mut fresh = CredentialEnvelope::default();
+    ensure_default_auth_method(&mut fresh);
+    assert_eq!(fresh.extra.get("auth_method"), Some(&json!("consumer")));
+}
+
+#[test]
+fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("state.vscdb");
+
+    // Encrypt a fake IDE secret blob with Chromium v10 AES-256-GCM format.
+    let key = [7_u8; 32];
+    let nonce_bytes = [3_u8; 12];
+    let cipher = Aes256Gcm::new(&key.into());
+    let payload_json = br#"{"access_token":"ide-access","refresh_token":"ide-refresh","expiry_timestamp":1766230000000}"#;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), payload_json.as_slice())
+        .expect("encrypt");
+    let mut blob = b"v10".to_vec();
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&ciphertext);
+
+    let key_str =
+        r#"secret://{"extensionId":"google.antigravity","key":"ag.account.Ide.User@Example.COM"}"#;
+    let val_str = json!({ "data": blob }).to_string();
+
+    let conn = Connection::open(&db_path).expect("create db");
+    conn.execute(
+        "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+        [],
+    )
+    .expect("create table");
+    conn.execute(
+        "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+        [key_str, &val_str],
+    )
+    .expect("insert row");
+    drop(conn);
+
+    // Read-only SQLite read.
+    let rows = read_encrypted_ide_items_sync(&db_path).expect("read rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].email.as_str(), "ide.user@example.com");
+
+    // Decrypt + parse.
+    let plaintext = decrypt_ide_secret_blob(&key, &rows[0].encrypted_blob).expect("decrypt");
+    let incoming = parse_ide_secret_payload(&plaintext).expect("parse payload");
+
+    let now = Utc::now();
+    let mut vault = VaultData::default();
+    let cli_id = AccountId::parse("cli@example.com").expect("cli id");
+    vault.upsert(AccountRecord {
+        id: cli_id.clone(),
+        provider: ProviderKind::Agy,
+        display_name: None,
+        source: AccountSource::Cli,
+        envelope: CredentialEnvelope {
+            refresh_token: Some(SecretString::from("cli-refresh")),
+            ..CredentialEnvelope::default()
+        },
+        last_updated: now,
+    });
+
+    // Adding a brand-new IDE account succeeds without deleting CLI accounts.
+    assert_eq!(
+        merge_ide_account(
+            &mut vault,
+            ProviderKind::Agy,
+            rows[0].email.clone(),
+            incoming,
+            now
+        ),
+        MergeOutcome::Added
+    );
+    assert_eq!(vault.list(ProviderKind::Agy).len(), 2);
+
+    // Attempting to overwrite a CLI account is ignored.
+    let cli_override = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("ide-should-not-win")),
+        ..CredentialEnvelope::default()
+    };
+    assert_eq!(
+        merge_ide_account(
+            &mut vault,
+            ProviderKind::Agy,
+            cli_id.clone(),
+            cli_override,
+            now
+        ),
+        MergeOutcome::PreservedExisting
+    );
+    assert_eq!(
+        vault
+            .find(ProviderKind::Agy, &cli_id)
+            .and_then(|r| r.envelope.refresh_token.as_ref())
+            .map(ExposeSecret::expose_secret),
+        Some("cli-refresh")
+    );
+
+    // Updating an existing IDE account refreshes tokens.
+    let ide_update = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("ide-refresh-v2")),
+        ..CredentialEnvelope::default()
+    };
+    assert_eq!(
+        merge_ide_account(
+            &mut vault,
+            ProviderKind::Agy,
+            rows[0].email.clone(),
+            ide_update,
+            now
+        ),
+        MergeOutcome::Updated
+    );
+    assert_eq!(
+        vault
+            .find(ProviderKind::Agy, &rows[0].email)
+            .and_then(|r| r.envelope.refresh_token.as_ref())
+            .map(ExposeSecret::expose_secret),
+        Some("ide-refresh-v2")
+    );
+}
+
+#[test]
+fn extract_email_handles_json_and_legacy_fallback_keys() {
+    let json_key = r#"secret://{"extensionId":"x","key":"ag.account.dev@example.com"}"#;
+    assert_eq!(
+        extract_email_from_ide_key(json_key).map(|e| e.to_string()),
+        Some("dev@example.com".to_owned())
+    );
+
+    let legacy_key = r#"secret://partial ag.account.legacy@example.com"}"#;
+    assert_eq!(
+        extract_email_from_ide_key(legacy_key).map(|e| e.to_string()),
+        Some("legacy@example.com".to_owned())
+    );
+}
+
+#[test]
+fn escape_html_escapes_all_special_chars() {
+    assert_eq!(
+        escape_html(r#"<script>alert("x" & 'y')</script>"#),
+        "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
+    );
+}
