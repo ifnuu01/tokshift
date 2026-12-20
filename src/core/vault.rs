@@ -1,18 +1,21 @@
 //! Encrypted multi-provider Vault v3 storage, backup recovery, and legacy migration.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use super::{AccountId, AppError, CredentialEnvelope, ProviderKind};
 use crate::infra::crypto::{self, DetectedVaultFormat, KeyProvider, VAULT_FORMAT_VERSION};
 use crate::infra::fs as infra_fs;
+
+const MAX_VAULT_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB safety cap
+const GO_ZERO_TIME_EPOCH_SECS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
 
 /// Origin of an account stored in the vault.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -154,6 +157,10 @@ impl<K: KeyProvider> VaultStore<K> {
         append_suffix(&self.path, ".v2.bak")
     }
 
+    pub fn encrypted_legacy_backup_path(&self) -> PathBuf {
+        append_suffix(&self.path, ".v1-backup.enc")
+    }
+
     pub fn lock_path(&self) -> PathBuf {
         infra_fs::sidecar_lock_path(&self.path)
     }
@@ -161,10 +168,13 @@ impl<K: KeyProvider> VaultStore<K> {
     /// Loads the vault from disk.
     ///
     /// - Missing primary file (`NotFound`) yields an empty [`VaultData`].
-    /// - Legacy v1 plaintext or v2 DPAPI vaults are backed up to `<vault>.v2.bak`
+    /// - Legacy v1 plaintext vaults are backed up encrypted to `<vault>.v1-backup.enc`
+    ///   and migrated one-way to Vault v3.
+    /// - Legacy v2 DPAPI vaults are backed up to `<vault>.v2.bak` (still DPAPI-encrypted)
     ///   and migrated one-way to Vault v3.
     /// - A corrupt primary file falls back to `<vault>.bak` only if `.bak` is valid;
     ///   otherwise returns `Err` (never an empty vault).
+    /// - Missing/unreadable keyring errors are preserved as [`AppError::Keyring`].
     pub fn load(&self) -> Result<VaultData, AppError> {
         let _lock = infra_fs::FileLock::acquire(&self.lock_path())?;
         self.load_unlocked()
@@ -228,11 +238,13 @@ impl<K: KeyProvider> VaultStore<K> {
         Ok(self.load()?.list(provider).to_vec())
     }
 
-    /// Checks integrity of the primary vault file and its `.bak` fallback.
+    /// Checks integrity of the primary vault file and its `.bak` fallback without mutating disk.
+    ///
+    /// Valid migratable legacy v1 plaintext and v2 DPAPI vaults are reported as [`VaultIntegrity::Healthy`].
     pub fn check_integrity(&self) -> VaultIntegrity {
-        let raw = match fs::read(&self.path) {
+        let raw = match infra_fs::read_bounded(&self.path, MAX_VAULT_BYTES) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if is_not_found(&err) => {
                 return VaultIntegrity::NotInitialized;
             }
             Err(err) => {
@@ -242,7 +254,7 @@ impl<K: KeyProvider> VaultStore<K> {
             }
         };
 
-        match self.decode_v3_bytes(&raw) {
+        match self.inspect_vault_bytes(&raw) {
             Ok(data) => VaultIntegrity::Healthy {
                 account_count: count_accounts(&data),
             },
@@ -259,21 +271,17 @@ impl<K: KeyProvider> VaultStore<K> {
     }
 
     fn load_unlocked(&self) -> Result<VaultData, AppError> {
-        let raw = match fs::read(&self.path) {
+        let raw = match infra_fs::read_bounded(&self.path, MAX_VAULT_BYTES) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if is_not_found(&err) => {
                 return Ok(VaultData::default());
             }
-            Err(source) => {
-                return Err(AppError::ReadFile {
-                    path: self.path.clone(),
-                    source,
-                });
-            }
+            Err(err) => return Err(err),
         };
 
         match self.parse_and_migrate_unlocked(&raw) {
             Ok(data) => Ok(data),
+            Err(err @ AppError::Keyring(_)) => Err(err),
             Err(primary_err) => {
                 tracing::warn!(
                     path = %self.path.display(),
@@ -304,31 +312,55 @@ impl<K: KeyProvider> VaultStore<K> {
                         "vault v3 exists on disk but master key is missing from keyring".to_owned(),
                     )
                 })?;
-                let plaintext = crypto::decrypt(&key, &envelope)?;
+                let plaintext = Zeroizing::new(crypto::decrypt(&key, &envelope)?);
                 let data: VaultData = serde_json::from_slice(&plaintext)
-                    .map_err(|err| AppError::VaultCorrupt(format!("invalid v3 payload: {err}")))?;
+                    .map_err(|err| redact_json_error("invalid v3 payload", &err))?;
                 Ok(data)
             }
             DetectedVaultFormat::V1Plaintext(value) => {
-                infra_fs::write_atomic(&self.legacy_backup_path(), raw)?;
+                let backup_path = self.encrypted_legacy_backup_path();
+                let key = self.key_provider.get_or_create_key()?;
+                let backup_env = crypto::encrypt(&key, raw)?;
+                let backup_encoded = serde_json::to_vec_pretty(&backup_env)?;
+                if let Err(err) = infra_fs::write_atomic(&backup_path, &backup_encoded) {
+                    tracing::warn!(
+                        backup = %backup_path.display(),
+                        error = %err,
+                        "failed to write encrypted legacy v1 vault backup"
+                    );
+                    return Err(err);
+                }
+
                 let migrated = migrate_legacy_v1_json(&value)?;
                 self.save_v3_raw(&migrated)?;
+
+                // Verify the newly written v3 primary vault reads and decrypts cleanly.
+                let written = infra_fs::read_bounded(&self.path, MAX_VAULT_BYTES)?;
+                self.decode_v3_bytes(&written)?;
+
                 tracing::info!(
-                    legacy_backup = %self.legacy_backup_path().display(),
+                    encrypted_legacy_backup = %backup_path.display(),
                     "migrated legacy v1 plaintext vault to encrypted v3"
                 );
                 Ok(migrated)
             }
             DetectedVaultFormat::V2Dpapi { protected } => {
-                infra_fs::write_atomic(&self.legacy_backup_path(), raw)?;
-                let plaintext = crypto::decrypt_legacy_dpapi(&protected)?;
-                let value: Value = serde_json::from_slice(&plaintext).map_err(|err| {
-                    AppError::VaultCorrupt(format!("invalid decrypted v2 payload: {err}"))
-                })?;
+                let backup_path = self.legacy_backup_path();
+                if let Err(err) = infra_fs::write_atomic(&backup_path, raw) {
+                    tracing::warn!(
+                        backup = %backup_path.display(),
+                        error = %err,
+                        "failed to write legacy v2 DPAPI vault backup"
+                    );
+                    return Err(err);
+                }
+                let plaintext = Zeroizing::new(crypto::decrypt_legacy_dpapi(&protected)?);
+                let value: Value = serde_json::from_slice(&plaintext)
+                    .map_err(|err| redact_json_error("invalid decrypted v2 payload", &err))?;
                 let migrated = migrate_legacy_v1_json(&value)?;
                 self.save_v3_raw(&migrated)?;
                 tracing::info!(
-                    legacy_backup = %self.legacy_backup_path().display(),
+                    legacy_backup = %backup_path.display(),
                     "migrated legacy v2 DPAPI vault to encrypted v3"
                 );
                 Ok(migrated)
@@ -338,7 +370,7 @@ impl<K: KeyProvider> VaultStore<K> {
 
     fn save_unlocked(&self, data: &VaultData) -> Result<(), AppError> {
         // Only back up an existing primary file if it is a valid v3 vault.
-        if let Ok(existing_raw) = fs::read(&self.path) {
+        if let Ok(existing_raw) = infra_fs::read_bounded(&self.path, MAX_VAULT_BYTES) {
             if self.decode_v3_bytes(&existing_raw).is_ok() {
                 infra_fs::write_atomic(&self.backup_path(), &existing_raw)?;
             } else {
@@ -353,31 +385,48 @@ impl<K: KeyProvider> VaultStore<K> {
 
     fn save_v3_raw(&self, data: &VaultData) -> Result<(), AppError> {
         let key = self.key_provider.get_or_create_key()?;
-        let plaintext = serde_json::to_vec(data)?;
+        let plaintext = Zeroizing::new(serde_json::to_vec(data)?);
         let envelope = crypto::encrypt(&key, &plaintext)?;
         let encoded = serde_json::to_vec_pretty(&envelope)?;
         infra_fs::write_atomic(&self.path, &encoded)
+    }
+
+    fn inspect_vault_bytes(&self, raw: &[u8]) -> Result<VaultData, AppError> {
+        match crypto::detect_vault_format(raw)? {
+            DetectedVaultFormat::V3(envelope) => self.decode_v3_envelope(&envelope),
+            DetectedVaultFormat::V1Plaintext(value) => migrate_legacy_v1_json(&value),
+            DetectedVaultFormat::V2Dpapi { protected } => {
+                let plaintext = Zeroizing::new(crypto::decrypt_legacy_dpapi(&protected)?);
+                let value: Value = serde_json::from_slice(&plaintext)
+                    .map_err(|err| redact_json_error("invalid decrypted v2 payload", &err))?;
+                migrate_legacy_v1_json(&value)
+            }
+        }
     }
 
     fn decode_v3_bytes(&self, raw: &[u8]) -> Result<VaultData, AppError> {
         let DetectedVaultFormat::V3(envelope) = crypto::detect_vault_format(raw)? else {
             return Err(AppError::VaultCorrupt("vault is not v3 format".to_owned()));
         };
+        self.decode_v3_envelope(&envelope)
+    }
+
+    fn decode_v3_envelope(
+        &self,
+        envelope: &crypto::EncryptedVaultV3,
+    ) -> Result<VaultData, AppError> {
         let key = self
             .key_provider
             .load_key()?
             .ok_or_else(|| AppError::Keyring("master key missing from keyring".to_owned()))?;
-        let plaintext = crypto::decrypt(&key, &envelope)?;
+        let plaintext = Zeroizing::new(crypto::decrypt(&key, envelope)?);
         serde_json::from_slice(&plaintext)
-            .map_err(|err| AppError::VaultCorrupt(format!("invalid v3 payload: {err}")))
+            .map_err(|err| redact_json_error("invalid v3 payload", &err))
     }
 
     fn load_backup_v3(&self) -> Result<VaultData, AppError> {
         let backup = self.backup_path();
-        let raw = fs::read(&backup).map_err(|source| AppError::ReadFile {
-            path: backup,
-            source,
-        })?;
+        let raw = infra_fs::read_bounded(&backup, MAX_VAULT_BYTES)?;
         self.decode_v3_bytes(&raw)
     }
 }
@@ -394,22 +443,43 @@ struct LegacyAccount {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    refresh_token: Option<String>,
+    refresh_token: Option<SecretString>,
     #[serde(default)]
-    access_token: Option<String>,
+    access_token: Option<SecretString>,
     #[serde(default)]
-    id_token: Option<String>,
-    #[serde(default)]
+    id_token: Option<SecretString>,
+    #[serde(default, deserialize_with = "deserialize_legacy_datetime")]
     expiry: Option<DateTime<Utc>>,
     #[serde(default)]
     source: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_legacy_datetime")]
     last_updated: Option<DateTime<Utc>>,
+}
+
+fn deserialize_legacy_datetime<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "0001-01-01T00:00:00Z" {
+        return Ok(None);
+    }
+    let dt = DateTime::parse_from_rfc3339(trimmed)
+        .map_err(serde::de::Error::custom)?
+        .with_timezone(&Utc);
+    if dt.timestamp() <= GO_ZERO_TIME_EPOCH_SECS {
+        return Ok(None);
+    }
+    Ok(Some(dt))
 }
 
 fn migrate_legacy_v1_json(value: &Value) -> Result<VaultData, AppError> {
     let legacy: LegacyVault = serde_json::from_value(value.clone())
-        .map_err(|err| AppError::VaultCorrupt(format!("invalid legacy vault json: {err}")))?;
+        .map_err(|err| redact_json_error("invalid legacy vault json", &err))?;
 
     let mut data = VaultData::default();
     let now = Utc::now();
@@ -436,8 +506,20 @@ fn migrate_legacy_v1_json(value: &Value) -> Result<VaultData, AppError> {
     Ok(data)
 }
 
-fn non_empty_secret(value: Option<String>) -> Option<SecretString> {
-    value.filter(|s| !s.is_empty()).map(SecretString::from)
+fn non_empty_secret(value: Option<SecretString>) -> Option<SecretString> {
+    value.filter(|s| !s.expose_secret().is_empty())
+}
+
+fn redact_json_error(context: &str, err: &serde_json::Error) -> AppError {
+    AppError::VaultCorrupt(format!(
+        "{context} at line {}, column {}",
+        err.line(),
+        err.column()
+    ))
+}
+
+fn is_not_found(err: &AppError) -> bool {
+    matches!(err, AppError::ReadFile { source, .. } if source.kind() == io::ErrorKind::NotFound)
 }
 
 fn count_accounts(data: &VaultData) -> usize {

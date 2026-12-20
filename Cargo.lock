@@ -60,6 +60,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
@@ -69,6 +70,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

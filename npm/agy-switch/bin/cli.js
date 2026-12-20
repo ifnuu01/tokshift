@@ -14,7 +14,8 @@ const PLATFORM_PACKAGES = {
 };
 
 function resolvePlatformPackage(platform = process.platform, arch = process.arch) {
-  return PLATFORM_PACKAGES[`${platform}-${arch}`] ?? null;
+  const key = `${platform}-${arch}`;
+  return Object.hasOwn(PLATFORM_PACKAGES, key) ? PLATFORM_PACKAGES[key] : null;
 }
 
 function resolveBinaryPath(

@@ -31,10 +31,16 @@ test('platform resolution table maps all 5 supported targets', () => {
 
 test('unsupported platform returns null and actionable error', () => {
   assert.equal(resolvePlatformPackage('freebsd', 'x64'), null);
+  assert.equal(resolvePlatformPackage('constructor', 'toString'), null);
   const result = resolveBinaryPath('freebsd', 'x64');
   assert.equal(result.path, undefined);
   assert.match(result.error, /unsupported platform "freebsd-x64"/i);
   assert.match(result.error, /Supported targets:/);
+});
+
+test('prototype property keys are rejected by resolvePlatformPackage', () => {
+  assert.equal(resolvePlatformPackage('__proto__', 'valueOf'), null);
+  assert.equal(resolvePlatformPackage('hasOwnProperty', 'x64'), null);
 });
 
 test('missing optional dependency returns actionable error without throwing', () => {
