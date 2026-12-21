@@ -52,6 +52,8 @@ fn map_normal_key(code: KeyCode) -> Option<Action> {
         KeyCode::Char('a') => Some(Action::AddInfo),
         KeyCode::Char('d') => Some(Action::RequestDelete),
         KeyCode::Char('/') => Some(Action::OpenFilter),
+        KeyCode::Tab => Some(Action::NextProvider),
+        KeyCode::BackTab => Some(Action::PrevProvider),
         KeyCode::Char('?') => Some(Action::ToggleHelp),
         KeyCode::Char('q') | KeyCode::Esc => Some(Action::Quit),
         _ => None,

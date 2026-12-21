@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use super::app::{AccountView, App, BannerSeverity, InputMode};
+use super::app::{AccountView, App, BannerSeverity, InputMode, PROVIDER_TABS};
 use crate::core::quota::format_countdown;
 use crate::core::{AccountSource, QuotaBucket, TokenHealth};
 
@@ -86,6 +86,17 @@ impl Palette {
             style
         } else {
             style.fg(self.accent)
+        }
+    }
+
+    fn tab_active_style(self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(self.selection_bg)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD)
         }
     }
 
@@ -242,18 +253,27 @@ fn draw_header(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         .find(|acc| acc.is_active)
         .map_or("none", AccountView::label);
 
-    let mut spans = vec![
-        Span::styled(" tokshift", palette.accent_style()),
-        Span::styled(format!("  [{provider_label}]"), palette.text_style()),
-        Span::styled(
-            format!("  {count} account(s)  active: {active_tag}"),
-            palette.muted_style(),
-        ),
-    ];
+    let mut spans = vec![Span::styled(" tokshift", palette.accent_style())];
+    for tab in PROVIDER_TABS {
+        let style = if tab == app.options.active_provider {
+            palette.tab_active_style()
+        } else {
+            palette.muted_style()
+        };
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(format!("[{}]", tab.as_str()), style));
+    }
+    spans.extend([Span::styled(
+        format!("  {count} account(s)  active: {active_tag}"),
+        palette.muted_style(),
+    )]);
 
     if !app.running_agy_pids.is_empty() {
         spans.push(Span::styled(
-            format!("  agy running ({})", app.running_agy_pids.len()),
+            format!(
+                "  {provider_label} running ({})",
+                app.running_agy_pids.len()
+            ),
             palette.level_style(palette.warn),
         ));
     }
@@ -284,12 +304,19 @@ fn draw_account_list(
         .title(title);
 
     if app.accounts.is_empty() {
-        let empty = Paragraph::new(
-            "No accounts in vault yet.\nPress [s] to sync from IDE\nor run 'tokshift add'.",
-        )
-        .style(palette.muted_style())
-        .wrap(Wrap { trim: true })
-        .block(block);
+        let empty_text = if app.options.active_provider == crate::core::ProviderKind::Agy {
+            "No accounts in vault yet.\nPress [s] to sync from IDE\nor run 'tokshift add'."
+                .to_owned()
+        } else {
+            format!(
+                "No {} accounts in vault yet.\nRun 'tokshift --provider {} add'.",
+                app.options.active_provider, app.options.active_provider
+            )
+        };
+        let empty = Paragraph::new(empty_text)
+            .style(palette.muted_style())
+            .wrap(Wrap { trim: true })
+            .block(block);
         frame.render_widget(empty, area);
         return;
     }
@@ -438,7 +465,11 @@ fn draw_inspector(app: &App, frame: &mut Frame, area: Rect, palette: Palette, gl
             )));
         }
         Some(report) => {
-            let bar_width = usize::from(area.width.saturating_sub(28)).clamp(8, 22);
+            let bar_width = bucket_bar_width(
+                area.width,
+                report.groups.iter().flat_map(|g| g.buckets.iter()),
+                app.now,
+            );
             for group in &report.groups {
                 let heading = if group.name.trim().is_empty() {
                     group.id.clone()
@@ -463,6 +494,32 @@ fn draw_inspector(app: &App, frame: &mut Frame, area: Rect, palette: Palette, gl
             .block(block),
         area,
     );
+}
+
+/// Fixed columns around the bar: label (`  {:<18} `), percentage (` 100.0% `), countdown parens.
+const BUCKET_LABEL_COLS: usize = 21;
+const BUCKET_PCT_COLS: usize = 8;
+const BUCKET_COUNTDOWN_PARENS: usize = 2;
+const BUCKET_BAR_MIN: usize = 4;
+const BUCKET_BAR_MAX: usize = 22;
+
+/// Computes the bar width so label, percentage and the longest countdown fit
+/// inside the bordered panel; never panics on tiny widths.
+fn bucket_bar_width<'a>(
+    panel_width: u16,
+    buckets: impl Iterator<Item = &'a QuotaBucket>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    let longest_countdown = buckets
+        .map(|b| format_countdown(b.reset_at, now).chars().count())
+        .max()
+        .unwrap_or(0);
+    let inner = usize::from(panel_width.saturating_sub(2));
+    let overhead =
+        BUCKET_LABEL_COLS + BUCKET_PCT_COLS + longest_countdown + BUCKET_COUNTDOWN_PARENS;
+    inner
+        .saturating_sub(overhead)
+        .clamp(BUCKET_BAR_MIN, BUCKET_BAR_MAX)
 }
 
 fn render_bucket_line(
@@ -553,10 +610,10 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         | InputMode::ConfirmOrcaReload { .. } => " y confirm  n/Esc cancel ",
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
-            if area.width < 82 {
-                " j/k  Enter  b:best  r/R:ref  s:sync  l:orca  d:del  /:find  ?:help  q:quit "
+            if area.width < 116 {
+                " j/k Enter b:best Tab:prov r/R:ref s:sync l:orca d:del /:find ?:help q:quit "
             } else {
-                " j/k move  Enter switch  b best  r refresh  R all  s sync  l orca  d del  / filter  ? help  q quit "
+                " j/k move  Tab provider  Enter switch  b best  r refresh  R all  s sync  l orca  d del  / filter  ? help  q quit "
             }
         }
     };
@@ -564,13 +621,14 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
 }
 
 fn draw_help_modal(frame: &mut Frame, area: Rect, palette: Palette) {
-    let popup = centered_rect(area, 56, 15);
+    let popup = centered_rect(area, 62, 16);
     frame.render_widget(Clear, popup);
 
     let lines = vec![
         Line::from(Span::styled("Keyboard Shortcuts", palette.accent_style())),
         Line::from(""),
         Line::from("  j / k or Up / Down   Move selection"),
+        Line::from("  Tab / Shift+Tab      Next / previous provider"),
         Line::from("  Enter                Switch to selected account"),
         Line::from("  b                    Switch to highest-scoring account"),
         Line::from("  r                    Refresh active account quota"),

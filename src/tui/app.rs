@@ -10,6 +10,21 @@ use crate::core::{
     AccountId, AccountSource, ProviderKind, QuotaReport, ScoringConfig, TokenHealth,
 };
 
+/// Providers in header-tab order.
+pub const PROVIDER_TABS: [ProviderKind; 3] =
+    [ProviderKind::Agy, ProviderKind::Claude, ProviderKind::Codex];
+
+/// Returns the next (`forward`) or previous provider in tab order, wrapping around.
+pub fn cycle_provider(current: ProviderKind, forward: bool) -> ProviderKind {
+    let len = PROVIDER_TABS.len();
+    let idx = PROVIDER_TABS
+        .iter()
+        .position(|p| *p == current)
+        .unwrap_or(0);
+    let next = if forward { idx + 1 } else { idx + len - 1 } % len;
+    PROVIDER_TABS[next]
+}
+
 /// Default lifetime of a transient status banner.
 pub const BANNER_DURATION: Duration = Duration::from_secs(4);
 
@@ -104,6 +119,7 @@ pub enum BgCommand {
     DeleteAccount(AccountId),
     ProbeOrcaReload,
     ConfirmOrcaReload { handle: String },
+    SwitchProvider(ProviderKind),
 }
 
 /// Events sent back from the background async worker to the UI thread.
@@ -144,6 +160,16 @@ pub enum BgEvent {
         title: String,
         resume_command: String,
     },
+    ProviderSwitched {
+        provider: ProviderKind,
+        accounts: Vec<AccountView>,
+        running_pids: Vec<u32>,
+        message: Option<(BannerSeverity, String)>,
+    },
+    ProviderSwitchFailed {
+        provider: ProviderKind,
+        error: String,
+    },
     StatusMessage {
         severity: BannerSeverity,
         message: String,
@@ -165,6 +191,8 @@ pub enum Action {
     RequestDelete,
     OpenFilter,
     ToggleHelp,
+    NextProvider,
+    PrevProvider,
     Quit,
     ConfirmYes,
     ConfirmNo,
@@ -186,6 +214,7 @@ pub struct App {
     pub options: TuiOptions,
     pub scoring_config: ScoringConfig,
     pub now: DateTime<Utc>,
+    pending_provider_switches: u32,
 }
 
 impl App {
@@ -214,6 +243,7 @@ impl App {
             options,
             scoring_config,
             now,
+            pending_provider_switches: 0,
         }
     }
 
@@ -317,7 +347,9 @@ impl App {
                 Some(BgCommand::RefreshActive)
             }
             Action::RefreshAll => {
-                if self.running_agy_pids.is_empty() {
+                if self.options.active_provider != ProviderKind::Agy
+                    || self.running_agy_pids.is_empty()
+                {
                     self.mark_all_refreshing(true);
                     Some(BgCommand::RefreshAll { force_swap: false })
                 } else {
@@ -336,10 +368,15 @@ impl App {
                 Some(BgCommand::ProbeOrcaReload)
             }
             Action::AddInfo => {
-                self.set_banner(
-                    BannerSeverity::Info,
-                    "Add an account from your shell: tokshift add",
-                );
+                let msg = if self.options.active_provider == ProviderKind::Agy {
+                    "Add an account from your shell: tokshift add".to_owned()
+                } else {
+                    format!(
+                        "Add an account from your shell: tokshift --provider {} add",
+                        self.options.active_provider
+                    )
+                };
+                self.set_banner(BannerSeverity::Info, msg);
                 None
             }
             Action::RequestDelete => {
@@ -360,6 +397,12 @@ impl App {
             Action::ToggleHelp => {
                 self.mode = InputMode::Help;
                 None
+            }
+            Action::NextProvider => {
+                Some(self.switch_provider(cycle_provider(self.options.active_provider, true)))
+            }
+            Action::PrevProvider => {
+                Some(self.switch_provider(cycle_provider(self.options.active_provider, false)))
             }
             Action::Quit => {
                 self.should_quit = true;
@@ -415,6 +458,8 @@ impl App {
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
+            | Action::NextProvider
+            | Action::PrevProvider
             | Action::ConfirmYes => {}
         }
     }
@@ -451,6 +496,8 @@ impl App {
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
+            | Action::NextProvider
+            | Action::PrevProvider
             | Action::FilterChar(_)
             | Action::FilterBackspace
             | Action::FilterSubmit => None,
@@ -485,6 +532,8 @@ impl App {
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
+            | Action::NextProvider
+            | Action::PrevProvider
             | Action::FilterChar(_)
             | Action::FilterBackspace
             | Action::FilterSubmit => None,
@@ -524,6 +573,8 @@ impl App {
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
+            | Action::NextProvider
+            | Action::PrevProvider
             | Action::FilterChar(_)
             | Action::FilterBackspace
             | Action::FilterSubmit => None,
@@ -545,6 +596,8 @@ impl App {
             | Action::AddInfo
             | Action::RequestDelete
             | Action::OpenFilter
+            | Action::NextProvider
+            | Action::PrevProvider
             | Action::ConfirmYes
             | Action::FilterChar(_)
             | Action::FilterBackspace
@@ -582,6 +635,22 @@ impl App {
         self.list_state.select(Some(next));
     }
 
+    /// Activates `provider`, clearing per-provider view state until the worker reloads it.
+    fn switch_provider(&mut self, provider: ProviderKind) -> BgCommand {
+        self.pending_provider_switches = self.pending_provider_switches.saturating_add(1);
+        self.options.active_provider = provider;
+        self.accounts.clear();
+        self.running_agy_pids.clear();
+        self.list_state.select(None);
+        self.mode = InputMode::Normal;
+        self.last_error = None;
+        self.set_banner(
+            BannerSeverity::Info,
+            format!("Loading {provider} accounts..."),
+        );
+        BgCommand::SwitchProvider(provider)
+    }
+
     fn clamp_selection(&mut self) {
         let len = self.filtered_indices().len();
         if len == 0 {
@@ -617,6 +686,33 @@ impl App {
 
     /// Applies an event received from the background worker task.
     pub fn apply_event(&mut self, event: BgEvent) {
+        match event {
+            BgEvent::ProviderSwitched {
+                provider,
+                accounts,
+                running_pids,
+                message,
+            } => {
+                self.pending_provider_switches = self.pending_provider_switches.saturating_sub(1);
+                if self.pending_provider_switches == 0 && provider == self.options.active_provider {
+                    self.apply_state_reloaded(accounts, running_pids, message);
+                }
+            }
+            BgEvent::ProviderSwitchFailed { provider, error } => {
+                self.pending_provider_switches = self.pending_provider_switches.saturating_sub(1);
+                if self.pending_provider_switches == 0 && provider == self.options.active_provider {
+                    self.last_error = Some(error.clone());
+                    self.set_banner(BannerSeverity::Error, error);
+                }
+            }
+            other if self.pending_provider_switches > 0 => {
+                let _ = other;
+            }
+            other => self.apply_active_provider_event(other),
+        }
+    }
+
+    fn apply_active_provider_event(&mut self, event: BgEvent) {
         match event {
             BgEvent::QuotaUpdated {
                 account_id,
@@ -689,6 +785,7 @@ impl App {
                     };
                 }
             }
+            BgEvent::ProviderSwitched { .. } | BgEvent::ProviderSwitchFailed { .. } => {}
             BgEvent::StatusMessage { severity, message } => {
                 if matches!(severity, BannerSeverity::Warning | BannerSeverity::Error) {
                     self.mark_all_refreshing(false);
@@ -717,6 +814,13 @@ impl App {
         {
             let filtered = self.filtered_indices();
             if let Some(filtered_pos) = filtered.iter().position(|&idx| idx == pos) {
+                self.list_state.select(Some(filtered_pos));
+            } else {
+                self.clamp_selection();
+            }
+        } else if let Some(active_pos) = self.accounts.iter().position(|a| a.is_active) {
+            let filtered = self.filtered_indices();
+            if let Some(filtered_pos) = filtered.iter().position(|&idx| idx == active_pos) {
                 self.list_state.select(Some(filtered_pos));
             } else {
                 self.clamp_selection();
