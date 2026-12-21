@@ -177,10 +177,7 @@ async fn handle_refresh_active(
     config: &AppConfig,
 ) -> BgEvent {
     if provider != ProviderKind::Agy {
-        return BgEvent::ActionError {
-            account_id: None,
-            error: format!("Live quota refresh is not supported for provider '{provider}'."),
-        };
+        return handle_refresh_active_oauth(provider, paths, config).await;
     }
 
     let active_id = spawn_blocking(move || read_active_email(provider))
@@ -230,6 +227,411 @@ async fn handle_refresh_active(
     }
 }
 
+/// Claude/Codex active refresh: direct vault-token fetch, no credential swap.
+async fn handle_refresh_active_oauth(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+) -> BgEvent {
+    let init_paths = paths.clone();
+    let init = spawn_blocking(
+        move || -> Result<(Option<AccountId>, Option<AccountRecord>)> {
+            let Some(active) = read_active_email(provider) else {
+                return Ok((None, None));
+            };
+            let vault = open_vault(&init_paths)?;
+            let rec = vault.list(provider)?.into_iter().find(|r| r.id == active);
+            Ok((Some(active), rec))
+        },
+    )
+    .await;
+
+    let (account_id, record) = match init {
+        Ok(Ok((Some(id), Some(rec)))) => (id, rec),
+        Ok(Ok((Some(id), None))) => {
+            return BgEvent::ActionError {
+                account_id: Some(id),
+                error: "Active account is not stored in the vault yet.".to_owned(),
+            };
+        }
+        Ok(Ok((None, _))) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("No active {provider} account detected."),
+            };
+        }
+        Ok(Err(err)) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Failed to refresh quota: {err:#}"),
+            };
+        }
+        Err(join_err) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Refresh init task failed: {join_err}"),
+            };
+        }
+    };
+
+    let client = match super::commands::OAuthQuotaClient::from_env(provider) {
+        Ok(client) => client,
+        Err(err) => {
+            return BgEvent::ActionError {
+                account_id: Some(account_id),
+                error: format!("Failed to initialize quota client: {err}"),
+            };
+        }
+    };
+    let reload_paths = paths.clone();
+    let reload_cfg = config.clone();
+    refresh_active_oauth_record(
+        paths,
+        config,
+        account_id,
+        &record,
+        client.as_ref(),
+        move || load_snapshot(provider, &reload_paths, &reload_cfg),
+    )
+    .await
+}
+
+async fn refresh_active_oauth_record<F>(
+    paths: &RuntimePaths,
+    config: &AppConfig,
+    account_id: AccountId,
+    record: &AccountRecord,
+    client: Option<&super::commands::OAuthQuotaClient>,
+    reload: F,
+) -> BgEvent
+where
+    F: FnOnce() -> Result<(Vec<AccountView>, Vec<u32>)> + Send + 'static,
+{
+    let Some(client) = client else {
+        return BgEvent::StatusMessage {
+            severity: BannerSeverity::Warning,
+            message: format!("Live quota is N/A for {account_id}."),
+        };
+    };
+
+    let cache = Arc::new(open_cache(paths, config));
+    match client.refresh_and_cache(&cache, record, Utc::now()).await {
+        Ok(Some(report)) => match spawn_blocking(reload).await {
+            Ok(Ok((accounts, running_agy_pids))) => BgEvent::StateReloaded {
+                accounts,
+                running_agy_pids,
+                message: Some((
+                    BannerSeverity::Success,
+                    format!("Refreshed quota for {account_id}."),
+                )),
+            },
+            Ok(Err(_)) | Err(_) => BgEvent::QuotaUpdated {
+                account_id,
+                report,
+                is_stale: false,
+            },
+        },
+        Ok(None) => BgEvent::StatusMessage {
+            severity: BannerSeverity::Warning,
+            message: format!("Live quota is N/A for {account_id}."),
+        },
+        Err(err) => BgEvent::ActionError {
+            account_id: Some(account_id),
+            error: format!("Failed to refresh quota (cached value kept): {err}"),
+        },
+    }
+}
+
+/// Claude/Codex refresh-all: per-account vault-token fetch, no credential swap.
+async fn handle_refresh_all_oauth(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+) -> BgEvent {
+    let init_paths = paths.clone();
+    let accounts = spawn_blocking(move || -> Result<Vec<AccountRecord>> {
+        let vault = open_vault(&init_paths)?;
+        Ok(if vault.path().exists() {
+            vault.list(provider)?
+        } else {
+            Vec::new()
+        })
+    })
+    .await;
+    let accounts = match accounts {
+        Ok(Ok(accounts)) => accounts,
+        Ok(Err(err)) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Global refresh failed: {err:#}"),
+            };
+        }
+        Err(join_err) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Global refresh init task failed: {join_err}"),
+            };
+        }
+    };
+
+    let client = match super::commands::OAuthQuotaClient::from_env(provider) {
+        Ok(client) => client,
+        Err(err) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Failed to initialize quota client: {err}"),
+            };
+        }
+    };
+
+    let (refreshed_count, error_count, notice_msg) =
+        refresh_all_oauth_core(provider, paths, config, &accounts, client.as_ref()).await;
+    finalize_refresh_all(
+        provider,
+        paths,
+        config,
+        refreshed_count,
+        error_count,
+        notice_msg,
+    )
+    .await
+}
+
+async fn refresh_all_oauth_core(
+    _provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+    accounts: &[AccountRecord],
+    client: Option<&super::commands::OAuthQuotaClient>,
+) -> (usize, usize, Option<String>) {
+    let cache = Arc::new(open_cache(paths, config));
+    let mut refreshed_count = 0_usize;
+    let mut skipped_count = 0_usize;
+    let mut error_count = 0_usize;
+
+    if let Some(client) = client {
+        for rec in accounts {
+            match client.refresh_and_cache(&cache, rec, Utc::now()).await {
+                Ok(Some(_)) => refreshed_count += 1,
+                Ok(None) => skipped_count += 1,
+                Err(err) => {
+                    tracing::warn!(account = %rec.id, error = %err, "quota refresh failed during refresh-all");
+                    error_count += 1;
+                }
+            }
+        }
+    } else {
+        skipped_count = accounts.len();
+    }
+
+    let notice_msg = (refreshed_count == 0 && error_count == 0 && skipped_count > 0)
+        .then(|| format!("Live quota is N/A for {skipped_count} account(s)."));
+    (refreshed_count, error_count, notice_msg)
+}
+
+#[cfg(test)]
+mod oauth_refresh_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use secrecy::SecretString;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::cli::PathOverrides;
+    use crate::core::vault::AccountSource;
+    use crate::core::{CredentialEnvelope, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow};
+    use crate::providers::codex::envelope_from_api_key;
+
+    fn test_paths(dir: &std::path::Path) -> RuntimePaths {
+        RuntimePaths::resolve_from(
+            dir,
+            dir,
+            dir,
+            PathOverrides {
+                vault: Some(dir.join("vault.enc")),
+                config: Some(dir.join("config.toml")),
+                cache: Some(dir.join("quota_cache.json")),
+                event: Some(dir.join("event.json")),
+                update_cache: Some(dir.join("update.json")),
+            },
+        )
+    }
+
+    fn oauth_rec(provider: ProviderKind, id: &str, token: &str) -> AccountRecord {
+        AccountRecord {
+            id: AccountId::parse(id).expect("valid id"),
+            provider,
+            display_name: None,
+            source: AccountSource::Oauth,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from(token.to_owned())),
+                ..CredentialEnvelope::default()
+            },
+            last_updated: Utc::now(),
+        }
+    }
+
+    async fn mock_http(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn claude_active_refresh_200_caches_and_429_preserves_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = test_paths(dir.path());
+        let config = AppConfig::default();
+        let rec = oauth_rec(ProviderKind::Claude, "claude@example.com", "tok-secret-tui");
+
+        let (ok_url, _) = mock_http(200, r#"{"five_hour":{"utilization":30.0}}"#).await;
+        let ok_client =
+            super::super::commands::OAuthQuotaClient::with_base_url(ProviderKind::Claude, &ok_url)
+                .expect("client");
+
+        let ev = refresh_active_oauth_record(
+            &paths,
+            &config,
+            rec.id.clone(),
+            &rec,
+            Some(&ok_client),
+            || Ok((Vec::new(), Vec::new())),
+        )
+        .await;
+        assert!(matches!(ev, BgEvent::StateReloaded { .. }));
+
+        let cache = open_cache(&paths, &config);
+        let stored = cache
+            .get_stale(ProviderKind::Claude, &rec.id)
+            .expect("cached");
+        assert!((stored.groups[0].buckets[0].remaining_pct - 70.0).abs() < 0.01);
+
+        // Seed distinct report to verify 429 leaves cached data untouched.
+        let seeded = QuotaReport {
+            provider: ProviderKind::Claude,
+            account_id: rec.id.clone(),
+            groups: vec![QuotaGroup {
+                id: "claude".to_owned(),
+                name: "Claude Code".to_owned(),
+                description: None,
+                buckets: vec![QuotaBucket::new(
+                    "five_hour",
+                    "five hour",
+                    QuotaWindow::FiveHour,
+                    0.55,
+                    None,
+                    None,
+                )],
+            }],
+            fetched_at: Utc::now(),
+        };
+        cache.insert(seeded, Utc::now()).expect("insert seed");
+
+        let (rl_url, _) = mock_http(429, "{}").await;
+        let rl_client =
+            super::super::commands::OAuthQuotaClient::with_base_url(ProviderKind::Claude, &rl_url)
+                .expect("rl client");
+        let err_ev = refresh_active_oauth_record(
+            &paths,
+            &config,
+            rec.id.clone(),
+            &rec,
+            Some(&rl_client),
+            || Ok((Vec::new(), Vec::new())),
+        )
+        .await;
+        match err_ev {
+            BgEvent::ActionError { error, .. } => {
+                assert!(!error.contains("tok-secret-tui"));
+                assert!(error.contains("cached value kept"));
+            }
+            other => panic!("expected ActionError, got {other:?}"),
+        }
+        let kept = cache
+            .get_stale(ProviderKind::Claude, &rec.id)
+            .expect("kept");
+        assert!((kept.groups[0].buckets[0].remaining_pct - 55.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn codex_active_api_key_is_non_fatal_warning_and_refresh_all_skips_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = test_paths(dir.path());
+        let config = AppConfig::default();
+        let oauth = oauth_rec(ProviderKind::Codex, "oauth@example.com", "tok-codex-1");
+        let api_key = AccountRecord {
+            id: AccountId::parse("codex-api-0123456789ab").expect("valid id"),
+            provider: ProviderKind::Codex,
+            display_name: None,
+            source: AccountSource::Manual,
+            envelope: envelope_from_api_key(SecretString::from("sk-codex-key".to_owned())),
+            last_updated: Utc::now(),
+        };
+
+        let (url, hits) = mock_http(
+            200,
+            r#"{"rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000}}}"#,
+        )
+        .await;
+        let client =
+            super::super::commands::OAuthQuotaClient::with_base_url(ProviderKind::Codex, &url)
+                .expect("client");
+
+        let ev = refresh_active_oauth_record(
+            &paths,
+            &config,
+            api_key.id.clone(),
+            &api_key,
+            Some(&client),
+            || Ok((Vec::new(), Vec::new())),
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        match ev {
+            BgEvent::StatusMessage { severity, message } => {
+                assert_eq!(severity, BannerSeverity::Warning);
+                assert!(message.contains("N/A"));
+            }
+            other => panic!("expected warning StatusMessage, got {other:?}"),
+        }
+
+        let (refreshed, errors, notice) = refresh_all_oauth_core(
+            ProviderKind::Codex,
+            &paths,
+            &config,
+            &[oauth.clone(), api_key],
+            Some(&client),
+        )
+        .await;
+        assert_eq!(refreshed, 1);
+        assert_eq!(errors, 0);
+        assert!(notice.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let cache = open_cache(&paths, &config);
+        let stored = cache
+            .get_stale(ProviderKind::Codex, &oauth.id)
+            .expect("cached");
+        assert!((stored.groups[0].buckets[0].remaining_pct - 75.0).abs() < 0.01);
+    }
+}
+
 async fn handle_refresh_all(
     provider: ProviderKind,
     paths: &RuntimePaths,
@@ -237,10 +639,7 @@ async fn handle_refresh_all(
     force_swap: bool,
 ) -> BgEvent {
     if provider != ProviderKind::Agy {
-        return BgEvent::ActionError {
-            account_id: None,
-            error: format!("Global quota refresh is not supported for provider '{provider}'."),
-        };
+        return handle_refresh_all_oauth(provider, paths, config).await;
     }
 
     let (vault, accounts, orig_active) = match load_refresh_all_init(provider, paths).await {

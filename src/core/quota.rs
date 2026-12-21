@@ -6,12 +6,14 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use super::{AccountId, AppError, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow};
 use crate::infra::fs as infra_fs;
+use crate::infra::http::HttpClient;
 
 /// Default timeout for running `agy usage --json` (or legacy `agy -p "/quota"`).
 pub const DEFAULT_QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -247,6 +249,80 @@ pub trait QuotaFetcher: Send + Sync {
         account_id: &AccountId,
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<QuotaReport, AppError>> + Send;
+}
+
+/// Hard timeout for a single OAuth usage endpoint request.
+pub const OAUTH_USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Performs an authenticated GET against an undocumented OAuth usage endpoint and
+/// returns the parsed JSON body.
+///
+/// Never logs the token. Maps 401/403 to [`AppError::AuthRequired`], 429 and other
+/// non-success statuses to [`AppError::Transient`], and malformed JSON to
+/// [`AppError::InvalidInput`] so callers can keep the cached quota.
+pub async fn fetch_oauth_usage_json(
+    http: &HttpClient,
+    url: &str,
+    token: &SecretString,
+    headers: &[(&str, &str)],
+    label: &str,
+) -> Result<serde_json::Value, AppError> {
+    let resp = tokio::time::timeout(
+        OAUTH_USAGE_TIMEOUT,
+        http.get_bearer_with_headers(url, token, headers),
+    )
+    .await
+    .map_err(|_| AppError::Transient(format!("{label} usage request timed out")))??;
+
+    match resp.status {
+        401 | 403 => Err(AppError::AuthRequired(format!(
+            "{label} usage endpoint rejected the access token (HTTP {}); sign in again via the native CLI",
+            resp.status
+        ))),
+        429 => Err(AppError::Transient(format!(
+            "{label} usage endpoint rate-limited the request (HTTP 429); keeping cached quota"
+        ))),
+        status if !(200..300).contains(&status) => Err(AppError::Transient(format!(
+            "{label} usage endpoint returned HTTP {status}"
+        ))),
+        _ => serde_json::from_str(resp.body.trim_start_matches('\u{feff}')).map_err(|_| {
+            AppError::InvalidInput(format!("{label} usage endpoint returned malformed JSON"))
+        }),
+    }
+}
+
+/// Builds a bucket from a provider-reported *used* percentage.
+///
+/// `remaining_pct = (100 - used).clamp(0, 100)`; returns `None` for non-finite input.
+pub fn bucket_from_used_pct(
+    id: &str,
+    label: &str,
+    window: QuotaWindow,
+    used_pct: f64,
+    reset_at: Option<DateTime<Utc>>,
+) -> Option<QuotaBucket> {
+    if !used_pct.is_finite() {
+        return None;
+    }
+    let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
+    Some(QuotaBucket::new(
+        id,
+        label,
+        window,
+        remaining / 100.0,
+        sanitize_reset(reset_at),
+        None,
+    ))
+}
+
+/// Drops Go zero-time and otherwise implausible (pre-2000) reset timestamps.
+pub fn sanitize_reset(reset_at: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    reset_at.filter(|dt| dt.timestamp() >= 946_684_800)
+}
+
+/// Parses an RFC3339 reset timestamp, sanitizing zero-time and invalid values.
+pub fn parse_reset_rfc3339(raw: &str) -> Option<DateTime<Utc>> {
+    sanitize_reset(parse_reset_at(Some(raw)))
 }
 
 /// Returns explicit platform fallback directories checked after absolute `PATH`

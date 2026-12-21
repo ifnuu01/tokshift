@@ -107,6 +107,28 @@ impl HttpClient {
         .await
     }
 
+    /// Sends an authenticated GET with a `Bearer` token plus extra non-secret headers.
+    ///
+    /// Retries follow the client's configured bound (use `with_max_retries(0)` to disable).
+    pub async fn get_bearer_with_headers(
+        &self,
+        url: &str,
+        bearer_token: &SecretString,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, AppError> {
+        self.execute_with_retry("GET", url, || {
+            let mut req = self
+                .inner
+                .get(url)
+                .bearer_auth(bearer_token.expose_secret());
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            req
+        })
+        .await
+    }
+
     async fn execute_with_retry<F>(
         &self,
         method: &str,

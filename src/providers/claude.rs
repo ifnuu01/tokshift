@@ -9,16 +9,18 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
 
 use super::{AccountProvider, IdeSyncSupport, OAuthSupport, ProviderCapabilities, QuotaSupport};
+use crate::core::quota::{bucket_from_used_pct, fetch_oauth_usage_json, parse_reset_rfc3339};
 use crate::core::{
     AccountId, ActiveCredential, AppError, CredentialEnvelope, CredentialStore, ProviderKind,
-    QuotaReport, RefreshError, TokenRefresher,
+    QuotaGroup, QuotaReport, QuotaWindow, RefreshError, TokenRefresher,
 };
 use crate::infra::fs as infra_fs;
+use crate::infra::http::HttpClient;
 
 /// macOS Keychain service name used by Claude Code.
 pub const CLAUDE_KEYRING_SERVICE: &str = "Claude Code-credentials";
@@ -593,4 +595,131 @@ pub fn claude_placeholder_account_id(envelope: &CredentialEnvelope) -> Option<Ac
 
     let uuid = from_oauth.or(from_meta)?;
     AccountId::parse(&format!("claude-{uuid}")).ok()
+}
+
+/// Default Claude Code OAuth API base URL.
+pub const CLAUDE_API_BASE_URL: &str = "https://api.anthropic.com";
+
+/// Default `User-Agent` reported to the Claude OAuth usage endpoint.
+pub const CLAUDE_USAGE_USER_AGENT: &str = "claude-code/2.1.0";
+
+const CLAUDE_USAGE_PATH: &str = "/api/oauth/usage";
+const CLAUDE_OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// Live quota fetcher for Claude Code OAuth accounts (undocumented `/api/oauth/usage`).
+///
+/// Uses the vaulted access token directly; never touches on-disk credentials.
+#[derive(Debug, Clone)]
+pub struct ClaudeOAuthQuotaFetcher {
+    http: HttpClient,
+    base_url: String,
+    user_agent: String,
+}
+
+impl ClaudeOAuthQuotaFetcher {
+    /// Builds a fetcher targeting the production endpoint.
+    pub fn new() -> Result<Self, AppError> {
+        Self::with_base_url(CLAUDE_API_BASE_URL)
+    }
+
+    /// Builds a fetcher targeting a custom base URL (used by mock-server tests).
+    pub fn with_base_url(base_url: &str) -> Result<Self, AppError> {
+        Ok(Self {
+            http: HttpClient::new()?.with_max_retries(0),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            user_agent: CLAUDE_USAGE_USER_AGENT.to_owned(),
+        })
+    }
+
+    /// Overrides the reported Claude Code user agent.
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = user_agent.into();
+        self
+    }
+
+    /// Fetches live quota for `account_id` using the envelope's access token.
+    pub async fn fetch_report(
+        &self,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaReport, AppError> {
+        let token = envelope
+            .access_token
+            .as_ref()
+            .filter(|t| !t.expose_secret().trim().is_empty())
+            .ok_or_else(|| {
+                AppError::AuthRequired(format!(
+                    "account {account_id} has no Claude access token; sign in again via the native 'claude' CLI"
+                ))
+            })?;
+        let url = format!("{}{CLAUDE_USAGE_PATH}", self.base_url);
+        let headers = [
+            ("anthropic-beta", CLAUDE_OAUTH_BETA),
+            ("User-Agent", self.user_agent.as_str()),
+            ("Accept", "application/json"),
+        ];
+        let value = fetch_oauth_usage_json(&self.http, &url, token, &headers, "Claude").await?;
+        parse_claude_usage(&value, account_id, now)
+    }
+}
+
+/// Parses a Claude `/api/oauth/usage` payload into a [`QuotaReport`].
+///
+/// Every top-level object carrying a numeric `utilization` becomes a bucket; `null`
+/// windows are skipped. Fails (so callers keep cached quota) when no window is found.
+pub fn parse_claude_usage(
+    value: &Value,
+    account_id: &AccountId,
+    now: DateTime<Utc>,
+) -> Result<QuotaReport, AppError> {
+    let obj = value.as_object().ok_or_else(|| {
+        AppError::InvalidInput("Claude usage payload is not a JSON object".to_owned())
+    })?;
+
+    let mut buckets = Vec::new();
+    for (key, win) in obj {
+        // `extra_usage` reports pay-as-you-go overage billing, not a rate-limit window.
+        if key == "extra_usage" {
+            continue;
+        }
+        let Some(utilization) = win.get("utilization").and_then(Value::as_f64) else {
+            continue;
+        };
+        let reset_at = win
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(parse_reset_rfc3339);
+        let window = if key == "five_hour" {
+            QuotaWindow::FiveHour
+        } else if key.starts_with("seven_day") {
+            QuotaWindow::Weekly
+        } else {
+            QuotaWindow::Custom(key.clone())
+        };
+        if let Some(bucket) =
+            bucket_from_used_pct(key, &key.replace('_', " "), window, utilization, reset_at)
+        {
+            buckets.push(bucket);
+        }
+    }
+
+    if buckets.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Claude usage payload contained no quota windows".to_owned(),
+        ));
+    }
+
+    Ok(QuotaReport {
+        provider: ProviderKind::Claude,
+        account_id: account_id.clone(),
+        groups: vec![QuotaGroup {
+            id: "claude".to_owned(),
+            name: "Claude Code".to_owned(),
+            description: None,
+            buckets,
+        }],
+        fetched_at: now,
+    })
 }

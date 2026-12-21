@@ -53,9 +53,13 @@ use crate::providers::agy::{
     ensure_default_auth_method,
 };
 use crate::providers::claude::{
-    ClaudeCredentialStore, NoopClaudeRefresher, claude_placeholder_account_id,
+    CLAUDE_API_BASE_URL, ClaudeCredentialStore, ClaudeOAuthQuotaFetcher, NoopClaudeRefresher,
+    claude_placeholder_account_id,
 };
-use crate::providers::codex::{CodexCredentialStore, api_key_account_id, envelope_from_api_key};
+use crate::providers::codex::{
+    CODEX_API_BASE_URL, CodexAuthMode, CodexCredentialStore, CodexOAuthQuotaFetcher,
+    api_key_account_id, auth_mode_of as codex_auth_mode_of, envelope_from_api_key,
+};
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
 
@@ -179,6 +183,105 @@ fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
 
 pub(super) fn is_isolated_mode() -> bool {
     std::env::var_os(ENV_KEY_HEX).is_some_and(|v| !v.is_empty())
+}
+
+/// Env override for the Claude OAuth usage base URL (tests / proxies).
+pub const ENV_CLAUDE_API_BASE_URL: &str = "TOKSHIFT_CLAUDE_API_BASE_URL";
+/// Env override for the `ChatGPT` backend base URL used for Codex quota (tests / proxies).
+pub const ENV_CODEX_API_BASE_URL: &str = "TOKSHIFT_CODEX_API_BASE_URL";
+
+/// Resolves an OAuth usage base URL: explicit env override wins; isolated mode
+/// without an override disables live network quota fetches entirely.
+fn oauth_usage_base_url(env_key: &str, default: &str) -> Option<String> {
+    if let Some(url) = std::env::var(env_key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(url);
+    }
+    if is_isolated_mode() {
+        None
+    } else {
+        Some(default.to_owned())
+    }
+}
+
+/// Reusable OAuth quota client pooling the underlying `reqwest::Client` across accounts.
+pub(super) enum OAuthQuotaClient {
+    Claude(ClaudeOAuthQuotaFetcher),
+    Codex(CodexOAuthQuotaFetcher),
+}
+
+impl OAuthQuotaClient {
+    /// Builds a client from env overrides, returning `Ok(None)` when disabled in isolated mode.
+    pub(super) fn from_env(provider: ProviderKind) -> Result<Option<Self>, AppError> {
+        match provider {
+            ProviderKind::Claude => {
+                let Some(base) = oauth_usage_base_url(ENV_CLAUDE_API_BASE_URL, CLAUDE_API_BASE_URL)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(Self::Claude(ClaudeOAuthQuotaFetcher::with_base_url(
+                    &base,
+                )?)))
+            }
+            ProviderKind::Codex => {
+                let Some(base) = oauth_usage_base_url(ENV_CODEX_API_BASE_URL, CODEX_API_BASE_URL)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(Self::Codex(CodexOAuthQuotaFetcher::with_base_url(
+                    &base,
+                )?)))
+            }
+            ProviderKind::Agy => Err(AppError::Unsupported(
+                "OAuth quota refresh is not available for agy".to_owned(),
+            )),
+        }
+    }
+
+    /// Builds a client targeting an explicit base URL (used by deterministic tests).
+    #[cfg(test)]
+    pub(super) fn with_base_url(provider: ProviderKind, base_url: &str) -> Result<Self, AppError> {
+        match provider {
+            ProviderKind::Claude => Ok(Self::Claude(ClaudeOAuthQuotaFetcher::with_base_url(
+                base_url,
+            )?)),
+            ProviderKind::Codex => Ok(Self::Codex(CodexOAuthQuotaFetcher::with_base_url(
+                base_url,
+            )?)),
+            ProviderKind::Agy => Err(AppError::Unsupported(
+                "OAuth quota refresh is not available for agy".to_owned(),
+            )),
+        }
+    }
+
+    /// Live-fetches Claude/Codex quota with the account's own vault token (no disk
+    /// credential swap) and caches it. `Ok(None)` means N/A (e.g. Codex API key).
+    pub(super) async fn refresh_and_cache(
+        &self,
+        cache: &Arc<QuotaCache>,
+        rec: &AccountRecord,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<QuotaReport>, AppError> {
+        let report = match self {
+            Self::Claude(fetcher) => fetcher.fetch_report(&rec.id, &rec.envelope, now).await?,
+            Self::Codex(fetcher) => {
+                if codex_auth_mode_of(&rec.envelope) == CodexAuthMode::ApiKey {
+                    return Ok(None);
+                }
+                fetcher.fetch_report(&rec.id, &rec.envelope, now).await?
+            }
+        };
+        let cache_clone = Arc::clone(cache);
+        let to_store = report.clone();
+        let _ = spawn_blocking(move || {
+            let _ = cache_clone.insert(to_store, now);
+        })
+        .await;
+        Ok(Some(report))
+    }
 }
 
 pub(super) fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
@@ -707,6 +810,7 @@ async fn cmd_usage(
     };
 
     let fetcher = AgyCliQuotaFetcher::default();
+    let oauth_client = build_optional_oauth_client(provider);
     let mut reports_by_id: std::collections::HashMap<AccountId, QuotaReport> =
         std::collections::HashMap::new();
     let mut inactive_needing_inspect: Vec<AccountRecord> = Vec::new();
@@ -724,6 +828,15 @@ async fn cmd_usage(
 
         if let Some(report) = fresh {
             reports_by_id.insert(acc.id.clone(), report);
+            continue;
+        }
+
+        if provider != ProviderKind::Agy {
+            if let Some(live) =
+                refresh_usage_oauth_account(oauth_client.as_ref(), &cache, acc, now).await
+            {
+                reports_by_id.insert(acc.id.clone(), live);
+            }
             continue;
         }
 
@@ -1295,8 +1408,17 @@ async fn run_guard_cycle(
     let now = Utc::now();
 
     let fetcher = AgyCliQuotaFetcher::default();
-    let active_report =
-        fetch_active_guard_report(provider, &fetcher, &cache, &active_id, now).await?;
+    let oauth_client = build_optional_oauth_client(provider);
+    let active_report = fetch_active_guard_report(
+        provider,
+        &fetcher,
+        &cache,
+        &active_id,
+        &accounts,
+        oauth_client.as_ref(),
+        now,
+    )
+    .await?;
 
     let current_lowest = score_report(&active_report, &config.scoring).lowest_pct;
     let guard_cfg = GuardConfig {
@@ -1317,31 +1439,15 @@ async fn run_guard_cycle(
         .await;
     }
 
-    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = {
-        let cache_clone = Arc::clone(&cache);
-        let active_clone = active_id.clone();
-        let active_rep_clone = active_report.clone();
-        spawn_blocking(move || {
-            accounts
-                .iter()
-                .filter_map(|acc| {
-                    let report = if acc.id == active_clone {
-                        active_rep_clone.clone()
-                    } else {
-                        cache_clone.get_stale(provider, &acc.id)?
-                    };
-                    let health = classify_token_health(
-                        &acc.envelope,
-                        now,
-                        SwitchOptions::default().expiring_soon_threshold_secs,
-                    );
-                    Some((acc.id.clone(), health, report))
-                })
-                .collect()
-        })
-        .await
-        .map_err(|err| AppError::Transient(format!("guard cache read task failed: {err}")))?
-    };
+    if provider != ProviderKind::Agy
+        && let Some(client) = oauth_client.as_ref()
+        && active_pct.is_some_and(|pct| pct <= config.guard.threshold_pct)
+    {
+        refresh_stale_oauth_inactives(provider, client, &cache, &active_id, &accounts, now).await;
+    }
+
+    let prepared =
+        load_guard_prepared(provider, &cache, accounts, &active_id, &active_report, now).await?;
 
     let candidates: Vec<AccountCandidate<'_>> = prepared
         .iter()
@@ -1383,11 +1489,98 @@ async fn run_guard_cycle(
     Ok((decision, Some(current_lowest)))
 }
 
+async fn refresh_usage_oauth_account(
+    oauth_client: Option<&OAuthQuotaClient>,
+    cache: &Arc<QuotaCache>,
+    acc: &AccountRecord,
+    now: chrono::DateTime<Utc>,
+) -> Option<QuotaReport> {
+    let client = oauth_client?;
+    match client.refresh_and_cache(cache, acc, now).await {
+        Ok(live) => live,
+        Err(err) => {
+            tracing::warn!(account = %acc.id, error = %err, "live quota fetch failed; falling back to cache");
+            None
+        }
+    }
+}
+
+async fn load_guard_prepared(
+    provider: ProviderKind,
+    cache: &Arc<QuotaCache>,
+    accounts: Vec<AccountRecord>,
+    active_id: &AccountId,
+    active_report: &QuotaReport,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<(AccountId, TokenHealth, QuotaReport)>> {
+    let cache_clone = Arc::clone(cache);
+    let active_clone = active_id.clone();
+    let active_rep_clone = active_report.clone();
+    spawn_blocking(move || {
+        accounts
+            .iter()
+            .filter_map(|acc| {
+                let report = if acc.id == active_clone {
+                    active_rep_clone.clone()
+                } else {
+                    cache_clone.get_stale(provider, &acc.id)?
+                };
+                let health = classify_token_health(
+                    &acc.envelope,
+                    now,
+                    SwitchOptions::default().expiring_soon_threshold_secs,
+                );
+                Some((acc.id.clone(), health, report))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("guard cache read task failed: {err}")).into())
+}
+
+async fn refresh_stale_oauth_inactives(
+    provider: ProviderKind,
+    client: &OAuthQuotaClient,
+    cache: &Arc<QuotaCache>,
+    active_id: &AccountId,
+    accounts: &[AccountRecord],
+    now: chrono::DateTime<Utc>,
+) {
+    for acc in accounts.iter().filter(|a| a.id != *active_id) {
+        let cache_clone = Arc::clone(cache);
+        let id_clone = acc.id.clone();
+        let fresh = spawn_blocking(move || cache_clone.get_fresh(provider, &id_clone, now))
+            .await
+            .ok()
+            .flatten();
+        if fresh.is_none()
+            && let Err(err) = client.refresh_and_cache(cache, acc, now).await
+        {
+            tracing::warn!(account = %acc.id, error = %err, "inactive guard quota fetch failed; using cached quota");
+        }
+    }
+}
+
+fn build_optional_oauth_client(provider: ProviderKind) -> Option<OAuthQuotaClient> {
+    if provider == ProviderKind::Agy {
+        return None;
+    }
+    match OAuthQuotaClient::from_env(provider) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(provider = %provider, error = %err, "failed to initialize OAuth quota client");
+            None
+        }
+    }
+}
+
 async fn fetch_active_guard_report(
     provider: ProviderKind,
     fetcher: &AgyCliQuotaFetcher,
     cache: &Arc<QuotaCache>,
     active_id: &AccountId,
+    accounts: &[AccountRecord],
+    oauth_client: Option<&OAuthQuotaClient>,
     now: chrono::DateTime<Utc>,
 ) -> Result<QuotaReport> {
     match provider {
@@ -1403,19 +1596,53 @@ async fn fetch_active_guard_report(
             Ok(live)
         }
         ProviderKind::Claude | ProviderKind::Codex => {
-            let cache_clone = Arc::clone(cache);
-            let active_clone = active_id.clone();
-            let cached = spawn_blocking(move || cache_clone.get_stale(provider, &active_clone))
+            fetch_active_oauth_guard_report(provider, cache, active_id, accounts, oauth_client, now)
                 .await
-                .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
-            cached.ok_or_else(|| {
-                AppError::Unsupported(format!(
-                    "live quota guard fetch is not supported for provider '{provider}' and no cached quota exists"
-                ))
-                .into()
-            })
         }
     }
+}
+
+/// Resolves the active Claude/Codex guard report with cache-TTL protection:
+/// fresh cache hit first (avoiding `429` bursts), then live OAuth fetch, then stale cache.
+async fn fetch_active_oauth_guard_report(
+    provider: ProviderKind,
+    cache: &Arc<QuotaCache>,
+    active_id: &AccountId,
+    accounts: &[AccountRecord],
+    oauth_client: Option<&OAuthQuotaClient>,
+    now: chrono::DateTime<Utc>,
+) -> Result<QuotaReport> {
+    let cache_clone = Arc::clone(cache);
+    let active_clone = active_id.clone();
+    let fresh = spawn_blocking(move || cache_clone.get_fresh(provider, &active_clone, now))
+        .await
+        .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
+    if let Some(report) = fresh {
+        return Ok(report);
+    }
+
+    if let (Some(client), Some(rec)) = (oauth_client, accounts.iter().find(|a| a.id == *active_id))
+    {
+        match client.refresh_and_cache(cache, rec, now).await {
+            Ok(Some(live)) => return Ok(live),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(account = %active_id, error = %err, "live guard quota fetch failed; falling back to cache");
+            }
+        }
+    }
+
+    let cache_clone = Arc::clone(cache);
+    let active_clone = active_id.clone();
+    let cached = spawn_blocking(move || cache_clone.get_stale(provider, &active_clone))
+        .await
+        .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
+    cached.ok_or_else(|| {
+        AppError::Unsupported(format!(
+            "no cached quota exists and live quota fetch is unavailable for provider '{provider}'"
+        ))
+        .into()
+    })
 }
 
 #[allow(
@@ -2054,5 +2281,127 @@ mod tests {
         let records = vault.list(ProviderKind::Claude).expect("list");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id.as_str(), "meta@example.com");
+    }
+
+    async fn spawn_mock_http(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn active_oauth_guard_report_honors_fresh_cache_and_429_fallback() {
+        use std::sync::atomic::Ordering;
+
+        use crate::core::{QuotaBucket, QuotaGroup, QuotaWindow};
+
+        let dir = TempDir::new().expect("tempdir");
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let now = Utc::now();
+        let rec = make_record(
+            ProviderKind::Claude,
+            "guard@example.com",
+            Some("tok-guard-secret"),
+            None,
+            Some(now + Duration::hours(1)),
+        );
+        let seed_report = QuotaReport {
+            provider: ProviderKind::Claude,
+            account_id: rec.id.clone(),
+            groups: vec![QuotaGroup {
+                id: "claude".to_owned(),
+                name: "Claude Code".to_owned(),
+                description: None,
+                buckets: vec![QuotaBucket::new(
+                    "five_hour",
+                    "five hour",
+                    QuotaWindow::FiveHour,
+                    0.8,
+                    None,
+                    None,
+                )],
+            }],
+            fetched_at: now,
+        };
+        cache.insert(seed_report, now).expect("seed cache");
+
+        // 1. Fresh cache hit must skip HTTP entirely (0 hits).
+        let (ok_url, ok_hits) = spawn_mock_http(
+            200,
+            r#"{"five_hour":{"utilization":60.0,"resets_at":null}}"#,
+        )
+        .await;
+        let ok_client =
+            OAuthQuotaClient::with_base_url(ProviderKind::Claude, &ok_url).expect("client");
+        let fresh = fetch_active_oauth_guard_report(
+            ProviderKind::Claude,
+            &cache,
+            &rec.id,
+            std::slice::from_ref(&rec),
+            Some(&ok_client),
+            now,
+        )
+        .await
+        .expect("fresh cache report");
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 0);
+        assert!((fresh.groups[0].buckets[0].remaining_pct - 80.0).abs() < 0.01);
+
+        // 2. Stale cache triggers live HTTP fetch and updates cache.
+        let later = now + Duration::seconds(301);
+        let live = fetch_active_oauth_guard_report(
+            ProviderKind::Claude,
+            &cache,
+            &rec.id,
+            std::slice::from_ref(&rec),
+            Some(&ok_client),
+            later,
+        )
+        .await
+        .expect("live report after ttl");
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+        assert!((live.groups[0].buckets[0].remaining_pct - 40.0).abs() < 0.01);
+
+        // 3. HTTP 429 on stale cache preserves and returns previous cached quota.
+        let (rl_url, rl_hits) = spawn_mock_http(429, "{}").await;
+        let rl_client =
+            OAuthQuotaClient::with_base_url(ProviderKind::Claude, &rl_url).expect("rl client");
+        let even_later = later + Duration::seconds(301);
+        let fallback = fetch_active_oauth_guard_report(
+            ProviderKind::Claude,
+            &cache,
+            &rec.id,
+            std::slice::from_ref(&rec),
+            Some(&rl_client),
+            even_later,
+        )
+        .await
+        .expect("fallback to stale cache on 429");
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
+        assert!((fallback.groups[0].buckets[0].remaining_pct - 40.0).abs() < 0.01);
     }
 }
