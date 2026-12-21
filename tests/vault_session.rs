@@ -1407,3 +1407,108 @@ fn ide_sync_mutate_if_skips_rewrite_when_no_accounts_added_or_updated() {
         Some("at_ide_2")
     );
 }
+
+#[test]
+fn remove_skips_rewrite_and_backup_when_missing_and_persists_when_found() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.v3.enc");
+    let vault = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let alice_id = AccountId::parse("alice@example.com").unwrap();
+    let bob_id = AccountId::parse("bob@example.com").unwrap();
+    let missing_id = AccountId::parse("missing@example.com").unwrap();
+
+    // 1. Missing vault file: remove returns Ok(None) and creates no files.
+    assert!(
+        vault
+            .remove(ProviderKind::Agy, &missing_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!vault_path.exists());
+    assert!(!vault.backup_path().exists());
+
+    // 2. Seed initial record (creates primary, no .bak yet).
+    vault
+        .upsert(make_record(
+            "alice@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_1", "rt_1", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+    let raw_v1 = fs::read(&vault_path).unwrap();
+    assert!(!vault.backup_path().exists());
+
+    // 3. Missing account ID and wrong provider namespace must not rewrite primary or create .bak.
+    assert!(
+        vault
+            .remove(ProviderKind::Agy, &missing_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v1);
+    assert!(!vault.backup_path().exists());
+
+    assert!(
+        vault
+            .remove(ProviderKind::Claude, &alice_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v1);
+    assert!(!vault.backup_path().exists());
+
+    // 4. Seed second record (rotates raw_v1 into .bak).
+    vault
+        .upsert(make_record(
+            "bob@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_2", "rt_2", now + Duration::hours(2), vec![]),
+            now,
+        ))
+        .unwrap();
+    let raw_v2 = fs::read(&vault_path).unwrap();
+    let bak_v2 = fs::read(vault.backup_path()).unwrap();
+    assert_eq!(bak_v2, raw_v1);
+
+    // 5. Missing account with existing .bak must leave both primary and .bak untouched.
+    assert!(
+        vault
+            .remove(ProviderKind::Agy, &missing_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v2);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v2);
+
+    // 6. Removing an existing account returns Ok(Some(..)), persists, and rotates .bak to raw_v2.
+    let removed = vault
+        .remove(ProviderKind::Agy, &alice_id)
+        .unwrap()
+        .expect("existing account removed");
+    assert_eq!(removed.id, alice_id);
+    assert_eq!(removed.provider, ProviderKind::Agy);
+    let raw_v3 = fs::read(&vault_path).unwrap();
+    assert_ne!(raw_v3, raw_v2);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), raw_v2);
+    assert!(vault.find(ProviderKind::Agy, &alice_id).unwrap().is_none());
+    let remaining = vault.list(ProviderKind::Agy).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, bob_id);
+
+    // 7. Second remove of the already-removed account is a no-op with no rewrite or .bak rotation.
+    assert!(
+        vault
+            .remove(ProviderKind::Agy, &alice_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v3);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), raw_v2);
+}

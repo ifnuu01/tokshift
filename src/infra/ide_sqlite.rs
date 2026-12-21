@@ -393,7 +393,7 @@ pub fn merge_ide_account(
     MergeOutcome::Added
 }
 
-/// Decrypted IDE account batch ready to merge inside an atomic `vault.mutate(...)` closure.
+/// Decrypted IDE account batch ready to merge inside an atomic `vault.mutate_if(...)` closure.
 #[derive(Debug)]
 pub struct DecryptedIdeAccounts {
     pub discovered: usize,

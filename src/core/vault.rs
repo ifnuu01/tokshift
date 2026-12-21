@@ -258,12 +258,18 @@ impl<K: KeyProvider> VaultStore<K> {
     }
 
     /// Removes an account from its provider namespace atomically.
+    ///
+    /// When no matching account exists, the vault file is not re-encrypted and
+    /// `<vault>.bak` is not created or rotated.
     pub fn remove(
         &self,
         provider: ProviderKind,
         id: &AccountId,
     ) -> Result<Option<AccountRecord>, AppError> {
-        self.mutate(|data| Ok(data.remove(provider, id)))
+        self.mutate_if(|data| {
+            let removed = data.remove(provider, id);
+            Ok((removed.is_some(), removed))
+        })
     }
 
     /// Lists all accounts stored under `provider`.
