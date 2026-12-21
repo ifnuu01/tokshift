@@ -7,6 +7,7 @@
 //! Preserves sibling keys such as `mcpOAuth` and arbitrary unknown fields inside
 //! both `.credentials.json` and the `claudeAiOauth` object.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use chrono::DateTime;
@@ -122,16 +123,44 @@ pub struct ClaudeCredentialStore {
     claude_json_path: PathBuf,
 }
 
+/// Resolves Claude Code's `(.credentials.json, .claude.json)` paths.
+///
+/// When `config_dir` (e.g. `CLAUDE_CONFIG_DIR`) is present and non-empty after
+/// trimming whitespace (handling non-UTF-8 values safely), both files resolve
+/// inside `config_dir`. Otherwise falls back to `<home>/.claude/.credentials.json`
+/// and `<home>/.claude.json`.
+pub fn resolve_claude_paths(
+    config_dir: Option<&OsStr>,
+    home: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf), AppError> {
+    if let Some(val) =
+        config_dir.filter(|v| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty()))
+    {
+        let base = PathBuf::from(val);
+        return Ok((base.join(".credentials.json"), base.join(".claude.json")));
+    }
+
+    let home = home.ok_or_else(|| {
+        AppError::NotFound("could not determine home directory for Claude Code".to_owned())
+    })?;
+    let creds_path = home.join(".claude").join(".credentials.json");
+    let mut claude_json_path = home;
+    claude_json_path.push(".claude.json");
+    Ok((creds_path, claude_json_path))
+}
+
 impl ClaudeCredentialStore {
-    /// Constructs a store targeting the platform's default Claude Code locations.
+    /// Constructs a store targeting the platform's default Claude Code locations,
+    /// honoring `CLAUDE_CONFIG_DIR` when set and non-empty.
     pub fn default_paths() -> Result<Self, AppError> {
-        let home = dirs::home_dir().ok_or_else(|| {
-            AppError::NotFound("could not determine home directory for Claude Code".to_owned())
-        })?;
-        let claude_json_path = home.join(".claude.json");
+        let (creds_path, claude_json_path) = resolve_claude_paths(
+            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+            dirs::home_dir(),
+        )?;
 
         #[cfg(target_os = "macos")]
         {
+            drop(creds_path);
             let user = std::env::var("USER").unwrap_or_else(|_| "claude".to_owned());
             Ok(Self {
                 backend: CredentialBackend::Keychain {
@@ -144,7 +173,6 @@ impl ClaudeCredentialStore {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let creds_path = home.join(".claude").join(".credentials.json");
             Ok(Self {
                 backend: CredentialBackend::File { creds_path },
                 claude_json_path,
