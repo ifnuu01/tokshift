@@ -1,6 +1,6 @@
 {
   "name": "tokshift",
-  "version": "3.3.0",
+  "version": "3.3.1",
   "description": "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex",
   "license": "MIT",
   "repository": {
@@ -22,10 +22,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "tokshift-win32-x64": "3.3.0",
-    "tokshift-darwin-arm64": "3.3.0",
-    "tokshift-darwin-x64": "3.3.0",
-    "tokshift-linux-x64-gnu": "3.3.0",
-    "tokshift-linux-arm64-gnu": "3.3.0"
+    "tokshift-win32-x64": "3.3.1",
+    "tokshift-darwin-arm64": "3.3.1",
+    "tokshift-darwin-x64": "3.3.1",
+    "tokshift-linux-x64-gnu": "3.3.1",
+    "tokshift-linux-arm64-gnu": "3.3.1"
   }
 }
