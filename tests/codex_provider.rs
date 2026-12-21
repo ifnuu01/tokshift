@@ -2,16 +2,16 @@
 
 use std::fs;
 
-use agy_switch::core::{
+use aisw::core::{
     AccountId, AccountRecord, AccountSource, CredentialEnvelope, CredentialStore, ProviderKind,
     RefreshError, SessionManager, SwitchOptions, TokenRefresher, VaultStore,
 };
-use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
-use agy_switch::providers::codex::{
+use aisw::infra::crypto::{InMemoryKeyProvider, MasterKey};
+use aisw::providers::codex::{
     CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
     auth_mode_of, envelope_from_api_key, parse_codex_auth_json,
 };
-use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
@@ -450,5 +450,81 @@ fn parse_oauth_prefers_access_token_exp_over_id_token_exp() {
     assert_eq!(
         active.envelope.expiry.map(|dt| dt.timestamp()),
         Some(access_exp)
+    );
+}
+
+#[test]
+fn parse_oauth_reads_nested_openai_profile_email_claim() {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload_json = json!({
+        "https://api.openai.com/profile": {
+            "email": "nested.user@example.com"
+        },
+        "exp": 1_900_000_000_i64
+    });
+    let payload = URL_SAFE_NO_PAD.encode(payload_json.to_string().as_bytes());
+    let id_token = format!("{header}.{payload}.sig");
+
+    let raw = json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": id_token,
+            "access_token": "at-nested",
+            "refresh_token": "rt-nested",
+            "account_id": "acct-fallback-id"
+        }
+    })
+    .to_string();
+
+    let active = parse_codex_auth_json(&raw).expect("parse nested email jwt");
+    assert_eq!(
+        active.account_id.as_ref().map(AccountId::as_str),
+        Some("nested.user@example.com")
+    );
+
+    // Fallback to tokens.account_id when neither top-level nor nested email is present.
+    let no_email_payload = URL_SAFE_NO_PAD.encode(r#"{"exp":1900000000}"#.as_bytes());
+    let no_email_token = format!("{header}.{no_email_payload}.sig");
+    let raw_fallback = json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": no_email_token,
+            "access_token": "at-fallback",
+            "account_id": "acct-fallback-id"
+        }
+    })
+    .to_string();
+    let fallback = parse_codex_auth_json(&raw_fallback).expect("parse fallback account_id");
+    assert_eq!(
+        fallback.account_id.as_ref().map(AccountId::as_str),
+        Some("acct-fallback-id")
+    );
+}
+
+#[test]
+fn explicit_store_mode_distinguishes_omitted_default_from_explicit_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth_path = dir.path().join("auth.json");
+    let config_path = dir.path().join("config.toml");
+    let store = CodexCredentialStore::with_paths(auth_path, config_path.clone());
+
+    assert_eq!(store.resolve_explicit_store_mode().unwrap(), None);
+    assert_eq!(store.resolve_store_mode().unwrap(), CodexStoreMode::File);
+
+    fs::write(&config_path, "model = \"gpt-5-codex\"\n").unwrap();
+    assert_eq!(store.resolve_explicit_store_mode().unwrap(), None);
+    assert_eq!(store.resolve_store_mode().unwrap(), CodexStoreMode::File);
+
+    fs::write(&config_path, "cli_auth_credentials_store = \"file\"\n").unwrap();
+    assert_eq!(
+        store.resolve_explicit_store_mode().unwrap(),
+        Some(CodexStoreMode::File)
+    );
+    assert_eq!(store.resolve_store_mode().unwrap(), CodexStoreMode::File);
+
+    fs::write(&config_path, "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+    assert_eq!(
+        store.resolve_explicit_store_mode().unwrap(),
+        Some(CodexStoreMode::Keyring)
     );
 }

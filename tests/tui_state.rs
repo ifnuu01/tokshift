@@ -2,17 +2,17 @@
 
 use std::time::{Duration, Instant};
 
-use agy_switch::core::scoring::score_report;
-use agy_switch::core::{
+use aisw::core::scoring::score_report;
+use aisw::core::{
     AccountId, AccountSource, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
     ScoringConfig, TokenHealth,
 };
-use agy_switch::tui::App;
-use agy_switch::tui::app::{
+use aisw::tui::App;
+use aisw::tui::app::{
     AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode, TuiOptions,
 };
-use agy_switch::tui::events::map_key_event;
-use agy_switch::tui::ui::render_buffer_snapshot;
+use aisw::tui::events::map_key_event;
+use aisw::tui::ui::render_buffer_snapshot;
 use chrono::{TimeZone, Utc};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -180,7 +180,7 @@ fn empty_vault_shows_honest_actionable_message() {
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
     assert!(text.contains("No accounts in vault yet."));
     assert!(text.contains("Press [s] to sync from IDE"));
-    assert!(text.contains("agy-switch add"));
+    assert!(text.contains("aisw add"));
 }
 
 #[test]
@@ -416,11 +416,7 @@ fn switching_to_needs_reauth_account_shows_actionable_banner() {
     assert_eq!(app.handle_action(Action::Select), None);
     let banner = app.banner.as_ref().expect("banner should be set");
     assert_eq!(banner.severity, BannerSeverity::Error);
-    assert!(
-        banner
-            .message
-            .contains("re-login required: run 'agy-switch add'")
-    );
+    assert!(banner.message.contains("re-login required: run 'aisw add'"));
 
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
     assert!(text.contains("NEEDS RE-AUTH"));

@@ -1,8 +1,10 @@
-# agy-switch
+# aisw
 
 Cross-platform multi-account switcher for **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)**.
 
 Built in **Rust** (`edition = "2024"`, MSRV `1.89`) and distributed via `npm` using prebuilt platform binaries (`optionalDependencies`, zero `postinstall` scripts, zero runtime dependencies).
+
+> **Migrating from `agy-switch`?** `aisw` (`v3.1.0+`) replaces the `agy-switch` npm package name with a clean rename (no alias). On first run, `aisw` automatically migrates an existing `agy-switch` v3.0.0 vault (`%LOCALAPPDATA%\agy-switch\vault.v3.enc`) or legacy v2.1 vault (`~/.gemini/antigravity-cli/accounts.json`) into `aisw/vault.v3.enc` without deleting the source vault. Legacy v2.1 `quota_cache.json` files are read transparently as a fallback.
 
 ---
 
@@ -10,10 +12,10 @@ Built in **Rust** (`edition = "2024"`, MSRV `1.89`) and distributed via `npm` us
 
 ```bash
 # Global install
-npm install -g agy-switch
+npm install -g aisw
 
 # Or run directly with npx
-npx agy-switch --help
+npx aisw --help
 ```
 
 Prebuilt standalone binaries are also published on [GitHub Releases](https://github.com/ifnuu01/agy-switch/releases).
@@ -22,11 +24,11 @@ Prebuilt standalone binaries are also published on [GitHub Releases](https://git
 
 | OS | Architecture | npm Package |
 | :--- | :--- | :--- |
-| Windows | x64 | `agy-switch-win32-x64` |
-| macOS | arm64 (Apple Silicon) | `agy-switch-darwin-arm64` |
-| macOS | x64 (Intel) | `agy-switch-darwin-x64` |
-| Linux (glibc) | x64 | `agy-switch-linux-x64-gnu` |
-| Linux (glibc) | arm64 | `agy-switch-linux-arm64-gnu` |
+| Windows | x64 | `aisw-win32-x64` |
+| macOS | arm64 (Apple Silicon) | `aisw-darwin-arm64` |
+| macOS | x64 (Intel) | `aisw-darwin-x64` |
+| Linux (glibc) | x64 | `aisw-linux-x64-gnu` |
+| Linux (glibc) | arm64 | `aisw-linux-arm64-gnu` |
 
 If you install with `--no-optional` or `--omit=optional`, the native binary will not be downloaded. Reinstall without those flags.
 
@@ -36,7 +38,7 @@ If you install with `--no-optional` or `--omit=optional`, the native binary will
 
 ### Dynamic Quota (Zero Hardcoded Models)
 
-`agy-switch` parses, caches, scores, and displays whatever `groups[] -> buckets[]` payload the provider returns live (preferring native `agy usage --json` with fallback to `agy -p "/quota" --output-format json`). When upstream providers add, rename, or remove models, scoring weights rebalance automatically without needing a binary update.
+`aisw` parses, caches, scores, and displays whatever `groups[] -> buckets[]` payload the provider returns live (preferring native `agy usage --json` with fallback to `agy -p "/quota" --output-format json`). When upstream providers add, rename, or remove models, scoring weights rebalance automatically without needing a binary update.
 
 - Real `0.0%` readings are preserved as exhausted (never treated as missing).
 - Optional overrides live in `config.toml` under `[guard]` and `[scoring.group_weights]`.
@@ -57,7 +59,7 @@ Credentials are encrypted at rest with **AES-256-GCM** (with AAD binding) using 
 Keep your terminal workflow moving without manually typing `/exit` and `agy -c`:
 
 1. **Shared `agy server` Auto-Reload:** When `agy server` is running, switching accounts automatically runs `agy server restart --wait` (`--force` with global `--force`, or skip via `--no-reload-server`) so conversations stay alive while credentials reload.
-2. **Seamless Auto-Resume (`--resume`):** Pass `--resume` (optionally `--conversation <ID>`) to `switch`, `best`, or `next` to launch the provider's native resume command in-place (`agy -c`, `claude --continue`, `codex resume --last`). Use `agy-switch run -- <args...>` to run the active provider CLI with scrubbed environment variables.
+2. **Seamless Auto-Resume (`--resume`):** Pass `--resume` (optionally `--conversation <ID>`) to `switch`, `best`, or `next` to launch the provider's native resume command in-place (`agy -c`, `claude --continue`, `codex resume --last`). Use `aisw run -- <args...>` to run the active provider CLI with scrubbed environment variables.
 3. **Opt-In Orca Pane Reload (`--reload-orca` / TUI `l`):** Send `/exit` and the resume command to an interactive Orca terminal pane (optionally targeting `--orca-terminal <HANDLE>`). Caller panes and worker/orchestrator agent panes are strictly excluded.
 
 ---
@@ -66,7 +68,7 @@ Keep your terminal workflow moving without manually typing `/exit` and `agy -c`:
 
 ### Interactive TUI
 
-Run `agy-switch` with no subcommand to open the Ratatui interface:
+Run `aisw` with no subcommand to open the Ratatui interface:
 
 | Key | Action |
 | :--- | :--- |
@@ -87,20 +89,20 @@ Run `agy-switch` with no subcommand to open the Ratatui interface:
 
 | Command | Description |
 | :--- | :--- |
-| `agy-switch switch <index \| email> [flags]` | Switch active account (alias: `to`; supports `--source cli\|ide`, `--resume`, `--conversation <ID>`, `--no-reload-server`, `--reload-orca`, `--orca-terminal <HANDLE>`) |
-| `agy-switch best [flags]` | Switch to highest-scoring healthy account (supports live-switch flags) |
-| `agy-switch next [flags]` | Rotate to the next healthy account in vault order (supports live-switch flags) |
-| `agy-switch run [-- <args...>]` | Launch the active provider CLI with scrubbed environment variables |
-| `agy-switch status` | Show accounts, active status, token health, and cached quotas (aliases: `list`, `ls`) |
-| `agy-switch usage [target] [--all]` | Fetch dynamic quota usage (alias: `quota`) |
-| `agy-switch add [--token-stdin \| --token <rt>] [--browser default\|none]` | Add/import or re-authenticate an account (`--token-stdin` recommended over `--token` argv) |
-| `agy-switch sync` | Non-destructively sync accounts from Antigravity IDE (`state.vscdb`) |
-| `agy-switch remove <index \| email>` | Remove an account from the vault (aliases: `rm`, `del`, `delete`) |
-| `agy-switch guard [--threshold <pct>] [--dry-run]` | Evaluate active quota and fail over if below threshold |
-| `agy-switch watch [--interval 5m] [--threshold <pct>] [--dry-run] [--once]` | Run periodic background quota guard checks |
-| `agy-switch vault check` | Verify encrypted vault decryption and backup integrity |
-| `agy-switch config show \| path` | Show effective configuration or resolved file paths |
-| `agy-switch update [--check]` | Check for newer releases via npm or GitHub Releases (24h passive hint; disable with `AGY_SWITCH_NO_UPDATE_CHECK=1`) |
+| `aisw switch <index \| email> [flags]` | Switch active account (alias: `to`; supports `--source cli\|ide`, `--resume`, `--conversation <ID>`, `--no-reload-server`, `--reload-orca`, `--orca-terminal <HANDLE>`) |
+| `aisw best [flags]` | Switch to highest-scoring healthy account (supports live-switch flags) |
+| `aisw next [flags]` | Rotate to the next healthy account in vault order (supports live-switch flags) |
+| `aisw run [-- <args...>]` | Launch the active provider CLI with scrubbed environment variables |
+| `aisw status` | Show accounts, active status, token health, and cached quotas (aliases: `list`, `ls`) |
+| `aisw usage [target] [--all]` | Fetch dynamic quota usage (alias: `quota`) |
+| `aisw add [--token-stdin \| --token <rt>] [--browser default\|none]` | Add/import or re-authenticate an account (`--token-stdin` recommended over `--token` argv) |
+| `aisw sync` | Non-destructively sync accounts from Antigravity IDE (`state.vscdb`) |
+| `aisw remove <index \| email>` | Remove an account from the vault (aliases: `rm`, `del`, `delete`) |
+| `aisw guard [--threshold <pct>] [--dry-run]` | Evaluate active quota and fail over if below threshold |
+| `aisw watch [--interval 5m] [--threshold <pct>] [--dry-run] [--once]` | Run periodic background quota guard checks |
+| `aisw vault check` | Verify encrypted vault decryption and backup integrity |
+| `aisw config show \| path` | Show effective configuration or resolved file paths |
+| `aisw update [--check]` | Check for newer releases via npm or GitHub Releases (24h passive hint; disable with `AISW_NO_UPDATE_CHECK=1`) |
 
 Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|text`, `--silent`, `--verbose`, `--force`, `--ascii`, `--no-color`.
 
@@ -110,9 +112,9 @@ Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|te
 
 | Provider | Status | Notes |
 | :--- | :--- | :--- |
-| `agy` (Antigravity) | **v3.0.0** | Windows/macOS/Linux OS keychain (UTF-8), nested JSON schema, dynamic `usage --json`, OAuth PKCE, IDE SQLite sync, `agy server` reload |
-| `claude` (Claude Code) | **v3.0.0** | Capture-Before-Switch for rotating OAuth tokens, lossless `oauthAccount` merge with sidecar file locking, native session enrollment |
-| `codex` (OpenAI Codex) | **v3.0.0** | ChatGPT OAuth and multi-profile API key switching with unique IDs and isolated namespaces |
+| `agy` (Antigravity) | **v3.1.0** | Windows/macOS/Linux OS keychain (UTF-8), nested JSON schema, dynamic `usage --json`, OAuth PKCE, IDE SQLite sync, `agy server` reload |
+| `claude` (Claude Code) | **v3.1.0** | Capture-Before-Switch for rotating OAuth tokens, lossless `oauthAccount` merge with sidecar file locking, native session enrollment |
+| `codex` (OpenAI Codex) | **v3.1.0** | ChatGPT OAuth and multi-profile API key switching with unique IDs and isolated namespaces |
 
 ---
 
@@ -150,8 +152,8 @@ node --test agy-ide-switch/test/*.test.js
 To stage a locally built binary for smoke testing without committing it:
 
 ```bash
-node scripts/package-npm.mjs --stage x86_64-pc-windows-msvc --bin target/release/agy-switch.exe
-node npm/agy-switch/bin/cli.js --version
+node scripts/package-npm.mjs --stage x86_64-pc-windows-msvc --bin target/release/aisw.exe
+node npm/aisw/bin/cli.js --version
 ```
 
 ---

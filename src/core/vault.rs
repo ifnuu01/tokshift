@@ -486,12 +486,17 @@ fn migrate_legacy_v1_json(value: &Value) -> Result<VaultData, AppError> {
 
     for acc in legacy.accounts {
         let id = AccountId::parse(&acc.email)?;
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "auth_method".to_owned(),
+            Value::String("consumer".to_owned()),
+        );
         let envelope = CredentialEnvelope {
             access_token: non_empty_secret(acc.access_token),
             refresh_token: non_empty_secret(acc.refresh_token),
             id_token: non_empty_secret(acc.id_token),
             expiry: acc.expiry,
-            extra: serde_json::Map::new(),
+            extra,
         };
         data.upsert(AccountRecord {
             id,

@@ -10,16 +10,17 @@ use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
-use agy_switch::core::vault::{AccountRecord, AccountSource, VaultStore};
-use agy_switch::core::{
+use aisw::core::vault::{AccountRecord, AccountSource, VaultStore};
+use aisw::core::{
     AccountId, AppError, CredentialEnvelope, CredentialStore, ProviderKind, RefreshError,
     SessionManager, SwitchOptions,
 };
-use agy_switch::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
-use agy_switch::providers::claude::{
-    CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider, NoopClaudeRefresher,
+use aisw::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
+use aisw::providers::claude::{
+    CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider,
+    NoopClaudeRefresher,
 };
-use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
 struct TestEnv {
     _dir: tempfile::TempDir,
@@ -513,17 +514,17 @@ fn store_and_refresher_reject_other_providers() {
 
     let refresher = NoopClaudeRefresher;
     assert!(matches!(
-        agy_switch::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
+        aisw::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
         Err(RefreshError::Unsupported(_))
     ));
     assert!(matches!(
-        agy_switch::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
+        aisw::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
         Err(RefreshError::Unsupported(_))
     ));
 }
 
 #[test]
-fn write_active_merges_oauth_account_fields_and_preserves_metadata() {
+fn write_active_merges_oauth_account_without_leaking_previous_identity_fields() {
     let env = TestEnv::new();
     let now = Utc::now();
     let initial_claude_json = json!({
@@ -532,6 +533,7 @@ fn write_active_merges_oauth_account_fields_and_preserves_metadata() {
             "accountUuid": "uuid-123",
             "organizationUuid": "org-456",
             "organizationRole": "admin",
+            "workspaceRole": "owner",
             "customMeta": { "plan": "max" }
         },
         "projects": { "/repo": { "allowedTools": ["Read"] } }
@@ -552,9 +554,10 @@ fn write_active_merges_oauth_account_fields_and_preserves_metadata() {
 
     let cj = TestEnv::read_json(&env.claude_json_path);
     assert_eq!(cj["oauthAccount"]["emailAddress"], json!("bob@example.com"));
-    assert_eq!(cj["oauthAccount"]["accountUuid"], json!("uuid-123"));
-    assert_eq!(cj["oauthAccount"]["organizationUuid"], json!("org-456"));
-    assert_eq!(cj["oauthAccount"]["organizationRole"], json!("admin"));
+    assert!(cj["oauthAccount"].get("accountUuid").is_none());
+    assert!(cj["oauthAccount"].get("organizationUuid").is_none());
+    assert!(cj["oauthAccount"].get("organizationRole").is_none());
+    assert!(cj["oauthAccount"].get("workspaceRole").is_none());
     assert_eq!(cj["oauthAccount"]["customMeta"], json!({ "plan": "max" }));
     assert_eq!(cj["projects"], initial_claude_json["projects"]);
 
@@ -572,6 +575,135 @@ fn write_active_merges_oauth_account_fields_and_preserves_metadata() {
         json!({ "emailAddress": "bob@example.com" })
     );
     assert_eq!(replaced["keep"], json!(true));
+}
+
+#[test]
+fn switch_a_b_a_restores_full_oauth_account_without_leaking_meta_key() {
+    let env = TestEnv::new();
+    let now = Utc::now();
+    let future = now + Duration::hours(2);
+
+    let oauth_account_a = json!({
+        "emailAddress": "alice@example.com",
+        "accountUuid": "uuid-A",
+        "organizationUuid": "org-A",
+        "organizationRole": "admin",
+        "workspaceRole": "owner",
+        "displayName": "Alice"
+    });
+    let oauth_account_b = json!({
+        "emailAddress": "bob@example.com",
+        "accountUuid": "uuid-B",
+        "organizationUuid": "org-B",
+        "organizationRole": "member",
+        "displayName": "Bob"
+    });
+    let projects = json!({ "/repo": { "allowedTools": ["Read"] } });
+    let mcp_servers = json!({ "custom": { "command": "node" } });
+
+    TestEnv::write_json(
+        &env.creds_path,
+        &json!({
+            "mcpOAuth": { "linear": { "enabled": true } },
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat-a",
+                "refreshToken": "sk-ant-ort-a",
+                "expiresAt": future.timestamp_millis()
+            }
+        }),
+    );
+    TestEnv::write_json(
+        &env.claude_json_path,
+        &json!({
+            "oauthAccount": oauth_account_a,
+            "projects": projects,
+            "mcpServers": mcp_servers
+        }),
+    );
+
+    let store = env.store();
+    let active_a = store
+        .read_active(ProviderKind::Claude)
+        .expect("read a")
+        .expect("some a");
+    assert_eq!(
+        active_a.envelope.extra.get(CLAUDE_OAUTH_ACCOUNT_META_KEY),
+        Some(&oauth_account_a)
+    );
+
+    let alice_id = AccountId::parse("alice@example.com").expect("alice");
+    let bob_id = AccountId::parse("bob@example.com").expect("bob");
+
+    env.vault
+        .upsert(AccountRecord {
+            id: alice_id.clone(),
+            provider: ProviderKind::Claude,
+            display_name: Some("Alice".to_owned()),
+            source: AccountSource::Cli,
+            envelope: active_a.envelope,
+            last_updated: now,
+        })
+        .expect("upsert a");
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Claude,
+            "bob@example.com",
+            "sk-ant-oat-b",
+            "sk-ant-ort-b",
+            future,
+            extra_with(&[(CLAUDE_OAUTH_ACCOUNT_META_KEY, oauth_account_b.clone())]),
+        ))
+        .expect("upsert b");
+
+    let refresher = NoopClaudeRefresher;
+    let manager = SessionManager::new(&env.vault, &store, &refresher, env.event_path.clone());
+    let check_switch = |target: &AccountId, expected_account: &Value| {
+        manager
+            .switch_to(ProviderKind::Claude, target, now, SwitchOptions::default())
+            .expect("switch");
+        let cj = TestEnv::read_json(&env.claude_json_path);
+        assert_eq!(&cj["oauthAccount"], expected_account);
+        assert_eq!(cj["projects"], projects);
+        assert_eq!(cj["mcpServers"], mcp_servers);
+        let creds = TestEnv::read_json(&env.creds_path);
+        assert!(
+            creds[CLAUDE_OAUTH_KEY]
+                .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
+                .is_none()
+        );
+    };
+
+    check_switch(&bob_id, &oauth_account_b);
+    check_switch(&alice_id, &oauth_account_a);
+}
+
+#[test]
+fn read_active_falls_back_to_claude_account_uuid_when_claude_json_missing() {
+    let env = TestEnv::new();
+    let future = Utc::now() + Duration::hours(1);
+
+    TestEnv::write_json(
+        &env.creds_path,
+        &json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat-uuid",
+                "refreshToken": "sk-ant-ort-uuid",
+                "expiresAt": future.timestamp_millis(),
+                "accountUuid": "123e4567-e89b-12d3-a456-426614174000"
+            }
+        }),
+    );
+    assert!(!env.claude_json_path.exists());
+
+    let active = env
+        .store()
+        .read_active(ProviderKind::Claude)
+        .expect("read active")
+        .expect("some active");
+    assert_eq!(
+        active.account_id.as_ref().map(AccountId::as_str),
+        Some("claude-123e4567-e89b-12d3-a456-426614174000")
+    );
 }
 
 #[test]
@@ -635,6 +767,6 @@ fn concurrent_claude_writes_preserve_mcp_oauth_with_file_lock() {
         json!({ "linear": { "enabled": true } })
     );
     let final_cj = TestEnv::read_json(&env.claude_json_path);
-    assert_eq!(final_cj["oauthAccount"]["accountUuid"], json!("keep-uuid"));
+    assert!(final_cj["oauthAccount"].get("accountUuid").is_none());
     assert_eq!(final_cj["projects"], json!({ "/app": { "ok": true } }));
 }

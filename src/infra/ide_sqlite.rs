@@ -259,7 +259,7 @@ pub fn decrypt_ide_master_key(
     _local_state_path: &Path,
 ) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>, AppError> {
     Err(AppError::Unsupported(
-        "automated Antigravity IDE keystore decryption is currently only supported on Windows; add accounts with `agy-switch add`".to_owned(),
+        "automated Antigravity IDE keystore decryption is currently only supported on Windows; add accounts with `aisw add`".to_owned(),
     ))
 }
 

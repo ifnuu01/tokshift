@@ -1,7 +1,7 @@
 {
-  "name": "agy-switch-linux-x64-gnu",
-  "version": "3.0.0",
-  "description": "Prebuilt Linux x64 (glibc) binary for agy-switch",
+  "name": "aisw-linux-x64-gnu",
+  "version": "3.1.0",
+  "description": "Prebuilt Linux x64 (glibc) binary for aisw",
   "license": "MIT",
   "os": [
     "linux"

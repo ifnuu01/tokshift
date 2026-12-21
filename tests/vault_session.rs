@@ -5,13 +5,13 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use agy_switch::core::session::SwitchSource;
-use agy_switch::core::{
+use aisw::core::session::SwitchSource;
+use aisw::core::{
     AccountId, AccountRecord, AccountSource, ActiveCredential, AppError, CredentialEnvelope,
     CredentialStore, ProviderKind, RefreshError, SessionManager, SwitchEvent, SwitchOptions,
     TokenHealth, TokenRefresher, VaultIntegrity, VaultStore,
 };
-use agy_switch::infra::crypto::{self, InMemoryKeyProvider, MasterKey};
+use aisw::infra::crypto::{self, InMemoryKeyProvider, MasterKey};
 use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
@@ -596,6 +596,10 @@ fn v1_plaintext_migration_writes_encrypted_backup_and_converts_to_v3() {
     assert_eq!(
         secret_str(agy_accounts[0].envelope.refresh_token.as_ref()),
         Some("rt_legacy")
+    );
+    assert_eq!(
+        agy_accounts[0].envelope.extra.get("auth_method"),
+        Some(&json!("consumer"))
     );
 
     // Primary file on disk is now encrypted v3 JSON.

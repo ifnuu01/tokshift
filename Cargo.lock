@@ -38,8 +38,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-switch"
-version = "3.0.0"
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "aisw"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -71,15 +80,6 @@ dependencies = [
  "url",
  "windows-sys 0.59.0",
  "zeroize",
-]
-
-[[package]]
-name = "aho-corasick"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
-dependencies = [
- "memchr",
 ]
 
 [[package]]

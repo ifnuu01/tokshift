@@ -742,7 +742,7 @@ fn handle_watch_tick<N: Notifier>(notifier: &N, outcome: Result<GuardDecision, A
         Ok(GuardDecision::Switch { target, reason, .. }) => {
             tracing::info!(target = %target, reason = %reason, "guard switched active account");
             if let Err(err) = notifier.notify(
-                "agy-switch: account switched",
+                "aisw: account switched",
                 &format!("Switched to {target}: {reason}"),
             ) {
                 tracing::warn!(error = %err, "failed to emit switch notification");
@@ -757,7 +757,7 @@ fn handle_watch_tick<N: Notifier>(notifier: &N, outcome: Result<GuardDecision, A
                 None => "All accounts exhausted.".to_owned(),
             };
             tracing::warn!("{body}");
-            if let Err(err) = notifier.notify("agy-switch: quota exhausted", &body) {
+            if let Err(err) = notifier.notify("aisw: quota exhausted", &body) {
                 tracing::warn!(error = %err, "failed to emit exhausted notification");
             }
         }

@@ -4,12 +4,12 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use agy_switch::core::update::{
+use aisw::core::update::{
     DEFAULT_GITHUB_RELEASES_PAGE, InstallMethod, NPM_UPGRADE_COMMAND, SemVer,
     UPDATE_CACHE_TTL_SECS, UpdateCache, UpdateCheckResult, UpdateEndpoints, UpdateSource,
     check_for_update, detect_install_method, is_update_check_disabled, upgrade_hint,
 };
-use agy_switch::infra::http::HttpClient;
+use aisw::infra::http::HttpClient;
 use assert_cmd::Command;
 use chrono::{Duration as ChronoDuration, Utc};
 use predicates::str::contains;
@@ -48,16 +48,13 @@ fn fast_http_client() -> HttpClient {
 }
 
 fn cli_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("agy-switch").unwrap();
-    cmd.env("AGY_SWITCH_VAULT_PATH", dir.join("vault.v3.enc"))
-        .env("AGY_SWITCH_CONFIG_PATH", dir.join("config.toml"))
-        .env("AGY_SWITCH_CACHE_PATH", dir.join("quota_cache.json"))
-        .env("AGY_SWITCH_EVENT_PATH", dir.join("active_switch.json"))
-        .env(
-            "AGY_SWITCH_UPDATE_CACHE_PATH",
-            dir.join("update_check.json"),
-        )
-        .env("AGY_SWITCH_KEY_HEX", TEST_KEY_HEX);
+    let mut cmd = Command::cargo_bin("aisw").unwrap();
+    cmd.env("AISW_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("AISW_CONFIG_PATH", dir.join("config.toml"))
+        .env("AISW_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("AISW_EVENT_PATH", dir.join("active_switch.json"))
+        .env("AISW_UPDATE_CACHE_PATH", dir.join("update_check.json"))
+        .env("AISW_KEY_HEX", TEST_KEY_HEX);
     cmd
 }
 
@@ -96,24 +93,20 @@ fn install_method_detection_and_hints() {
     assert_eq!(detect_install_method(None, Some("npm")), InstallMethod::Npm);
     assert_eq!(
         detect_install_method(
-            Some(Path::new(
-                "/usr/local/lib/node_modules/agy-switch/bin/agy-switch"
-            )),
+            Some(Path::new("/usr/local/lib/node_modules/aisw/bin/aisw")),
             None
         ),
         InstallMethod::Npm
     );
     assert_eq!(
         detect_install_method(
-            Some(Path::new(
-                "/usr/local/lib/node_modules/agy-switch/bin/agy-switch"
-            )),
+            Some(Path::new("/usr/local/lib/node_modules/aisw/bin/aisw")),
             Some("standalone")
         ),
         InstallMethod::Standalone
     );
     assert_eq!(
-        detect_install_method(Some(Path::new("/usr/local/bin/agy-switch")), None),
+        detect_install_method(Some(Path::new("/usr/local/bin/aisw")), None),
         InstallMethod::Standalone
     );
 
@@ -267,9 +260,9 @@ async fn cli_update_check_json_writes_cache_and_matches_contract() {
     let dir_path = dir.path().to_path_buf();
     let output = tokio::task::spawn_blocking(move || {
         cli_cmd(&dir_path)
-            .env("AGY_SWITCH_UPDATE_NPM_URL", npm_url)
-            .env("AGY_SWITCH_UPDATE_GITHUB_URL", github_url)
-            .env("AGY_SWITCH_INSTALL_METHOD", "npm")
+            .env("AISW_UPDATE_NPM_URL", npm_url)
+            .env("AISW_UPDATE_GITHUB_URL", github_url)
+            .env("AISW_INSTALL_METHOD", "npm")
             .args(["update", "--check", "--json"])
             .assert()
             .success()
@@ -358,9 +351,9 @@ fn passive_hint_respects_silent_json_and_env_disable() {
             .contains("hint:")
     );
 
-    // AGY_SWITCH_NO_UPDATE_CHECK=1 suppresses hint completely.
+    // AISW_NO_UPDATE_CHECK=1 suppresses hint completely.
     let env_out = cli_cmd(dir.path())
-        .env("AGY_SWITCH_NO_UPDATE_CHECK", "1")
+        .env("AISW_NO_UPDATE_CHECK", "1")
         .args(["config", "path"])
         .assert()
         .success()

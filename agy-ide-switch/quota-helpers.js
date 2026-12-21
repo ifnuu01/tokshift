@@ -302,7 +302,7 @@ function formatQuickPickItem(acc, isActive, quota) {
 }
 
 /**
- * Locate the agy-switch binary
+ * Locate the aisw binary
  * @param {string} [baseDir]
  * @returns {string}
  */
@@ -310,20 +310,20 @@ function getBinaryPath(baseDir) {
   const dir = baseDir || __dirname;
 
   // 1. Prefer binary built in workspace root if present
-  const wsPath = path.join(dir, '..', 'agy-switch.exe');
+  const wsPath = path.join(dir, '..', 'aisw.exe');
   if (fs.existsSync(wsPath)) {
     return wsPath;
   }
 
   // 2. Check standard installation path in %LOCALAPPDATA%\agy\bin
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const standardPath = path.join(localAppData, 'agy', 'bin', 'agy-switch.exe');
+  const standardPath = path.join(localAppData, 'agy', 'bin', 'aisw.exe');
   if (fs.existsSync(standardPath)) {
     return standardPath;
   }
 
   // 3. Fallback to PATH lookup
-  return 'agy-switch';
+  return 'aisw';
 }
 
 module.exports = {

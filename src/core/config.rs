@@ -11,7 +11,7 @@ const DEFAULT_DAILY_WEIGHT: f64 = 2.0;
 const DEFAULT_WEEKLY_WEIGHT: f64 = 1.5;
 const DEFAULT_CUSTOM_WEIGHT: f64 = 1.0;
 
-/// Validated application configuration (`~/.config/agy-switch/config.toml`).
+/// Validated application configuration (`~/.config/aisw/config.toml`).
 ///
 /// All sections use `#[serde(default)]` so older or partial config files keep
 /// loading safely with sensible defaults.

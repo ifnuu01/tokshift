@@ -106,7 +106,7 @@ require.cache['vscode'] = {
 const ext = require('../extension');
 const pkg = require('../package.json');
 
-// Hermetic agy-switch: tests must never run the real binary, which would switch the developer's
+// Hermetic aisw: tests must never run the real binary, which would switch the developer's
 // real account (it previously did, via handleResyncSession)
 let fakeRuns = [];
 function fakeRunAgySwitch(args) {
@@ -414,7 +414,7 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
 
 });
 
-describe('IDE profile sync with agy-switch active account', () => {
+describe('IDE profile sync with aisw active account', () => {
 
   beforeEach(() => {
     registeredCommands = {};
