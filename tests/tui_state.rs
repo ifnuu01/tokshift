@@ -963,3 +963,74 @@ fn countdown_is_not_clipped_on_standard_widths_and_tiny_is_safe() {
         let _ = render_buffer_snapshot(&mut app, width, height);
     }
 }
+
+fn render_header_row(provider: ProviderKind, email: &str, pids: Vec<u32>, width: u16) -> String {
+    let accounts = vec![make_account(
+        email,
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        vec![],
+        false,
+    )];
+    let options = TuiOptions {
+        active_provider: provider,
+        ..TuiOptions::default()
+    };
+    let mut app = App::new(accounts, options, ScoringConfig::default(), fixed_now());
+    app.running_agy_pids = pids;
+    let text = buffer_to_text(&render_buffer_snapshot(&mut app, width, 24));
+    text.lines().next().unwrap_or("").to_owned()
+}
+
+#[test]
+fn header_truncates_long_active_email_to_keep_running_badge_visible() {
+    let long_email = "very.long.developer.account.name@enterprise-organization.example.com";
+    for provider in [ProviderKind::Agy, ProviderKind::Claude, ProviderKind::Codex] {
+        for width in [90_u16, 100] {
+            let header_row = render_header_row(provider, long_email, vec![101, 202], width);
+            let expected_badge = format!("{provider} running (2)");
+            assert!(
+                header_row.contains(&expected_badge),
+                "missing '{expected_badge}' at width {width}: {header_row:?}"
+            );
+            assert!(
+                header_row.contains("active: "),
+                "missing 'active: ' at width {width}: {header_row:?}"
+            );
+            assert!(
+                header_row.contains('~'),
+                "expected truncated email marker '~' at width {width}: {header_row:?}"
+            );
+            for tab in ["[agy]", "[claude]", "[codex]"] {
+                assert!(
+                    header_row.contains(tab),
+                    "missing tab {tab} at width {width}: {header_row:?}"
+                );
+            }
+        }
+
+        // Short email at 90 cols fits untruncated alongside the badge.
+        let short_header = render_header_row(provider, "a@b.co", vec![101], 90);
+        assert!(
+            short_header.contains("a@b.co"),
+            "short email should fit untruncated: {short_header:?}"
+        );
+        assert!(
+            !short_header.contains('~'),
+            "short email must not be truncated: {short_header:?}"
+        );
+        assert!(
+            short_header.contains(&format!("{provider} running (1)")),
+            "missing badge with short email: {short_header:?}"
+        );
+
+        // Narrow 70-col terminal omits active tag when needed while keeping badge visible.
+        let narrow_header = render_header_row(provider, long_email, vec![101], 70);
+        assert!(
+            narrow_header.contains(&format!("{provider} running (1)")),
+            "missing badge at width 70: {narrow_header:?}"
+        );
+    }
+}

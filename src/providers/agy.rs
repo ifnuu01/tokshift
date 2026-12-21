@@ -1022,8 +1022,10 @@ pub fn classify_refresh_error(status: u16, body: &str) -> RefreshError {
 
     let is_permanent_auth = code == "invalid_grant"
         || code == "invalid_client"
+        || code == "unauthorized_client"
         || body_lower.contains("invalid_grant")
         || body_lower.contains("invalid_client")
+        || body_lower.contains("unauthorized_client")
         || body_lower.contains("revoked");
 
     if (status == 400 || status == 401 || status == 403) && is_permanent_auth {
@@ -1866,6 +1868,33 @@ mod tests {
                 .unified
                 .is_some()
         );
+    }
+
+    #[test]
+    fn classify_refresh_error_treats_400_unauthorized_client_as_needs_reauth() {
+        let err = classify_refresh_error(400, r#"{"error":"unauthorized_client"}"#);
+        assert!(
+            matches!(err, RefreshError::NeedsReauth { ref reason } if reason.contains("400") && reason.contains("unauthorized_client")),
+            "expected NeedsReauth for 400 unauthorized_client, got {err:?}"
+        );
+
+        let err_with_desc = classify_refresh_error(
+            400,
+            r#"{"error":"unauthorized_client","error_description":"Unauthorized"}"#,
+        );
+        assert!(
+            matches!(err_with_desc, RefreshError::NeedsReauth { .. }),
+            "expected NeedsReauth with error_description, got {err_with_desc:?}"
+        );
+
+        assert!(matches!(
+            classify_refresh_error(500, r#"{"error":"unauthorized_client"}"#),
+            RefreshError::Transient { .. }
+        ));
+        assert!(matches!(
+            classify_refresh_error(400, r#"{"error":"temporarily_unavailable"}"#),
+            RefreshError::Transient { .. }
+        ));
     }
 
     #[test]
