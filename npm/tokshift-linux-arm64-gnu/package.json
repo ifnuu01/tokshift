@@ -1,6 +1,6 @@
 {
   "name": "tokshift-linux-arm64-gnu",
-  "version": "3.2.2",
+  "version": "3.3.0",
   "description": "Prebuilt Linux arm64 (glibc) binary for tokshift",
   "license": "MIT",
   "os": [
