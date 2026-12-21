@@ -19,6 +19,7 @@ use crate::core::model::secret_serde;
 use crate::core::{
     AccountId, AccountRecord, AccountSource, AppError, CredentialEnvelope, ProviderKind, VaultData,
 };
+#[cfg(windows)]
 use crate::infra::fs as infra_fs;
 
 const IDE_FOLDER_CANDIDATES: [&str; 2] = ["Antigravity IDE", "Antigravity"];
@@ -28,6 +29,7 @@ const TAG_LEN: usize = 16;
 const V10_PREFIX_LEN: usize = 3;
 const MASTER_KEY_LEN: usize = 32;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
 const MAX_LOCAL_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Paths to the local Antigravity IDE SQLite database and Chromium `Local State`.
