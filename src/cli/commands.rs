@@ -203,6 +203,112 @@ pub(super) fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
     }
 }
 
+fn derive_display_name(provider: ProviderKind, envelope: &CredentialEnvelope) -> Option<String> {
+    if provider == ProviderKind::Claude
+        && let Some(oauth_account) = envelope
+            .extra
+            .get(crate::providers::claude::CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            .and_then(serde_json::Value::as_object)
+    {
+        for key in ["displayName", "fullName"] {
+            if let Some(name) = oauth_account
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn auto_capture_with_store<K, C>(
+    provider: ProviderKind,
+    store: &C,
+    vault: &VaultStore<K>,
+    isolated: bool,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<AccountId>, AppError>
+where
+    K: crate::infra::crypto::KeyProvider,
+    C: CredentialStore,
+{
+    if isolated {
+        return Ok(None);
+    }
+    let Some(active) = store.read_active(provider)? else {
+        return Ok(None);
+    };
+    let Some(id) = active.account_id else {
+        return Ok(None);
+    };
+    let existing = if vault.path().exists() {
+        vault.list(provider)?
+    } else {
+        Vec::new()
+    };
+    if existing.iter().any(|acc| acc.id == id) {
+        return Ok(None);
+    }
+    let display_name = derive_display_name(provider, &active.envelope);
+    let id_for_insert = id.clone();
+    let inserted = vault.mutate(|data| {
+        if data.find(provider, &id_for_insert).is_some() {
+            return Ok(false);
+        }
+        data.upsert(AccountRecord {
+            id: id_for_insert.clone(),
+            provider,
+            display_name,
+            source: AccountSource::Cli,
+            envelope: active.envelope,
+            last_updated: now,
+        });
+        Ok(true)
+    })?;
+    Ok(inserted.then_some(id))
+}
+
+/// Imports the currently logged-in native CLI account into `vault` if it is not yet enrolled.
+///
+/// Strictly no-ops in isolated mode (`AISW_KEY_HEX` set) and swallows transient credential
+/// read errors at `debug` level so `status` and TUI startup never fail.
+pub(super) fn auto_capture_active_if_missing(
+    provider: ProviderKind,
+    _paths: &RuntimePaths,
+    vault: &VaultStore<RuntimeKeyProvider>,
+) {
+    if is_isolated_mode() {
+        return;
+    }
+    let now = Utc::now();
+    let result = match provider {
+        ProviderKind::Agy => {
+            let store = AgyKeyringStore::default();
+            auto_capture_with_store(provider, &store, vault, false, now)
+        }
+        ProviderKind::Claude => match ClaudeCredentialStore::default_paths() {
+            Ok(store) => auto_capture_with_store(provider, &store, vault, false, now),
+            Err(err) => {
+                tracing::debug!(provider = %provider, error = %err, "auto-capture skipped: claude store init failed");
+                return;
+            }
+        },
+        ProviderKind::Codex => match CodexCredentialStore::default_paths() {
+            Ok(store) => auto_capture_with_store(provider, &store, vault, false, now),
+            Err(err) => {
+                tracing::debug!(provider = %provider, error = %err, "auto-capture skipped: codex store init failed");
+                return;
+            }
+        },
+    };
+    if let Err(err) = result {
+        tracing::debug!(provider = %provider, error = %err, "auto-capture of active session skipped");
+    }
+}
+
 fn load_accounts_or_empty(
     vault: &VaultStore<RuntimeKeyProvider>,
     provider: ProviderKind,
@@ -356,6 +462,7 @@ fn cmd_run(provider: ProviderKind, args: &[String]) -> Result<ExitCode> {
 fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
     let config = load_config_or_default(paths)?;
     let vault = open_vault(paths)?;
+    auto_capture_active_if_missing(provider, paths, &vault);
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let cache = open_cache(paths, &config);
     let cache_snapshot = cache.snapshot();
@@ -1615,5 +1722,151 @@ mod tests {
                 .expect("find")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn auto_capture_with_store_imports_missing_account_and_derives_display_name() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+        let future_ms = (now + Duration::hours(2)).timestamp_millis();
+
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-auto",
+                    "refreshToken": "sk-ant-auto-rt",
+                    "expiresAt": future_ms
+                }
+            })
+            .to_string(),
+        )
+        .expect("write creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": {
+                    "emailAddress": "auto@example.com",
+                    "displayName": "Auto User"
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let captured = auto_capture_with_store(ProviderKind::Claude, &store, &vault, false, now)
+            .expect("auto-capture")
+            .expect("should capture");
+        assert_eq!(captured.as_str(), "auto@example.com");
+
+        let records = vault.list(ProviderKind::Claude).expect("list");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source, AccountSource::Cli);
+        assert_eq!(records[0].display_name.as_deref(), Some("Auto User"));
+    }
+
+    #[test]
+    fn auto_capture_with_store_does_not_duplicate_existing_account() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+
+        vault
+            .upsert(make_record(
+                ProviderKind::Claude,
+                "existing@example.com",
+                Some("existing-at"),
+                Some("existing-rt"),
+                Some(now + Duration::hours(1)),
+            ))
+            .expect("upsert existing");
+
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-new",
+                    "refreshToken": "sk-ant-new-rt",
+                    "expiresAt": (now + Duration::hours(2)).timestamp_millis()
+                }
+            })
+            .to_string(),
+        )
+        .expect("write creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": { "emailAddress": "existing@example.com" }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let captured = auto_capture_with_store(ProviderKind::Claude, &store, &vault, false, now)
+            .expect("auto-capture");
+        assert!(captured.is_none());
+
+        let records = vault.list(ProviderKind::Claude).expect("list");
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0]
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("existing-at")
+        );
+    }
+
+    #[test]
+    fn auto_capture_with_store_is_noop_when_isolated() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-iso",
+                    "refreshToken": "sk-ant-iso-rt",
+                    "expiresAt": (now + Duration::hours(2)).timestamp_millis()
+                }
+            })
+            .to_string(),
+        )
+        .expect("write creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": { "emailAddress": "iso@example.com" }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let captured = auto_capture_with_store(ProviderKind::Claude, &store, &vault, true, now)
+            .expect("auto-capture isolated");
+        assert!(captured.is_none());
+        assert!(!vault.path().exists());
     }
 }

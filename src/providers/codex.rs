@@ -210,14 +210,12 @@ pub fn compute_store_key(codex_home: &Path) -> String {
     format!("cli|{short_hash}")
 }
 
-/// Reads `cli_auth_credentials_store` read-only from a Codex `config.toml` file.
-///
-/// Unknown TOML fields are ignored. A missing file or missing key defaults to
-/// [`CodexStoreMode::File`].
-pub fn read_store_mode(config_path: &Path) -> Result<CodexStoreMode, AppError> {
+/// Reads `cli_auth_credentials_store` read-only from a Codex `config.toml` file,
+/// returning `Ok(None)` if the file or key is omitted.
+pub fn read_explicit_store_mode(config_path: &Path) -> Result<Option<CodexStoreMode>, AppError> {
     let raw = match fs::read_to_string(config_path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(CodexStoreMode::File),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(AppError::ReadFile {
                 path: config_path.to_path_buf(),
@@ -226,15 +224,28 @@ pub fn read_store_mode(config_path: &Path) -> Result<CodexStoreMode, AppError> {
         }
     };
 
-    parse_store_mode_toml(&raw)
+    parse_explicit_store_mode_toml(&raw)
 }
 
-fn parse_store_mode_toml(raw: &str) -> Result<CodexStoreMode, AppError> {
+/// Reads `cli_auth_credentials_store` read-only from a Codex `config.toml` file.
+///
+/// Unknown TOML fields are ignored. A missing file or missing key defaults to
+/// [`CodexStoreMode::File`].
+pub fn read_store_mode(config_path: &Path) -> Result<CodexStoreMode, AppError> {
+    Ok(read_explicit_store_mode(config_path)?.unwrap_or(CodexStoreMode::File))
+}
+
+fn parse_explicit_store_mode_toml(raw: &str) -> Result<Option<CodexStoreMode>, AppError> {
     let cfg: CodexConfigToml = toml::from_str(raw)?;
-    match cfg.cli_auth_credentials_store {
-        Some(value) => CodexStoreMode::parse(&value),
-        None => Ok(CodexStoreMode::File),
-    }
+    cfg.cli_auth_credentials_store
+        .as_deref()
+        .map(CodexStoreMode::parse)
+        .transpose()
+}
+
+#[cfg(test)]
+fn parse_store_mode_toml(raw: &str) -> Result<CodexStoreMode, AppError> {
+    Ok(parse_explicit_store_mode_toml(raw)?.unwrap_or(CodexStoreMode::File))
 }
 
 /// File/keyring credential store for `OpenAI` Codex CLI.
@@ -316,6 +327,11 @@ impl CodexCredentialStore {
         read_store_mode(&self.config_path)
     }
 
+    /// Detects an explicitly configured storage mode from `config.toml`, if any.
+    pub fn resolve_explicit_store_mode(&self) -> Result<Option<CodexStoreMode>, AppError> {
+        read_explicit_store_mode(&self.config_path)
+    }
+
     fn keyring_entry(&self) -> Result<keyring::Entry, AppError> {
         keyring::Entry::new(&self.keyring_service, &self.keyring_account)
             .map_err(|err| AppError::Keyring(format!("failed to open codex keyring entry: {err}")))
@@ -338,8 +354,8 @@ impl CodexCredentialStore {
 
     fn read_from_keyring(&self) -> Result<Option<String>, AppError> {
         let entry = self.keyring_entry()?;
-        match entry.get_password() {
-            Ok(raw) => Ok(Some(raw)),
+        match entry.get_secret() {
+            Ok(bytes) => crate::providers::agy::decode_keyring_secret_bytes(&bytes).map(Some),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(err) => Err(AppError::Keyring(format!(
                 "failed to read codex credential from keyring: {err}"
@@ -361,10 +377,10 @@ impl CredentialStore for CodexCredentialStore {
     fn read_active(&self, provider: ProviderKind) -> Result<Option<ActiveCredential>, AppError> {
         ensure_codex_provider(provider)?;
 
-        let raw_opt = match self.resolve_store_mode()? {
-            CodexStoreMode::File => self.read_from_file()?,
-            CodexStoreMode::Keyring => self.read_from_keyring()?,
-            CodexStoreMode::Auto => match self.read_from_keyring() {
+        let raw_opt = match self.resolve_explicit_store_mode()? {
+            Some(CodexStoreMode::File) => self.read_from_file()?,
+            Some(CodexStoreMode::Keyring) => self.read_from_keyring()?,
+            Some(CodexStoreMode::Auto) => match self.read_from_keyring() {
                 Ok(Some(raw)) => Some(raw),
                 Ok(None) => self.read_from_file()?,
                 Err(err) => {
@@ -374,6 +390,19 @@ impl CredentialStore for CodexCredentialStore {
                     );
                     self.read_from_file()?
                 }
+            },
+            None => match self.read_from_file()? {
+                Some(raw) => Some(raw),
+                None => match self.read_from_keyring() {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "codex keyring fallback unavailable when auth.json is missing"
+                        );
+                        None
+                    }
+                },
             },
         };
 
@@ -418,11 +447,29 @@ struct CodexConfigToml {
 }
 
 #[derive(Debug, Deserialize)]
+struct JwtProfileClaims {
+    #[serde(default)]
+    email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct JwtClaims {
     #[serde(default)]
     email: Option<String>,
+    #[serde(default, rename = "https://api.openai.com/profile")]
+    openai_profile: Option<JwtProfileClaims>,
     #[serde(default)]
     exp: Option<i64>,
+}
+
+impl JwtClaims {
+    fn resolved_email(self) -> Option<String> {
+        self.email.filter(|s| !s.trim().is_empty()).or_else(|| {
+            self.openai_profile
+                .and_then(|profile| profile.email)
+                .filter(|s| !s.trim().is_empty())
+        })
+    }
 }
 
 fn ensure_codex_provider(provider: ProviderKind) -> Result<(), AppError> {
@@ -516,7 +563,7 @@ fn parse_oauth_object(root: &mut Map<String, Value>) -> Result<ActiveCredential,
     let account_id = id_token
         .as_ref()
         .and_then(|t| decode_jwt_claims(t.expose_secret()))
-        .and_then(|c| c.email)
+        .and_then(JwtClaims::resolved_email)
         .and_then(|email| AccountId::parse(&email).ok())
         .or_else(|| {
             account_id_raw

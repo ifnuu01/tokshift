@@ -26,11 +26,18 @@ pub const CLAUDE_KEYRING_SERVICE: &str = "Claude Code-credentials";
 pub const CLAUDE_OAUTH_KEY: &str = "claudeAiOauth";
 /// Top-level JSON key inside `~/.claude.json` holding active account metadata.
 pub const CLAUDE_OAUTH_ACCOUNT_KEY: &str = "oauthAccount";
+/// Internal vault metadata key holding the full per-account `oauthAccount` snapshot.
+/// Never written into `.credentials.json`.
+pub const CLAUDE_OAUTH_ACCOUNT_META_KEY: &str = "__aisw_claude_oauth_account";
 
 const ACCESS_TOKEN_KEY: &str = "accessToken";
 const REFRESH_TOKEN_KEY: &str = "refreshToken";
 const EXPIRES_AT_KEY: &str = "expiresAt";
 const EMAIL_ADDRESS_KEY: &str = "emailAddress";
+const ACCOUNT_UUID_KEY: &str = "accountUuid";
+const ORGANIZATION_UUID_KEY: &str = "organizationUuid";
+const ORGANIZATION_ROLE_KEY: &str = "organizationRole";
+const WORKSPACE_ROLE_KEY: &str = "workspaceRole";
 
 /// Claude Code provider metadata and capability matrix.
 #[derive(Debug, Default, Clone, Copy)]
@@ -250,18 +257,25 @@ impl ClaudeCredentialStore {
         }
     }
 
-    fn read_active_account_id(&self) -> Result<Option<AccountId>, AppError> {
-        let Some(account) = self.read_oauth_account()? else {
-            return Ok(None);
-        };
-        let Some(email) = account
-            .get(EMAIL_ADDRESS_KEY)
+    fn resolve_account_id(
+        oauth_account: Option<&Value>,
+        oauth_obj: &Map<String, Value>,
+    ) -> Result<Option<AccountId>, AppError> {
+        if let Some(email) = oauth_account
+            .and_then(|account| account.get(EMAIL_ADDRESS_KEY))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-        else {
-            return Ok(None);
-        };
-        Ok(Some(AccountId::parse(email)?))
+        {
+            return Ok(Some(AccountId::parse(email)?));
+        }
+
+        let fallback = oauth_obj
+            .get(ACCOUNT_UUID_KEY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|uuid| AccountId::parse(&format!("claude-{uuid}")).ok());
+        Ok(fallback)
     }
 }
 
@@ -282,8 +296,15 @@ impl CredentialStore for ClaudeCredentialStore {
             )));
         };
 
-        let envelope = oauth_object_to_envelope(oauth_obj)?;
-        let account_id = self.read_active_account_id()?;
+        let mut envelope = oauth_object_to_envelope(oauth_obj)?;
+        let oauth_account = self.read_oauth_account()?;
+        if let Some(Value::Object(account_map)) = oauth_account.as_ref() {
+            envelope.extra.insert(
+                CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(),
+                Value::Object(account_map.clone()),
+            );
+        }
+        let account_id = Self::resolve_account_id(oauth_account.as_ref(), oauth_obj)?;
 
         Ok(Some(ActiveCredential {
             account_id,
@@ -333,29 +354,64 @@ impl CredentialStore for ClaudeCredentialStore {
         self.write_raw_credentials(&encoded)?;
 
         if let Some(mut cj_root) = claude_json_root {
-            let current_email = cj_root
-                .get(CLAUDE_OAUTH_ACCOUNT_KEY)
-                .and_then(|v| v.get(EMAIL_ADDRESS_KEY))
-                .and_then(Value::as_str);
-            if current_email != Some(account_id.as_str()) {
-                let mut account_obj = match cj_root.remove(CLAUDE_OAUTH_ACCOUNT_KEY) {
-                    Some(Value::Object(existing)) => existing,
-                    Some(_) | None => Map::new(),
-                };
-                account_obj.insert(
-                    EMAIL_ADDRESS_KEY.to_owned(),
-                    Value::String(account_id.as_str().to_owned()),
-                );
-                cj_root.insert(
-                    CLAUDE_OAUTH_ACCOUNT_KEY.to_owned(),
-                    Value::Object(account_obj),
-                );
+            let existing_account = cj_root.get(CLAUDE_OAUTH_ACCOUNT_KEY).cloned();
+            let next_account =
+                build_next_oauth_account(existing_account.clone(), account_id, envelope);
+            let next_value = Value::Object(next_account);
+            if existing_account.as_ref() != Some(&next_value) {
+                cj_root.insert(CLAUDE_OAUTH_ACCOUNT_KEY.to_owned(), next_value);
                 let cj_encoded = serde_json::to_vec_pretty(&Value::Object(cj_root))?;
                 infra_fs::write_atomic(&self.claude_json_path, &cj_encoded)?;
             }
         }
         Ok(())
     }
+}
+
+fn build_next_oauth_account(
+    existing: Option<Value>,
+    account_id: &AccountId,
+    envelope: &CredentialEnvelope,
+) -> Map<String, Value> {
+    if let Some(Value::Object(saved)) = envelope.extra.get(CLAUDE_OAUTH_ACCOUNT_META_KEY) {
+        let mut restored = saved.clone();
+        let saved_email = restored
+            .get(EMAIL_ADDRESS_KEY)
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if (saved_email.is_none_or(str::is_empty) || saved_email != Some(account_id.as_str()))
+            && (!account_id.as_str().starts_with("claude-") || account_id.as_str().contains('@'))
+        {
+            restored.insert(
+                EMAIL_ADDRESS_KEY.to_owned(),
+                Value::String(account_id.as_str().to_owned()),
+            );
+        }
+        return restored;
+    }
+
+    let mut account_obj = match existing {
+        Some(Value::Object(map)) => map,
+        Some(_) | None => Map::new(),
+    };
+    let existing_email = account_obj.get(EMAIL_ADDRESS_KEY).and_then(Value::as_str);
+    if existing_email != Some(account_id.as_str()) {
+        account_obj.remove(ACCOUNT_UUID_KEY);
+        account_obj.remove(ORGANIZATION_UUID_KEY);
+        account_obj.remove(ORGANIZATION_ROLE_KEY);
+        account_obj.remove(WORKSPACE_ROLE_KEY);
+    }
+    account_obj.insert(
+        EMAIL_ADDRESS_KEY.to_owned(),
+        Value::String(account_id.as_str().to_owned()),
+    );
+    if let Some(val) = envelope.extra.get(ACCOUNT_UUID_KEY) {
+        account_obj.insert(ACCOUNT_UUID_KEY.to_owned(), val.clone());
+    }
+    if let Some(val) = envelope.extra.get(ORGANIZATION_UUID_KEY) {
+        account_obj.insert(ORGANIZATION_UUID_KEY.to_owned(), val.clone());
+    }
+    account_obj
 }
 
 fn ensure_claude_provider(provider: ProviderKind) -> Result<(), AppError> {
@@ -443,7 +499,11 @@ fn envelope_to_oauth_object(envelope: &CredentialEnvelope) -> Map<String, Value>
     let mut out = Map::new();
 
     for (k, v) in &envelope.extra {
-        if k != ACCESS_TOKEN_KEY && k != REFRESH_TOKEN_KEY && k != EXPIRES_AT_KEY {
+        if k != ACCESS_TOKEN_KEY
+            && k != REFRESH_TOKEN_KEY
+            && k != EXPIRES_AT_KEY
+            && k != CLAUDE_OAUTH_ACCOUNT_META_KEY
+        {
             out.insert(k.clone(), v.clone());
         }
     }
