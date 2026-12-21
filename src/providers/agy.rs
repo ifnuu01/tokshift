@@ -178,7 +178,9 @@ impl CredentialStore for AgyKeyringStore {
         // Newer `agy` prefers the unified entry; it is the account actually in use.
         if let Some(raw) = self.read_unified_raw()? {
             let mut envelope = parse_agy_keyring_json(&raw)?;
-            envelope.extra.remove(KEY_UNIFIED);
+            envelope
+                .extra
+                .insert(KEY_UNIFIED.to_owned(), Value::Bool(true));
             let account_id = resolve_active_account_id(&envelope);
             return Ok(Some(ActiveCredential {
                 account_id,
@@ -220,58 +222,42 @@ impl CredentialStore for AgyKeyringStore {
             )));
         }
 
-        let encoded = serialize_agy_keyring_json(envelope)?;
+        let legacy_encoded = serialize_agy_keyring_json(envelope)?;
+        let unified_encoded = if self.unified.is_some() && is_unified_envelope(envelope) {
+            Some(serialize_agy_unified_keyring_json(envelope, account_id)?)
+        } else {
+            None
+        };
+
         let entry = self.entry()?;
-        entry.set_secret(encoded.as_bytes()).map_err(|err| {
+        entry.set_secret(legacy_encoded.as_bytes()).map_err(|err| {
             AppError::Keyring(format!("failed to write agy credential to keyring: {err}"))
         })?;
 
-        // Keep the unified entry in sync, otherwise `agy` keeps using the previous account.
-        if let Some(existing_raw) = self.read_unified_raw()?
-            && let Some(unified_entry) = self.unified_entry()?
-        {
-            let merged = merge_unified_payload(&existing_raw, &encoded, account_id)?;
-            unified_entry.set_secret(merged.as_bytes()).map_err(|err| {
-                AppError::Keyring(format!(
-                    "failed to write agy unified credential to keyring: {err}"
-                ))
-            })?;
+        if let Some(unified_entry) = self.unified_entry()? {
+            if let Some(encoded) = unified_encoded {
+                unified_entry
+                    .set_secret(encoded.as_bytes())
+                    .map_err(|err| {
+                        AppError::Keyring(format!(
+                            "failed to write agy unified credential to keyring: {err}"
+                        ))
+                    })?;
+            } else {
+                // Legacy accounts must not leave a stale unified entry behind, or `agy`
+                // tries to refresh a legacy token with its unified OAuth client.
+                match unified_entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(err) => {
+                        return Err(AppError::Keyring(format!(
+                            "failed to clear agy unified credential from keyring: {err}"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
-}
-
-/// Builds the unified keyring payload for `account_id`: keeps the existing opaque fields
-/// (`unified`, `auth_method`, ...) and swaps in the new `token` plus `id_token_email`.
-fn merge_unified_payload(
-    existing_raw: &str,
-    legacy_encoded: &str,
-    account_id: &AccountId,
-) -> Result<String, AppError> {
-    let Value::Object(mut unified) = serde_json::from_str::<Value>(existing_raw.trim())
-        .map_err(|_| AppError::VaultCorrupt("invalid agy unified keyring json".to_owned()))?
-    else {
-        return Err(AppError::VaultCorrupt(
-            "agy unified keyring credential must be a JSON object".to_owned(),
-        ));
-    };
-    let Value::Object(mut legacy) = serde_json::from_str::<Value>(legacy_encoded)? else {
-        return Err(AppError::VaultCorrupt(
-            "agy keyring credential must be a JSON object".to_owned(),
-        ));
-    };
-    let Some(token) = legacy.remove(KEY_TOKEN) else {
-        return Err(AppError::VaultCorrupt(
-            "agy keyring credential is missing 'token'".to_owned(),
-        ));
-    };
-    unified.insert(KEY_TOKEN.to_owned(), token);
-    unified.insert(
-        KEY_ID_TOKEN_EMAIL.to_owned(),
-        Value::String(account_id.as_str().to_owned()),
-    );
-    unified.remove(KEY_ID_TOKEN);
-    serde_json::to_string(&Value::Object(unified)).map_err(AppError::from)
 }
 
 /// Decodes raw keyring bytes as UTF-8, falling back to UTF-16LE for legacy Windows entries.
@@ -405,8 +391,23 @@ fn parse_flat_legacy_agy_object(
     })
 }
 
-/// Serializes a [`CredentialEnvelope`] as compact canonical nested `agy.exe` JSON.
-pub fn serialize_agy_keyring_json(envelope: &CredentialEnvelope) -> Result<String, AppError> {
+/// Returns `true` when `envelope` belongs to `agy`'s unified OAuth client
+/// (`gemini:antigravity-unified`) rather than the legacy `gemini:antigravity` client.
+pub fn is_unified_envelope(envelope: &CredentialEnvelope) -> bool {
+    if envelope.extra.get(KEY_UNIFIED).and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    // Backward-compatibility for unified accounts already vaulted by v3.2.2,
+    // which stripped `unified` from `extra` on read.
+    envelope.id_token.is_none()
+        && envelope
+            .extra
+            .get(KEY_ID_TOKEN_EMAIL)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn build_agy_token_map(envelope: &CredentialEnvelope) -> Map<String, Value> {
     let mut token = Map::new();
     if let Some(Value::Object(token_extra)) = envelope.extra.get(KEY_TOKEN_EXTRA) {
         for (k, v) in token_extra {
@@ -445,8 +446,30 @@ pub fn serialize_agy_keyring_json(envelope: &CredentialEnvelope) -> Result<Strin
         );
     }
 
+    token
+}
+
+fn ensure_default_auth_method_in_map(root: &mut Map<String, Value>) {
+    let has_non_empty_auth_method = root
+        .get(KEY_AUTH_METHOD)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_non_empty_auth_method {
+        root.insert(
+            KEY_AUTH_METHOD.to_owned(),
+            Value::String(DEFAULT_AUTH_METHOD.to_owned()),
+        );
+    }
+}
+
+/// Serializes a [`CredentialEnvelope`] as compact canonical nested `agy.exe` JSON
+/// for the legacy `gemini:antigravity` entry (never emits `"unified"`).
+pub fn serialize_agy_keyring_json(envelope: &CredentialEnvelope) -> Result<String, AppError> {
     let mut root = Map::new();
-    root.insert(KEY_TOKEN.to_owned(), Value::Object(token));
+    root.insert(
+        KEY_TOKEN.to_owned(),
+        Value::Object(build_agy_token_map(envelope)),
+    );
     if let Some(id_token) = &envelope.id_token {
         root.insert(
             KEY_ID_TOKEN.to_owned(),
@@ -458,6 +481,7 @@ pub fn serialize_agy_keyring_json(envelope: &CredentialEnvelope) -> Result<Strin
         if k == KEY_TOKEN
             || k == KEY_TOKEN_EXTRA
             || k == KEY_TOKEN_TYPE
+            || k == KEY_UNIFIED
             || is_reserved_agy_secret_key(k)
         {
             continue;
@@ -465,17 +489,42 @@ pub fn serialize_agy_keyring_json(envelope: &CredentialEnvelope) -> Result<Strin
         root.insert(k.clone(), v.clone());
     }
 
-    let has_non_empty_auth_method = root
-        .get(KEY_AUTH_METHOD)
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_non_empty_auth_method {
-        root.insert(
-            KEY_AUTH_METHOD.to_owned(),
-            Value::String(DEFAULT_AUTH_METHOD.to_owned()),
-        );
+    ensure_default_auth_method_in_map(&mut root);
+    serde_json::to_string(&Value::Object(root)).map_err(AppError::from)
+}
+
+/// Serializes a [`CredentialEnvelope`] as compact canonical unified `agy` JSON
+/// for `gemini:antigravity-unified` (`unified: true`, `id_token_email`, no `id_token`).
+pub fn serialize_agy_unified_keyring_json(
+    envelope: &CredentialEnvelope,
+    account_id: &AccountId,
+) -> Result<String, AppError> {
+    let mut root = Map::new();
+    root.insert(
+        KEY_TOKEN.to_owned(),
+        Value::Object(build_agy_token_map(envelope)),
+    );
+
+    for (k, v) in &envelope.extra {
+        if k == KEY_TOKEN
+            || k == KEY_TOKEN_EXTRA
+            || k == KEY_TOKEN_TYPE
+            || k == KEY_UNIFIED
+            || k == KEY_ID_TOKEN_EMAIL
+            || is_reserved_agy_secret_key(k)
+        {
+            continue;
+        }
+        root.insert(k.clone(), v.clone());
     }
 
+    root.insert(
+        KEY_ID_TOKEN_EMAIL.to_owned(),
+        Value::String(account_id.as_str().to_owned()),
+    );
+    root.insert(KEY_UNIFIED.to_owned(), Value::Bool(true));
+
+    ensure_default_auth_method_in_map(&mut root);
     serde_json::to_string(&Value::Object(root)).map_err(AppError::from)
 }
 
@@ -740,6 +789,14 @@ impl AgyOAuthClient {
         &self,
         envelope: &CredentialEnvelope,
     ) -> Result<CredentialEnvelope, RefreshError> {
+        if is_unified_envelope(envelope)
+            && self.credentials.client_id == demask_hex(DEFAULT_CLIENT_ID_HEX)
+        {
+            return Err(RefreshError::Unsupported(
+                "unified agy token is refreshed natively by agy CLI".to_owned(),
+            ));
+        }
+
         let Some(refresh_token) = envelope.refresh_token.as_ref() else {
             return Err(RefreshError::NeedsReauth {
                 reason: "missing refresh token".to_owned(),
@@ -1532,39 +1589,129 @@ mod tests {
     }
 
     #[test]
-    fn merge_unified_payload_swaps_token_and_email_but_keeps_opaque_fields() {
-        let existing = json!({
-            "auth_method": "consumer",
-            "id_token_email": "old@example.com",
-            "unified": {"scope": "keep-me"},
-            "token": {"access_token": "old-at", "refresh_token": "old-rt", "token_type": "Bearer"}
-        })
-        .to_string();
-        let legacy = json!({
-            "auth_method": "consumer",
-            "id_token": "legacy-id-token",
-            "token": {"access_token": "new-at", "refresh_token": "new-rt", "token_type": "Bearer"}
-        })
-        .to_string();
-        let account = AccountId::parse("new@example.com").expect("account id");
+    fn is_unified_envelope_classifies_explicit_compat_and_legacy() {
+        // Explicit `"unified": true` (both with and without id_token).
+        let mut explicit_no_id = CredentialEnvelope::default();
+        explicit_no_id
+            .extra
+            .insert(KEY_UNIFIED.to_owned(), json!(true));
+        assert!(is_unified_envelope(&explicit_no_id));
 
-        let merged = merge_unified_payload(&existing, &legacy, &account).expect("merge");
-        let out: Value = serde_json::from_str(&merged).expect("json");
+        let mut explicit_with_id = explicit_no_id.clone();
+        explicit_with_id.id_token = Some(SecretString::from("h.p.s"));
+        assert!(is_unified_envelope(&explicit_with_id));
 
-        assert_eq!(out["id_token_email"], "new@example.com");
-        assert_eq!(out["token"]["access_token"], "new-at");
-        assert_eq!(out["token"]["refresh_token"], "new-rt");
-        assert_eq!(out["unified"], json!({"scope": "keep-me"}));
-        assert_eq!(out["auth_method"], "consumer");
-        assert!(out.get("id_token").is_none());
+        // Backward-compatibility for unified accounts vaulted by v3.2.2 (no `unified`, no `id_token`).
+        let mut compat = CredentialEnvelope::default();
+        compat
+            .extra
+            .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("unified@example.com"));
+        assert!(is_unified_envelope(&compat));
+
+        // Whitespace-only or empty `id_token_email` without `unified` is not unified.
+        let mut ws_email = CredentialEnvelope::default();
+        ws_email
+            .extra
+            .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("   "));
+        assert!(!is_unified_envelope(&ws_email));
+
+        // Legacy (`id_token: Some(...)` without `unified`), with or without `id_token_email`.
+        let legacy = CredentialEnvelope {
+            id_token: Some(SecretString::from("h.p.s")),
+            ..CredentialEnvelope::default()
+        };
+        assert!(!is_unified_envelope(&legacy));
+
+        let mut legacy_with_email = legacy;
+        legacy_with_email
+            .extra
+            .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("legacy@example.com"));
+        assert!(!is_unified_envelope(&legacy_with_email));
+
+        // Plain manual refresh-token envelope is legacy.
+        let manual = CredentialEnvelope {
+            refresh_token: Some(SecretString::from("1//manual")),
+            ..CredentialEnvelope::default()
+        };
+        assert!(!is_unified_envelope(&manual));
     }
 
     #[test]
-    fn merge_unified_payload_rejects_non_object_and_missing_token() {
-        let account = AccountId::parse("a@example.com").expect("account id");
-        assert!(merge_unified_payload("[]", "{}", &account).is_err());
-        assert!(merge_unified_payload("{}", "{\"auth_method\":\"consumer\"}", &account).is_err());
-        assert!(merge_unified_payload("not-json", "{}", &account).is_err());
+    fn serialize_agy_unified_keyring_json_emits_canonical_unified_payload() {
+        let mut extra = Map::new();
+        extra.insert(KEY_AUTH_METHOD.to_owned(), json!("   "));
+        extra.insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("stale@example.com"));
+        extra.insert("custom_root_field".to_owned(), json!("kept"));
+        extra.insert(
+            KEY_TOKEN_EXTRA.to_owned(),
+            json!({"custom_token_field": 7, "access_token": "must-not-win"}),
+        );
+        let expiry = DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .expect("valid expiry")
+            .with_timezone(&Utc);
+        let env = CredentialEnvelope {
+            access_token: Some(SecretString::from("ya29.unified-access")),
+            refresh_token: Some(SecretString::from("1//unified-refresh")),
+            id_token: Some(SecretString::from("must.be.omitted")),
+            expiry: Some(expiry),
+            extra,
+        };
+        let account = AccountId::parse("active@example.com").expect("account id");
+
+        let encoded =
+            serialize_agy_unified_keyring_json(&env, &account).expect("serialize unified");
+        assert!(
+            !encoded.contains('\n'),
+            "must stay compact for Win32 blob limit"
+        );
+        let out: Value = serde_json::from_str(&encoded).expect("valid json");
+        assert_eq!(out[KEY_UNIFIED], json!(true));
+        assert_eq!(out[KEY_ID_TOKEN_EMAIL], json!("active@example.com"));
+        assert_eq!(out[KEY_AUTH_METHOD], json!("consumer"));
+        assert_eq!(out["custom_root_field"], json!("kept"));
+        assert_eq!(
+            out[KEY_TOKEN][KEY_ACCESS_TOKEN],
+            json!("ya29.unified-access")
+        );
+        assert_eq!(
+            out[KEY_TOKEN][KEY_REFRESH_TOKEN],
+            json!("1//unified-refresh")
+        );
+        assert_eq!(out[KEY_TOKEN][KEY_TOKEN_TYPE], json!("Bearer"));
+        assert_eq!(out[KEY_TOKEN][KEY_EXPIRY], json!("2026-12-21T12:00:00Z"));
+        assert_eq!(out[KEY_TOKEN]["custom_token_field"], json!(7));
+        assert!(out.get(KEY_ID_TOKEN).is_none());
+
+        // Non-empty auth_method is preserved verbatim.
+        let mut ent_env = env;
+        ent_env
+            .extra
+            .insert(KEY_AUTH_METHOD.to_owned(), json!("enterprise"));
+        let ent_out: Value = serde_json::from_str(
+            &serialize_agy_unified_keyring_json(&ent_env, &account).expect("serialize enterprise"),
+        )
+        .expect("valid json");
+        assert_eq!(ent_out[KEY_AUTH_METHOD], json!("enterprise"));
+    }
+
+    #[test]
+    fn serialize_agy_keyring_json_excludes_unified_flag() {
+        let mut extra = Map::new();
+        extra.insert(KEY_UNIFIED.to_owned(), json!(true));
+        extra.insert("custom_root_field".to_owned(), json!("kept"));
+        let env = CredentialEnvelope {
+            access_token: Some(SecretString::from("ya29.tok")),
+            refresh_token: Some(SecretString::from("1//ref")),
+            id_token: Some(SecretString::from("h.p.s")),
+            expiry: None,
+            extra,
+        };
+
+        let encoded = serialize_agy_keyring_json(&env).expect("serialize legacy");
+        let out: Value = serde_json::from_str(&encoded).expect("valid json");
+        assert!(out.get(KEY_UNIFIED).is_none());
+        assert_eq!(out[KEY_ID_TOKEN], json!("h.p.s"));
+        assert_eq!(out["custom_root_field"], json!("kept"));
     }
 
     #[test]
@@ -1572,17 +1719,141 @@ mod tests {
         let raw = json!({
             "auth_method": "consumer",
             "id_token_email": "unified@example.com",
-            "unified": {"x": 1},
+            "unified": true,
             "token": {"access_token": "at", "refresh_token": "rt", "token_type": "Bearer"}
         })
         .to_string();
-        let mut env = parse_agy_keyring_json(&raw).expect("parse unified");
-        env.extra.remove(KEY_UNIFIED);
-        assert!(!env.extra.contains_key(KEY_UNIFIED));
+        let env = parse_agy_keyring_json(&raw).expect("parse unified");
+        assert_eq!(env.extra.get(KEY_UNIFIED), Some(&json!(true)));
+        assert!(is_unified_envelope(&env));
         assert_eq!(
             resolve_active_account_id(&env).map(|id| id.as_str().to_owned()),
             Some("unified@example.com".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_async_returns_unsupported_for_unified_envelope_with_default_credentials() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = AgyOAuthClient::new(
+            HttpClient::new().expect("http client"),
+            OAuthEndpoints {
+                auth_url: "http://127.0.0.1:1/auth".to_owned(),
+                token_url: format!("http://{addr}/token"),
+                userinfo_url: "http://127.0.0.1:1/userinfo".to_owned(),
+            },
+            OAuthCredentials::new(
+                demask_hex(DEFAULT_CLIENT_ID_HEX),
+                demask_hex(DEFAULT_CLIENT_SECRET_HEX),
+            ),
+        );
+
+        let mut explicit_unified = CredentialEnvelope {
+            refresh_token: Some(SecretString::from("1//unified-rt")),
+            ..CredentialEnvelope::default()
+        };
+        explicit_unified
+            .extra
+            .insert(KEY_UNIFIED.to_owned(), json!(true));
+        let err = client
+            .refresh_async(&explicit_unified)
+            .await
+            .expect_err("explicit unified must be unsupported");
+        assert!(
+            matches!(err, RefreshError::Unsupported(ref msg) if msg.contains("unified agy token is refreshed natively by agy CLI"))
+        );
+
+        let mut compat_unified = CredentialEnvelope {
+            refresh_token: Some(SecretString::from("1//compat-rt")),
+            ..CredentialEnvelope::default()
+        };
+        compat_unified
+            .extra
+            .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("unified@example.com"));
+        let err = client
+            .refresh_async(&compat_unified)
+            .await
+            .expect_err("v3.2.2 compat unified must be unsupported");
+        assert!(
+            matches!(err, RefreshError::Unsupported(ref msg) if msg.contains("unified agy token is refreshed natively by agy CLI"))
+        );
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "must make zero HTTP calls");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_async_allows_custom_client_credentials_on_unified_envelope() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body =
+                    r#"{"access_token":"custom-at","expires_in":3600,"token_type":"Bearer"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let client = AgyOAuthClient::new(
+            HttpClient::new().expect("http client"),
+            OAuthEndpoints {
+                auth_url: "http://127.0.0.1:1/auth".to_owned(),
+                token_url: format!("http://{addr}/token"),
+                userinfo_url: "http://127.0.0.1:1/userinfo".to_owned(),
+            },
+            OAuthCredentials::new("custom-client-id", "custom-client-secret"),
+        );
+
+        let mut env = CredentialEnvelope {
+            refresh_token: Some(SecretString::from("1//unified-rt")),
+            ..CredentialEnvelope::default()
+        };
+        env.extra.insert(KEY_UNIFIED.to_owned(), json!(true));
+        let refreshed = client
+            .refresh_async(&env)
+            .await
+            .expect("custom credentials should bypass default-client guard");
+        assert_eq!(
+            refreshed
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("custom-at")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.await.expect("server join");
     }
 
     #[test]
