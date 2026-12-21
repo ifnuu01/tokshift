@@ -106,6 +106,7 @@ fn load_account_views(
     config: &AppConfig,
 ) -> Result<Vec<AccountView>> {
     let vault = open_vault(paths)?;
+    super::commands::auto_capture_active_if_missing(provider, paths, &vault);
     let records = if vault.path().exists() {
         vault.list(provider)?
     } else {
