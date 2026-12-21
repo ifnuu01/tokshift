@@ -1231,3 +1231,179 @@ fn mutate_if_changed_skips_rewrite_and_backup_when_unchanged() {
     assert_eq!(fs::read(&vault_path).unwrap(), raw_v2);
     assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v2);
 }
+
+#[test]
+fn mutate_if_returns_custom_value_and_only_persists_when_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.v3.enc");
+    let vault = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+
+    // 1. Missing vault + Ok((false, outcome)) returns outcome without creating files.
+    let outcome = vault
+        .mutate_if(|data| Ok((false, ("empty", data.list(ProviderKind::Agy).len()))))
+        .unwrap();
+    assert_eq!(outcome, ("empty", 0));
+    assert!(!vault_path.exists());
+    assert!(!vault.backup_path().exists());
+
+    // 2. Seed initial record (creates primary, no .bak yet).
+    vault
+        .upsert(make_record(
+            "alice@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_1", "rt_1", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+    let raw_v1 = fs::read(&vault_path).unwrap();
+    assert!(!vault.backup_path().exists());
+
+    // 3. Existing vault + Ok((false, outcome)) returns custom value without rewrite or .bak.
+    let outcome = vault
+        .mutate_if(|data| Ok((false, ("unchanged", data.list(ProviderKind::Agy).len()))))
+        .unwrap();
+    assert_eq!(outcome, ("unchanged", 1));
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v1);
+    assert!(!vault.backup_path().exists());
+
+    // 4. Existing vault + Ok((true, outcome)) persists update and rotates .bak.
+    let outcome = vault
+        .mutate_if(|data| {
+            data.upsert(make_record(
+                "bob@example.com",
+                ProviderKind::Agy,
+                AccountSource::Cli,
+                make_envelope("at_2", "rt_2", now + Duration::hours(2), vec![]),
+                now,
+            ));
+            Ok((true, ("updated", data.list(ProviderKind::Agy).len())))
+        })
+        .unwrap();
+    assert_eq!(outcome, ("updated", 2));
+    let raw_v2 = fs::read(&vault_path).unwrap();
+    let bak_v2 = fs::read(vault.backup_path()).unwrap();
+    assert_ne!(raw_v2, raw_v1);
+    assert_eq!(bak_v2, raw_v1);
+    assert_eq!(vault.list(ProviderKind::Agy).unwrap().len(), 2);
+
+    // 5. Existing vault with existing .bak + Ok((false, outcome)) leaves both untouched.
+    let outcome = vault
+        .mutate_if(|data| Ok((false, ("noop", data.list(ProviderKind::Agy).len()))))
+        .unwrap();
+    assert_eq!(outcome, ("noop", 2));
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v2);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v2);
+
+    // 6. Closure error propagates without modifying primary or .bak.
+    let err = vault
+        .mutate_if(|_| -> Result<(bool, &str), AppError> {
+            Err(AppError::InvalidInput("abort".to_owned()))
+        })
+        .expect_err("closure error must propagate");
+    assert!(matches!(err, AppError::InvalidInput(_)));
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v2);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v2);
+}
+
+#[test]
+fn ide_sync_mutate_if_skips_rewrite_when_no_accounts_added_or_updated() {
+    use tokshift::infra::ide_sqlite::{DecryptedIdeAccounts, merge_ide_accounts_into_vault};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.v3.enc");
+    let vault = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let expiry = now + Duration::hours(1);
+
+    let ide_id = AccountId::parse("ide@example.com").unwrap();
+    let cli_id = AccountId::parse("cli@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            "ide@example.com",
+            ProviderKind::Agy,
+            AccountSource::Ide,
+            make_envelope("at_ide_1", "rt_ide_1", expiry, vec![]),
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            "cli@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_cli_1", "rt_cli_1", expiry, vec![]),
+            now,
+        ))
+        .unwrap();
+    let raw_v1 = fs::read(&vault_path).unwrap();
+    let bak_v1 = fs::read(vault.backup_path()).unwrap();
+
+    // No-op sync: identical IDE tokens + CLI-owned account must not rewrite or rotate .bak.
+    let noop_batch = DecryptedIdeAccounts {
+        discovered: 2,
+        skipped: 0,
+        accounts: vec![
+            (
+                ide_id.clone(),
+                make_envelope("at_ide_1", "rt_ide_1", expiry, vec![]),
+            ),
+            (
+                cli_id.clone(),
+                make_envelope("at_cli_new", "rt_cli_new", expiry, vec![]),
+            ),
+        ],
+    };
+    let report = vault
+        .mutate_if(|data| {
+            let report = merge_ide_accounts_into_vault(noop_batch, data, ProviderKind::Agy, now);
+            Ok((report.added > 0 || report.updated > 0, report))
+        })
+        .unwrap();
+    assert_eq!(report.added, 0);
+    assert_eq!(report.updated, 0);
+    assert_eq!(report.preserved, 2);
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v1);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v1);
+
+    // Real update: rotated IDE access token must persist and rotate .bak to raw_v1.
+    let update_batch = DecryptedIdeAccounts {
+        discovered: 2,
+        skipped: 0,
+        accounts: vec![
+            (
+                ide_id.clone(),
+                make_envelope("at_ide_2", "rt_ide_1", expiry, vec![]),
+            ),
+            (
+                cli_id,
+                make_envelope("at_cli_new", "rt_cli_new", expiry, vec![]),
+            ),
+        ],
+    };
+    let report = vault
+        .mutate_if(|data| {
+            let report = merge_ide_accounts_into_vault(update_batch, data, ProviderKind::Agy, now);
+            Ok((report.added > 0 || report.updated > 0, report))
+        })
+        .unwrap();
+    assert_eq!(report.added, 0);
+    assert_eq!(report.updated, 1);
+    assert_eq!(report.preserved, 1);
+    assert_ne!(fs::read(&vault_path).unwrap(), raw_v1);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), raw_v1);
+
+    let updated = vault.find(ProviderKind::Agy, &ide_id).unwrap().unwrap();
+    assert_eq!(
+        secret_str(updated.envelope.access_token.as_ref()),
+        Some("at_ide_2")
+    );
+}

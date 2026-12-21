@@ -1321,13 +1321,10 @@ async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Re
                 ..ide_sqlite::IdeSyncReport::default()
             });
         }
-        let report = vault.mutate(|data| {
-            Ok(ide_sqlite::merge_ide_accounts_into_vault(
-                decrypted,
-                data,
-                provider,
-                Utc::now(),
-            ))
+        let report = vault.mutate_if(|data| {
+            let report =
+                ide_sqlite::merge_ide_accounts_into_vault(decrypted, data, provider, Utc::now());
+            Ok((report.added > 0 || report.updated > 0, report))
         })?;
         Ok(report)
     })

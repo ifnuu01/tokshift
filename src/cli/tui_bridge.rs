@@ -1041,13 +1041,14 @@ async fn handle_sync_ide(
                     ..ide_sqlite::IdeSyncReport::default()
                 }
             } else {
-                vault.mutate(|data| {
-                    Ok(ide_sqlite::merge_ide_accounts_into_vault(
+                vault.mutate_if(|data| {
+                    let report = ide_sqlite::merge_ide_accounts_into_vault(
                         decrypted,
                         data,
                         provider,
                         Utc::now(),
-                    ))
+                    );
+                    Ok((report.added > 0 || report.updated > 0, report))
                 })?
             };
             let (accounts, running_pids) = load_snapshot(provider, &paths, &config)?;

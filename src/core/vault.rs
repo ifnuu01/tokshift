@@ -203,6 +203,24 @@ impl<K: KeyProvider> VaultStore<K> {
     }
 
     /// Atomically reads and mutates the vault under a single exclusive lock,
+    /// persisting changes only when `f` returns `Ok((true, outcome))`.
+    ///
+    /// When `f` returns `Ok((false, outcome))`, the vault file is not re-encrypted
+    /// and `<vault>.bak` is not created or rotated.
+    pub fn mutate_if<F, R>(&self, f: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&mut VaultData) -> Result<(bool, R), AppError>,
+    {
+        let _lock = infra_fs::FileLock::acquire(&self.lock_path())?;
+        let mut data = self.load_unlocked()?;
+        let (changed, outcome) = f(&mut data)?;
+        if changed {
+            self.save_unlocked(&data)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Atomically reads and mutates the vault under a single exclusive lock,
     /// persisting changes only when `f` returns `Ok(true)`.
     ///
     /// When `f` returns `Ok(false)`, the vault file is not re-encrypted and
@@ -211,13 +229,10 @@ impl<K: KeyProvider> VaultStore<K> {
     where
         F: FnOnce(&mut VaultData) -> Result<bool, AppError>,
     {
-        let _lock = infra_fs::FileLock::acquire(&self.lock_path())?;
-        let mut data = self.load_unlocked()?;
-        let changed = f(&mut data)?;
-        if changed {
-            self.save_unlocked(&data)?;
-        }
-        Ok(changed)
+        self.mutate_if(|data| {
+            let changed = f(data)?;
+            Ok((changed, changed))
+        })
     }
 
     /// Inserts or updates an account record atomically.
