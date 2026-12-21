@@ -10,16 +10,16 @@ use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
-use agy_switch::core::vault::{AccountRecord, AccountSource, VaultStore};
-use agy_switch::core::{
+use aisw::core::vault::{AccountRecord, AccountSource, VaultStore};
+use aisw::core::{
     AccountId, AppError, CredentialEnvelope, CredentialStore, ProviderKind, RefreshError,
     SessionManager, SwitchOptions,
 };
-use agy_switch::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
-use agy_switch::providers::claude::{
+use aisw::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
+use aisw::providers::claude::{
     CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider, NoopClaudeRefresher,
 };
-use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
 struct TestEnv {
     _dir: tempfile::TempDir,
@@ -513,11 +513,11 @@ fn store_and_refresher_reject_other_providers() {
 
     let refresher = NoopClaudeRefresher;
     assert!(matches!(
-        agy_switch::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
+        aisw::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
         Err(RefreshError::Unsupported(_))
     ));
     assert!(matches!(
-        agy_switch::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
+        aisw::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
         Err(RefreshError::Unsupported(_))
     ));
 }

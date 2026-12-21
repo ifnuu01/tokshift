@@ -12,24 +12,24 @@ use std::time::Duration;
 use chrono::{DateTime, TimeZone, Utc};
 use secrecy::{ExposeSecret, SecretString};
 
-use agy_switch::core::cache::{QuotaCache, cache_key};
-use agy_switch::core::guard::{
+use aisw::core::cache::{QuotaCache, cache_key};
+use aisw::core::guard::{
     AllowSwap, GuardContext, GuardDecision, GuardMode, InspectSwapCoordinator, InspectSwapDeps,
     InspectSwapMarker, SwapAcquireOutcome, SwapReleaseOutcome, WatchConfig, evaluate_guard,
     inspect_inactive_accounts,
 };
-use agy_switch::core::model::{
+use aisw::core::model::{
     AccountId, CredentialEnvelope, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
     TokenHealth, clamp_fraction, fraction_to_pct,
 };
-use agy_switch::core::quota::{QuotaFetcher, format_countdown, parse_agy_quota_json};
-use agy_switch::core::scoring::{
+use aisw::core::quota::{QuotaFetcher, format_countdown, parse_agy_quota_json};
+use aisw::core::scoring::{
     AccountCandidate, find_best_account, normalized_bucket_weights, score_report,
 };
-use agy_switch::core::session::{ActiveCredential, CredentialStore};
-use agy_switch::core::vault::{AccountRecord, AccountSource, VaultStore};
-use agy_switch::core::{AppError, GuardConfig, ScoringConfig};
-use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
+use aisw::core::session::{ActiveCredential, CredentialStore};
+use aisw::core::vault::{AccountRecord, AccountSource, VaultStore};
+use aisw::core::{AppError, GuardConfig, ScoringConfig};
+use aisw::infra::crypto::{InMemoryKeyProvider, MasterKey};
 
 fn fixed_now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()
@@ -656,7 +656,7 @@ async fn inspect_inactive_accounts_captures_caches_and_restores_even_on_error() 
     ));
     let coord = Arc::new(
         InspectSwapCoordinator::new(dir.path().join("inspect_swap.json"))
-            .with_process_name("__agy_switch_nonexistent_test_proc__"),
+            .with_process_name("__AISW_nonexistent_test_proc__"),
     );
 
     let ok_report = make_report(
@@ -744,7 +744,7 @@ fn inspect_swap_recovers_stale_pid_and_respects_user_switch() {
 
     // Use a process name guaranteed not to exist so test is deterministic on every host.
     let coord = InspectSwapCoordinator::new(marker_path)
-        .with_process_name("__agy_switch_nonexistent_test_proc__");
+        .with_process_name("__AISW_nonexistent_test_proc__");
 
     let acquire = coord
         .try_acquire(&orig, &inspecting, AllowSwap::OnlyIfIdle, now)
@@ -840,4 +840,68 @@ fn watch_config_validates_interval_and_threshold() {
         mode: GuardMode::Apply,
     };
     assert!(bad_threshold.validate().is_err());
+}
+
+#[test]
+fn quota_cache_parses_legacy_v2_flat_map_and_wrapper_with_fallback_and_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("aisw").join("quota_cache.json");
+    let legacy_path = dir.path().join("legacy").join("quota_cache.json");
+    fs::create_dir_all(legacy_path.parent().expect("legacy parent")).expect("mkdir legacy");
+
+    let legacy_v2_flat = r#"{
+        "alice@example.com": {
+            "email": "alice@example.com",
+            "last_checked": "2026-12-20T12:00:00Z",
+            "groups": [
+                {
+                    "id": "gemini",
+                    "name": "Gemini Models",
+                    "description": "Google Gemini",
+                    "buckets": [
+                        {
+                            "id": "g-5h",
+                            "name": "5-Hour Limit",
+                            "description": "Rolling 5h",
+                            "window": "5h",
+                            "remaining_fraction": 0.75,
+                            "reset_time": "2026-12-20T17:00:00Z"
+                        }
+                    ]
+                }
+            ]
+        }
+    }"#;
+    fs::write(&legacy_path, legacy_v2_flat).expect("write legacy flat map");
+
+    let cache = QuotaCache::new(primary_path.clone(), Duration::from_secs(600))
+        .with_legacy_fallback(legacy_path);
+    let alice = AccountId::parse("alice@example.com").expect("valid account");
+    let now = DateTime::parse_from_rfc3339("2026-12-20T12:05:00Z")
+        .expect("now")
+        .with_timezone(&Utc);
+
+    // Primary does not exist yet -> transparent fallback read works via snapshot()
+    assert!(!primary_path.exists());
+    let snap = cache.snapshot();
+    let fresh = snap
+        .get_fresh(ProviderKind::Agy, &alice, now)
+        .expect("legacy flat map parsed as fresh");
+    assert_eq!(fresh.provider, ProviderKind::Agy);
+    assert_eq!(fresh.account_id, alice);
+    assert_eq!(fresh.groups.len(), 1);
+    assert_eq!(fresh.groups[0].buckets.len(), 1);
+    assert_eq!(fresh.groups[0].buckets[0].window, QuotaWindow::FiveHour);
+    assert!((fresh.groups[0].buckets[0].remaining_pct - 75.0).abs() < 1e-9);
+    assert!(fresh.groups[0].buckets[0].reset_at.is_some());
+
+    // Wrapper without version field also parses cleanly
+    let wrapper_path = dir.path().join("wrapper.json");
+    let wrapper_json = format!(r#"{{"entries":{legacy_v2_flat}}}"#);
+    fs::write(&wrapper_path, wrapper_json).expect("write wrapper");
+    let wrapper_cache = QuotaCache::new(wrapper_path, Duration::from_secs(600));
+    let wrapper_stale = wrapper_cache
+        .get_stale(ProviderKind::Agy, &alice)
+        .expect("wrapper without version parses");
+    assert!((wrapper_stale.groups[0].buckets[0].remaining_pct - 75.0).abs() < 1e-9);
 }

@@ -168,10 +168,14 @@ pub(super) fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyPr
 }
 
 fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
-    QuotaCache::new(
+    let cache = QuotaCache::new(
         paths.cache.clone(),
         Duration::from_secs(config.quota.cache_ttl_secs),
-    )
+    );
+    match &paths.legacy_cache {
+        Some(legacy_path) => cache.with_legacy_fallback(legacy_path.clone()),
+        None => cache,
+    }
 }
 
 pub(super) fn is_isolated_mode() -> bool {
@@ -223,10 +227,8 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
             .checked_sub(1)
             .and_then(|zero_based| accounts.get(zero_based))
             .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "no account #{index} in vault (see `agy-switch status`)"
-                ))
-                .into()
+                AppError::NotFound(format!("no account #{index} in vault (see `aisw status`)"))
+                    .into()
             });
     }
 
@@ -236,7 +238,7 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
         .find(|acc| acc.id == account_id)
         .ok_or_else(|| {
             AppError::NotFound(format!(
-                "account {account_id} not found in vault (see `agy-switch status`)"
+                "account {account_id} not found in vault (see `aisw status`)"
             ))
             .into()
         })
@@ -245,7 +247,7 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
 fn map_switch_error(err: AppError) -> anyhow::Error {
     match err {
         AppError::AuthRequired(reason) => AppError::AuthRequired(format!(
-            "{reason}; run `agy-switch add` to re-login, or pass `--force`"
+            "{reason}; run `aisw add` to re-login, or pass `--force`"
         ))
         .into(),
         other => other.into(),
@@ -356,6 +358,7 @@ fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let cache = open_cache(paths, &config);
+    let cache_snapshot = cache.snapshot();
     let active_id = read_active_email(provider);
     let now = Utc::now();
 
@@ -369,7 +372,7 @@ fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result
                 now,
                 SwitchOptions::default().expiring_soon_threshold_secs,
             );
-            let quota = cache
+            let quota = cache_snapshot
                 .get_stale(provider, &acc.id)
                 .map(|report| QuotaJson::from_report(&report, &config.scoring));
             AccountStatusView {
@@ -447,7 +450,7 @@ fn cmd_best(
 
     let best = find_best_account(&candidates, &config.scoring).ok_or_else(|| {
         AppError::NotFound(
-            "no eligible healthy account with cached quota found (run `agy-switch usage --all`)"
+            "no eligible healthy account with cached quota found (run `aisw usage --all`)"
                 .to_owned(),
         )
     })?;
@@ -475,7 +478,7 @@ fn select_next_account(
 ) -> Result<NextSelection, AppError> {
     let Some(first) = accounts.first() else {
         return Err(AppError::NotFound(
-            "no accounts in vault (run `agy-switch add` or `agy-switch sync`)".to_owned(),
+            "no accounts in vault (run `aisw add` or `aisw sync`)".to_owned(),
         ));
     };
 
@@ -502,7 +505,7 @@ fn select_next_account(
     }
 
     Err(AppError::AuthRequired(
-        "all accounts require re-authentication (run `agy-switch add`)".to_owned(),
+        "all accounts require re-authentication (run `aisw add`)".to_owned(),
     ))
 }
 
@@ -852,7 +855,7 @@ async fn cmd_add_agy_token(
         .await
         .map_err(|err| match err {
             crate::core::RefreshError::NeedsReauth { reason } => AppError::AuthRequired(format!(
-                "{reason}; verify the token or run `agy-switch add` to login via browser"
+                "{reason}; verify the token or run `aisw add` to login via browser"
             )),
             crate::core::RefreshError::Transient { reason } => AppError::Transient(reason),
             crate::core::RefreshError::Unsupported(reason) => AppError::Unsupported(reason),
@@ -1010,7 +1013,7 @@ async fn cmd_add(
         ProviderKind::Claude => {
             if manual_token.is_some() {
                 return Err(AppError::Unsupported(
-                    "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `agy-switch --provider claude add`".to_owned(),
+                    "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `aisw --provider claude add`".to_owned(),
                 )
                 .into());
             }

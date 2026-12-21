@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// Domain error type for `agy-switch` core and provider layers.
+/// Domain error type for `aisw` core and provider layers.
 ///
 /// Preserves original error causes via `#[from]` / `#[source]` and maps every
 /// variant to a stable machine-readable code via [`AppError::kind`].

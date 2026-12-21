@@ -2,16 +2,16 @@
 
 use std::fs;
 
-use agy_switch::core::{
+use aisw::core::{
     AccountId, AccountRecord, AccountSource, CredentialEnvelope, CredentialStore, ProviderKind,
     RefreshError, SessionManager, SwitchOptions, TokenRefresher, VaultStore,
 };
-use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
-use agy_switch::providers::codex::{
+use aisw::infra::crypto::{InMemoryKeyProvider, MasterKey};
+use aisw::providers::codex::{
     CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
     auth_mode_of, envelope_from_api_key, parse_codex_auth_json,
 };
-use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};

@@ -1,19 +1,19 @@
 {
-  "name": "agy-switch",
-  "version": "3.0.0",
+  "name": "aisw",
+  "version": "3.1.0",
   "description": "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ifnuu01/agy-switch.git",
-    "directory": "npm/agy-switch"
+    "directory": "npm/aisw"
   },
   "homepage": "https://github.com/ifnuu01/agy-switch#readme",
   "bugs": {
     "url": "https://github.com/ifnuu01/agy-switch/issues"
   },
   "bin": {
-    "agy-switch": "bin/cli.js"
+    "aisw": "bin/cli.js"
   },
   "files": [
     "bin/"
@@ -22,10 +22,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "agy-switch-win32-x64": "3.0.0",
-    "agy-switch-darwin-arm64": "3.0.0",
-    "agy-switch-darwin-x64": "3.0.0",
-    "agy-switch-linux-x64-gnu": "3.0.0",
-    "agy-switch-linux-arm64-gnu": "3.0.0"
+    "aisw-win32-x64": "3.1.0",
+    "aisw-darwin-arm64": "3.1.0",
+    "aisw-darwin-x64": "3.1.0",
+    "aisw-linux-x64-gnu": "3.1.0",
+    "aisw-linux-arm64-gnu": "3.1.0"
   }
 }

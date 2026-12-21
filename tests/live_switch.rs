@@ -4,18 +4,18 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agy_switch::core::live_switch::{
+use aisw::core::live_switch::{
     LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome, ServerReloadOutcome, ServerReloader,
     ServerRestartMode, ServerStatus, build_resume_command, coordinate_live_switch,
     format_provider_resume_shell_command, is_safe_interactive_target, parse_server_status,
     reload_orca_pane, select_orca_target, validate_conversation_id,
 };
-use agy_switch::core::{AppError, ProviderKind, ScoringConfig};
-use agy_switch::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
-use agy_switch::tui::App;
-use agy_switch::tui::app::{Action, BgCommand, BgEvent, InputMode, TuiOptions};
-use agy_switch::tui::events::map_key_event;
-use agy_switch::tui::ui::render_buffer_snapshot;
+use aisw::core::{AppError, ProviderKind, ScoringConfig};
+use aisw::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
+use aisw::tui::App;
+use aisw::tui::app::{Action, BgCommand, BgEvent, InputMode, TuiOptions};
+use aisw::tui::events::map_key_event;
+use aisw::tui::ui::render_buffer_snapshot;
 use assert_cmd::Command;
 use chrono::{TimeZone, Utc};
 use predicates::str::contains;
@@ -137,12 +137,12 @@ fn interactive_terminal(handle: &str, title: &str, workspace: &str) -> OrcaTermi
 }
 
 fn cli_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("agy-switch").unwrap();
-    cmd.env("AGY_SWITCH_VAULT_PATH", dir.join("vault.v3.enc"))
-        .env("AGY_SWITCH_CONFIG_PATH", dir.join("config.toml"))
-        .env("AGY_SWITCH_CACHE_PATH", dir.join("quota_cache.json"))
-        .env("AGY_SWITCH_EVENT_PATH", dir.join("active_switch.json"))
-        .env("AGY_SWITCH_KEY_HEX", TEST_KEY_HEX);
+    let mut cmd = Command::cargo_bin("aisw").unwrap();
+    cmd.env("AISW_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("AISW_CONFIG_PATH", dir.join("config.toml"))
+        .env("AISW_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("AISW_EVENT_PATH", dir.join("active_switch.json"))
+        .env("AISW_KEY_HEX", TEST_KEY_HEX);
     cmd
 }
 

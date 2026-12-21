@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::{AccountId, AppError, ProviderKind, QuotaReport};
+use super::quota::window_from_raw;
+use super::{AccountId, AppError, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport};
 use crate::infra::fs as infra_fs;
 
 const CACHE_VERSION: u32 = 1;
@@ -42,17 +44,72 @@ impl Default for CacheFile {
     }
 }
 
+/// Point-in-time snapshot of the quota cache loaded from a single disk read.
+#[derive(Debug, Clone)]
+pub struct QuotaCacheSnapshot {
+    entries: BTreeMap<String, CacheEntry>,
+    ttl: Duration,
+}
+
+impl QuotaCacheSnapshot {
+    /// Returns the cached report only if present and not older than `ttl` relative to `now`.
+    pub fn get_fresh(
+        &self,
+        provider: ProviderKind,
+        account_id: &AccountId,
+        now: DateTime<Utc>,
+    ) -> Option<QuotaReport> {
+        let entry = self.get_entry(provider, account_id)?;
+        is_entry_fresh(entry, self.ttl, now).then(|| entry.report.clone())
+    }
+
+    /// Returns the cached report regardless of age (stale-while-revalidate).
+    pub fn get_stale(&self, provider: ProviderKind, account_id: &AccountId) -> Option<QuotaReport> {
+        self.get_entry(provider, account_id)
+            .map(|entry| entry.report.clone())
+    }
+
+    /// Returns the full cache entry including `cached_at`, if present.
+    pub fn get_entry(&self, provider: ProviderKind, account_id: &AccountId) -> Option<&CacheEntry> {
+        let key = cache_key(provider, account_id);
+        if let Some(entry) = self.entries.get(&key) {
+            return Some(entry);
+        }
+        if provider == ProviderKind::Agy
+            && let Some(legacy) = self.entries.get(account_id.as_str())
+            && legacy.report.provider == ProviderKind::Agy
+        {
+            return Some(legacy);
+        }
+        None
+    }
+}
+
 /// On-disk TTL cache supporting instant stale reads and atomic writes.
 #[derive(Debug, Clone)]
 pub struct QuotaCache {
     path: PathBuf,
+    legacy_fallback: Option<PathBuf>,
     ttl: Duration,
 }
 
 impl QuotaCache {
     /// Creates a cache stored at `path` with entry lifetime `ttl`.
     pub fn new(path: PathBuf, ttl: Duration) -> Self {
-        Self { path, ttl }
+        Self {
+            path,
+            legacy_fallback: None,
+            ttl,
+        }
+    }
+
+    /// Configures a read-only fallback path checked when `self.path` does not exist yet.
+    ///
+    /// All future writes continue to target `self.path`.
+    #[must_use]
+    pub fn with_legacy_fallback(mut self, legacy_path: PathBuf) -> Self {
+        self.legacy_fallback = Some(legacy_path);
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -61,6 +118,14 @@ impl QuotaCache {
 
     pub fn ttl(&self) -> Duration {
         self.ttl
+    }
+
+    /// Loads the entire cache from disk once for efficient batch lookups.
+    pub fn snapshot(&self) -> QuotaCacheSnapshot {
+        QuotaCacheSnapshot {
+            entries: self.read_file().entries,
+            ttl: self.ttl,
+        }
     }
 
     /// Returns the cached report only if present and not older than `ttl` relative to `now`.
@@ -139,18 +204,31 @@ impl QuotaCache {
 
     /// Returns `true` if `entry` is within `self.ttl` relative to `now`.
     pub fn is_fresh(&self, entry: &CacheEntry, now: DateTime<Utc>) -> bool {
-        let age = now.signed_duration_since(entry.cached_at);
-        let Ok(age_std) = age.to_std() else {
-            // Clock skew (cached_at in the future) is treated as stale to force refresh.
-            return false;
-        };
-        age_std <= self.ttl
+        is_entry_fresh(entry, self.ttl, now)
     }
 
     fn read_file(&self) -> CacheFile {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return CacheFile::default(),
+        let (active_path, bytes) = match fs::read(&self.path) {
+            Ok(bytes) => (self.path.as_path(), bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(legacy_path) = self.legacy_fallback.as_deref() else {
+                    return CacheFile::default();
+                };
+                match fs::read(legacy_path) {
+                    Ok(bytes) => (legacy_path, bytes),
+                    Err(legacy_err) if legacy_err.kind() == io::ErrorKind::NotFound => {
+                        return CacheFile::default();
+                    }
+                    Err(legacy_err) => {
+                        tracing::warn!(
+                            path = %legacy_path.display(),
+                            error = %legacy_err,
+                            "failed to read legacy quota cache; falling back to empty cache"
+                        );
+                        return CacheFile::default();
+                    }
+                }
+            }
             Err(err) => {
                 tracing::warn!(
                     path = %self.path.display(),
@@ -161,30 +239,231 @@ impl QuotaCache {
             }
         };
 
-        match serde_json::from_slice::<CacheFile>(&bytes) {
-            Ok(file) if file.version == CACHE_VERSION => file,
-            Ok(file) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    found_version = file.version,
-                    expected_version = CACHE_VERSION,
-                    "unsupported quota cache version; falling back to empty cache"
-                );
-                CacheFile::default()
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %err,
-                    "corrupt quota cache file; falling back to empty cache"
-                );
-                CacheFile::default()
-            }
-        }
+        parse_cache_bytes(&bytes, active_path)
     }
 
     fn write_file(&self, data: &CacheFile) -> Result<(), AppError> {
         let encoded = serde_json::to_vec_pretty(data)?;
         infra_fs::write_atomic(&self.path, &encoded)
     }
+}
+
+fn is_entry_fresh(entry: &CacheEntry, ttl: Duration, now: DateTime<Utc>) -> bool {
+    let age = now.signed_duration_since(entry.cached_at);
+    let Ok(age_std) = age.to_std() else {
+        // Clock skew (cached_at in the future) is treated as stale to force refresh.
+        return false;
+    };
+    age_std <= ttl
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyCacheEntry {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    groups: Vec<LegacyCacheGroup>,
+    #[serde(default)]
+    last_checked: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyCacheGroup {
+    #[serde(default)]
+    id: String,
+    #[serde(default, alias = "displayName", alias = "display_name")]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    buckets: Vec<LegacyCacheBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyCacheBucket {
+    #[serde(default)]
+    id: String,
+    #[serde(
+        default,
+        alias = "displayName",
+        alias = "display_name",
+        alias = "label"
+    )]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    window: String,
+    #[serde(default, alias = "remainingFraction")]
+    remaining_fraction: Option<f64>,
+    #[serde(default, alias = "remainingPercentage", alias = "percentage")]
+    remaining_pct: Option<f64>,
+    #[serde(default, alias = "resetTime", alias = "reset_at", alias = "resetAt")]
+    reset_time: Option<String>,
+}
+
+fn parse_cache_bytes(bytes: &[u8], path: &Path) -> CacheFile {
+    let value: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "corrupt quota cache file; falling back to empty cache"
+            );
+            return CacheFile::default();
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        tracing::warn!(
+            path = %path.display(),
+            "corrupt quota cache file (root is not an object); falling back to empty cache"
+        );
+        return CacheFile::default();
+    };
+
+    // 1. v3 format: { "version": 1, "entries": { ... } }
+    if let Some(version_val) = obj.get("version") {
+        let Some(version) = version_val.as_u64() else {
+            tracing::warn!(
+                path = %path.display(),
+                "corrupt quota cache version; falling back to empty cache"
+            );
+            return CacheFile::default();
+        };
+        if version != u64::from(CACHE_VERSION) {
+            tracing::warn!(
+                path = %path.display(),
+                found_version = version,
+                expected_version = CACHE_VERSION,
+                "unsupported quota cache version; falling back to empty cache"
+            );
+            return CacheFile::default();
+        }
+        return serde_json::from_value::<CacheFile>(value).unwrap_or_else(|err| {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "corrupt quota cache file; falling back to empty cache"
+            );
+            CacheFile::default()
+        });
+    }
+
+    // 2. Legacy wrapper: { "entries": { "<email>": ... } } without version
+    if let Some(entries_val) = obj.get("entries")
+        && let Some(entries_map) = entries_val.as_object()
+    {
+        return parse_entries_map(entries_map, path);
+    }
+
+    // 3. Legacy v2.1 flat map: { "<email>": { "email", "groups": [...], "last_checked": "..." } }
+    parse_entries_map(obj, path)
+}
+
+fn parse_entries_map(map: &serde_json::Map<String, Value>, path: &Path) -> CacheFile {
+    let mut entries = BTreeMap::new();
+    let mut saw_invalid = false;
+
+    for (raw_key, raw_entry) in map {
+        if let Ok(entry) = serde_json::from_value::<CacheEntry>(raw_entry.clone()) {
+            entries.insert(raw_key.clone(), entry);
+            continue;
+        }
+        if let Some((key, entry)) = convert_legacy_entry(raw_key, raw_entry) {
+            entries.insert(key, entry);
+            continue;
+        }
+        saw_invalid = true;
+    }
+
+    if entries.is_empty() && !map.is_empty() && saw_invalid {
+        tracing::warn!(
+            path = %path.display(),
+            "corrupt quota cache file; falling back to empty cache"
+        );
+    }
+
+    CacheFile {
+        version: CACHE_VERSION,
+        entries,
+    }
+}
+
+fn convert_legacy_entry(raw_key: &str, raw_entry: &Value) -> Option<(String, CacheEntry)> {
+    let legacy: LegacyCacheEntry = serde_json::from_value(raw_entry.clone()).ok()?;
+    let email = legacy
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_key);
+    let account_id = AccountId::parse(email).ok()?;
+    let fetched_at = legacy
+        .last_checked
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+
+    let groups = legacy
+        .groups
+        .into_iter()
+        .map(|g| QuotaGroup {
+            id: g.id,
+            name: g.name,
+            description: g
+                .description
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            buckets: g
+                .buckets
+                .into_iter()
+                .map(|b| {
+                    let window = window_from_raw(&b.window, &b.id, &b.name);
+                    let label = if !b.name.trim().is_empty() {
+                        b.name.trim().to_owned()
+                    } else if !b.id.trim().is_empty() {
+                        b.id.trim().to_owned()
+                    } else {
+                        window.as_str().to_owned()
+                    };
+                    let remaining_fraction = b
+                        .remaining_fraction
+                        .or_else(|| b.remaining_pct.map(|pct| pct / 100.0))
+                        .unwrap_or(0.0);
+                    let reset_at = b
+                        .reset_time
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                        .map(|dt| dt.with_timezone(&Utc));
+                    QuotaBucket::new(
+                        b.id,
+                        label,
+                        window,
+                        remaining_fraction,
+                        reset_at,
+                        b.description
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty()),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+
+    let key = cache_key(ProviderKind::Agy, &account_id);
+    let report = QuotaReport {
+        provider: ProviderKind::Agy,
+        account_id,
+        groups,
+        fetched_at,
+    };
+    Some((
+        key,
+        CacheEntry {
+            cached_at: fetched_at,
+            report,
+        },
+    ))
 }

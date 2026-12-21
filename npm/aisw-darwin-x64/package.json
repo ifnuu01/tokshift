@@ -1,0 +1,15 @@
+{
+  "name": "aisw-darwin-x64",
+  "version": "3.1.0",
+  "description": "Prebuilt macOS x64 (Intel) binary for aisw",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

@@ -8,14 +8,14 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const CARGO_TOML = path.join(ROOT_DIR, 'Cargo.toml');
 const NPM_DIR = path.join(ROOT_DIR, 'npm');
 
-const ROOT_PKG = 'agy-switch';
+const ROOT_PKG = 'aisw';
 
 const TARGET_MAP = {
-  'x86_64-pc-windows-msvc': { pkg: 'agy-switch-win32-x64', bin: 'agy-switch.exe', posixExec: false },
-  'aarch64-apple-darwin': { pkg: 'agy-switch-darwin-arm64', bin: 'agy-switch', posixExec: true },
-  'x86_64-apple-darwin': { pkg: 'agy-switch-darwin-x64', bin: 'agy-switch', posixExec: true },
-  'x86_64-unknown-linux-gnu': { pkg: 'agy-switch-linux-x64-gnu', bin: 'agy-switch', posixExec: true },
-  'aarch64-unknown-linux-gnu': { pkg: 'agy-switch-linux-arm64-gnu', bin: 'agy-switch', posixExec: true },
+  'x86_64-pc-windows-msvc': { pkg: 'aisw-win32-x64', bin: 'aisw.exe', posixExec: false },
+  'aarch64-apple-darwin': { pkg: 'aisw-darwin-arm64', bin: 'aisw', posixExec: true },
+  'x86_64-apple-darwin': { pkg: 'aisw-darwin-x64', bin: 'aisw', posixExec: true },
+  'x86_64-unknown-linux-gnu': { pkg: 'aisw-linux-x64-gnu', bin: 'aisw', posixExec: true },
+  'aarch64-unknown-linux-gnu': { pkg: 'aisw-linux-arm64-gnu', bin: 'aisw', posixExec: true },
 };
 
 function readCargoVersion() {

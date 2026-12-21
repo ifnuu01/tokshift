@@ -39,7 +39,7 @@ function _setActiveSwitchPathForTest(p) {
 function getActiveSwitchPath() {
   if (customActiveSwitchPath) return customActiveSwitchPath;
   const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
-  return path.join(home, '.agy-switch', 'active_switch.json');
+  return path.join(home, '.aisw', 'active_switch.json');
 }
 
 function getSwitchDir() {
@@ -47,7 +47,7 @@ function getSwitchDir() {
 }
 
 /**
- * Execute agy-switch with given arguments and return parsed JSON
+ * Execute aisw with given arguments and return parsed JSON
  * @param {string[]} args
  * @returns {Promise<any>}
  */
@@ -63,7 +63,7 @@ function runAgySwitch(args) {
         const parsed = JSON.parse(stdout.trim());
         resolve(parsed);
       } catch (parseErr) {
-        reject(new Error(`Failed to parse agy-switch output: ${stdout}`));
+        reject(new Error(`Failed to parse aisw output: ${stdout}`));
       }
     });
   });
@@ -323,7 +323,7 @@ async function handleSwitchAccount() {
   try {
     statusData = await runAgySwitch(['status', '--json']);
   } catch (err) {
-    vscode.window.showErrorMessage(`Failed to load accounts from agy-switch: ${err.message}`);
+    vscode.window.showErrorMessage(`Failed to load accounts from aisw: ${err.message}`);
     return;
   }
 
@@ -527,7 +527,7 @@ async function handleExternalSwitchEvent(event) {
 }
 
 /**
- * Set up real-time file watcher on ~/.agy-switch/active_switch.json
+ * Set up real-time file watcher on ~/.aisw/active_switch.json
  * @param {vscode.ExtensionContext} [context]
  */
 function setupSwitchWatcher(context) {
@@ -618,10 +618,10 @@ async function handleRefreshQuota() {
  */
 function handleAddAccount() {
   const terminal = vscode.window.createTerminal({
-    name: 'agy-switch: Add Account'
+    name: 'aisw: Add Account'
   });
   terminal.show();
-  terminal.sendText('agy-switch add');
+  terminal.sendText('aisw add');
 }
 
 // ==================== Lifecycle Hooks ====================
@@ -663,7 +663,7 @@ async function activate(context) {
       const changed = await reconcileIDEWithActiveAccount(data.active);
       currentAppliedEmail = data.active.toLowerCase();
       if (changed) {
-        vscode.window.showInformationMessage(`Antigravity IDE session synced to ${data.active} (agy-switch active account).`);
+        vscode.window.showInformationMessage(`Antigravity IDE session synced to ${data.active} (aisw active account).`);
         await updateStatusBar(false);
       }
     }
