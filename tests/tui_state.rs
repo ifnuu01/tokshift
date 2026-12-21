@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{TimeZone, Utc};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::style::{Color, Modifier};
 use tokshift::core::scoring::score_report;
 use tokshift::core::{
     AccountId, AccountSource, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
@@ -601,4 +602,364 @@ fn action_error_clears_refreshing_and_state_reloaded_updates_health_and_pids() {
         app.selected_account().map(|a| a.id.as_str()),
         Some("bob@example.com")
     );
+}
+
+fn provider_app(provider: ProviderKind, opts: TuiOptions) -> App {
+    let accounts = vec![make_account(
+        "alice@example.com",
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        vec![],
+        false,
+    )];
+    let options = TuiOptions {
+        active_provider: provider,
+        ..opts
+    };
+    App::new(accounts, options, ScoringConfig::default(), fixed_now())
+}
+
+#[test]
+fn tab_and_backtab_cycle_providers_and_emit_switch_command() {
+    let mode = InputMode::Normal;
+    assert_eq!(
+        map_key_event(key_event(KeyCode::Tab, KeyEventKind::Press), &mode),
+        Some(Action::NextProvider)
+    );
+    assert_eq!(
+        map_key_event(key_event(KeyCode::BackTab, KeyEventKind::Press), &mode),
+        Some(Action::PrevProvider)
+    );
+    assert_eq!(
+        map_key_event(key_event(KeyCode::Tab, KeyEventKind::Release), &mode),
+        None
+    );
+    assert_eq!(
+        map_key_event(key_event(KeyCode::BackTab, KeyEventKind::Release), &mode),
+        None
+    );
+
+    let non_normal_modes = [
+        InputMode::Filter {
+            query: "a".to_owned(),
+        },
+        InputMode::Help,
+        InputMode::ConfirmDelete {
+            account_id: AccountId::parse("alice@example.com").unwrap(),
+        },
+    ];
+    for non_normal in &non_normal_modes {
+        assert_eq!(
+            map_key_event(key_event(KeyCode::Tab, KeyEventKind::Press), non_normal),
+            None
+        );
+        assert_eq!(
+            map_key_event(key_event(KeyCode::BackTab, KeyEventKind::Press), non_normal),
+            None
+        );
+    }
+
+    let mut app = provider_app(ProviderKind::Agy, TuiOptions::default());
+    let forward = [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Agy];
+    for expected in forward {
+        assert_eq!(
+            app.handle_action(Action::NextProvider),
+            Some(BgCommand::SwitchProvider(expected))
+        );
+        assert_eq!(app.options.active_provider, expected);
+        assert!(app.accounts.is_empty());
+        assert_eq!(app.running_agy_pids, [] as [u32; 0]);
+    }
+    let backward = [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Agy];
+    for expected in backward {
+        assert_eq!(
+            app.handle_action(Action::PrevProvider),
+            Some(BgCommand::SwitchProvider(expected))
+        );
+        assert_eq!(app.options.active_provider, expected);
+    }
+}
+
+#[test]
+fn provider_switch_ignores_stale_events_and_selects_active_account() {
+    let mut app = provider_app(ProviderKind::Agy, TuiOptions::default());
+    assert_eq!(
+        app.handle_action(Action::NextProvider),
+        Some(BgCommand::SwitchProvider(ProviderKind::Claude))
+    );
+
+    // Stale event from previous provider must be ignored while switching.
+    let stale_views = vec![make_account(
+        "stale-agy@example.com",
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        vec![],
+        false,
+    )];
+    app.apply_event(BgEvent::StateReloaded {
+        accounts: stale_views,
+        running_agy_pids: vec![123],
+        message: Some((BannerSeverity::Success, "stale".to_owned())),
+    });
+    assert!(app.accounts.is_empty());
+    assert_eq!(app.running_agy_pids, [] as [u32; 0]);
+
+    // Final switch event loads Claude accounts and selects the active one.
+    let claude_views = vec![
+        make_account(
+            "bob@example.com",
+            false,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+        make_account(
+            "alice@example.com",
+            true,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+    ];
+    app.apply_event(BgEvent::ProviderSwitched {
+        provider: ProviderKind::Claude,
+        accounts: claude_views,
+        running_pids: vec![99],
+        message: Some((
+            BannerSeverity::Info,
+            "Switched to claude accounts.".to_owned(),
+        )),
+    });
+    assert_eq!(app.accounts.len(), 2);
+    assert_eq!(app.running_agy_pids, vec![99]);
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("alice@example.com")
+    );
+
+    // Rapid double-Tab: Claude -> Codex -> Agy ignores intermediate Codex response.
+    assert_eq!(
+        app.handle_action(Action::NextProvider),
+        Some(BgCommand::SwitchProvider(ProviderKind::Codex))
+    );
+    assert_eq!(
+        app.handle_action(Action::NextProvider),
+        Some(BgCommand::SwitchProvider(ProviderKind::Agy))
+    );
+    app.apply_event(BgEvent::ProviderSwitched {
+        provider: ProviderKind::Codex,
+        accounts: vec![make_account(
+            "codex@example.com",
+            true,
+            TokenHealth::Unknown,
+            vec![],
+            false,
+        )],
+        running_pids: vec![200],
+        message: None,
+    });
+    assert!(app.accounts.is_empty());
+    assert_eq!(app.running_agy_pids, [] as [u32; 0]);
+
+    app.apply_event(BgEvent::ProviderSwitched {
+        provider: ProviderKind::Agy,
+        accounts: vec![make_account(
+            "agy@example.com",
+            true,
+            TokenHealth::Unknown,
+            vec![],
+            false,
+        )],
+        running_pids: vec![300],
+        message: None,
+    });
+    assert_eq!(app.accounts.len(), 1);
+    assert_eq!(app.running_agy_pids, vec![300]);
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("agy@example.com")
+    );
+}
+
+#[test]
+fn provider_switch_resets_filter_mode() {
+    let mut app = provider_app(ProviderKind::Agy, TuiOptions::default());
+    app.handle_action(Action::OpenFilter);
+    app.handle_action(Action::FilterChar('a'));
+    app.handle_action(Action::FilterSubmit);
+    app.handle_action(Action::NextProvider);
+    assert_eq!(app.mode, InputMode::Normal);
+    assert_eq!(app.list_state.selected(), None);
+}
+
+#[test]
+fn header_renders_provider_tabs_in_all_visual_modes() {
+    for (ascii, no_color) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = provider_app(
+            ProviderKind::Claude,
+            TuiOptions {
+                ascii,
+                no_color,
+                ..TuiOptions::default()
+            },
+        );
+        let buf = render_buffer_snapshot(&mut app, 120, 20);
+        let text = buffer_to_text(&buf);
+        let header_row = text.lines().next().unwrap_or("");
+        for tab in ["[agy]", "[claude]", "[codex]"] {
+            assert!(
+                header_row.contains(tab),
+                "missing {tab} in header (ascii={ascii}, no_color={no_color})"
+            );
+        }
+        assert!(
+            text.contains("Tab provider"),
+            "wide footer must hint Tab provider (ascii={ascii}, no_color={no_color})"
+        );
+
+        let claude_start = header_row.find("[claude]").unwrap();
+        let claude_cell = &buf[(u16::try_from(claude_start).unwrap(), 0)];
+        assert!(
+            claude_cell.modifier.contains(Modifier::BOLD),
+            "active [claude] tab must be BOLD (ascii={ascii}, no_color={no_color})"
+        );
+        if no_color {
+            assert!(
+                claude_cell.modifier.contains(Modifier::REVERSED),
+                "active [claude] tab must be REVERSED in no_color mode"
+            );
+            assert_eq!(claude_cell.fg, Color::Reset);
+        }
+
+        for inactive in ["[agy]", "[codex]"] {
+            let start = header_row.find(inactive).unwrap();
+            let cell = &buf[(u16::try_from(start).unwrap(), 0)];
+            assert!(
+                !cell.modifier.contains(Modifier::BOLD),
+                "inactive {inactive} tab must not be BOLD"
+            );
+            assert!(
+                !cell.modifier.contains(Modifier::REVERSED),
+                "inactive {inactive} tab must not be REVERSED"
+            );
+        }
+
+        app.handle_action(Action::ToggleHelp);
+        let help_text = buffer_to_text(&render_buffer_snapshot(&mut app, 120, 24));
+        assert!(
+            help_text.contains("Tab / Shift+Tab"),
+            "help overlay must document Tab / Shift+Tab"
+        );
+    }
+}
+
+#[test]
+fn header_process_badge_uses_active_provider_label() {
+    for provider in [ProviderKind::Agy, ProviderKind::Claude, ProviderKind::Codex] {
+        let mut app = provider_app(provider, TuiOptions::default());
+        app.running_agy_pids = vec![42];
+        let text = buffer_to_text(&render_buffer_snapshot(&mut app, 120, 12));
+        assert!(
+            text.contains(&format!("{provider} running (1)")),
+            "badge for {provider}"
+        );
+    }
+}
+
+#[test]
+fn global_refresh_confirmation_only_for_agy() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let mut app = provider_app(provider, TuiOptions::default());
+        app.running_agy_pids = vec![7];
+        assert_eq!(
+            app.handle_action(Action::RefreshAll),
+            Some(BgCommand::RefreshAll { force_swap: false })
+        );
+        assert_eq!(app.mode, InputMode::Normal);
+    }
+    let mut agy = provider_app(ProviderKind::Agy, TuiOptions::default());
+    agy.running_agy_pids = vec![7];
+    assert_eq!(agy.handle_action(Action::RefreshAll), None);
+    assert!(matches!(agy.mode, InputMode::ConfirmGlobalRefresh { .. }));
+}
+
+#[test]
+fn countdown_is_not_clipped_on_standard_widths_and_tiny_is_safe() {
+    let reset_long = fixed_now() + chrono::Duration::days(5) + chrono::Duration::hours(22);
+    let reset_short = fixed_now() + chrono::Duration::hours(1) + chrono::Duration::minutes(6);
+    let groups = vec![QuotaGroup {
+        id: "gemini".to_owned(),
+        name: "Gemini".to_owned(),
+        description: None,
+        buckets: vec![
+            QuotaBucket::new(
+                "wk",
+                "Weekly Window",
+                QuotaWindow::Weekly,
+                1.0,
+                Some(reset_long),
+                None,
+            ),
+            QuotaBucket::new(
+                "5h",
+                "5h Window",
+                QuotaWindow::FiveHour,
+                0.5,
+                Some(reset_short),
+                None,
+            ),
+        ],
+    }];
+    for width in [90_u16, 100, 120] {
+        let mut app = App::new(
+            vec![make_account(
+                "alice@example.com",
+                true,
+                TokenHealth::Healthy {
+                    remaining_secs: 3600,
+                },
+                groups.clone(),
+                false,
+            )],
+            TuiOptions::default(),
+            ScoringConfig::default(),
+            fixed_now(),
+        );
+        let text = buffer_to_text(&render_buffer_snapshot(&mut app, width, 24));
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Weekly Window") && line.contains("(5d 22h)")),
+            "clipped or wrapped weekly countdown at width {width}:\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("5h Window") && line.contains("(1h 6m)")),
+            "clipped or wrapped 5h countdown at width {width}:\n{text}"
+        );
+    }
+    for (width, height) in [(0_u16, 0_u16), (1, 1), (5, 5), (20, 10), (40, 10)] {
+        let mut app = App::new(
+            vec![make_account(
+                "alice@example.com",
+                true,
+                TokenHealth::Healthy {
+                    remaining_secs: 3600,
+                },
+                groups.clone(),
+                false,
+            )],
+            TuiOptions::default(),
+            ScoringConfig::default(),
+            fixed_now(),
+        );
+        let _ = render_buffer_snapshot(&mut app, width, height);
+    }
 }

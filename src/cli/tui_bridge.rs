@@ -50,10 +50,14 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
     let force = cli.force;
 
     let worker = tokio::spawn(async move {
+        let mut active_provider = provider;
         while let Some(cmd) = cmd_rx.recv().await {
+            if let BgCommand::SwitchProvider(next) = &cmd {
+                active_provider = *next;
+            }
             if !handle_bg_command(
                 cmd,
-                provider,
+                active_provider,
                 &worker_paths,
                 &worker_config,
                 force,
@@ -93,8 +97,17 @@ fn load_snapshot(
     config: &AppConfig,
 ) -> Result<(Vec<AccountView>, Vec<u32>)> {
     let accounts = load_account_views(provider, paths, config)?;
-    let running_pids = find_running_processes_by_name("agy");
+    let running_pids = find_running_processes_by_name(process_name(provider));
     Ok((accounts, running_pids))
+}
+
+/// Process name to look for when detecting a running CLI for `provider`.
+fn process_name(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Agy => "agy",
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+    }
 }
 
 fn load_account_views(
@@ -164,11 +177,42 @@ async fn handle_bg_command(
         BgCommand::SyncIde => handle_sync_ide(provider, paths.clone(), config.clone()).await,
         BgCommand::DeleteAccount(target) => handle_delete(provider, paths.clone(), target).await,
         BgCommand::ProbeOrcaReload => handle_probe_orca_reload(provider).await,
+        BgCommand::SwitchProvider(target) => handle_switch_provider(target, paths, config).await,
         BgCommand::ConfirmOrcaReload { handle } => {
             handle_confirm_orca_reload(provider, handle).await
         }
     };
     event_tx.send(event).await.is_ok()
+}
+
+async fn handle_switch_provider(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+) -> BgEvent {
+    let reload_paths = paths.clone();
+    let reload_cfg = config.clone();
+    let reloaded =
+        spawn_blocking(move || load_snapshot(provider, &reload_paths, &reload_cfg)).await;
+    match reloaded {
+        Ok(Ok((accounts, running_pids))) => BgEvent::ProviderSwitched {
+            provider,
+            accounts,
+            running_pids,
+            message: Some((
+                BannerSeverity::Info,
+                format!("Switched to {provider} accounts."),
+            )),
+        },
+        Ok(Err(err)) => BgEvent::ProviderSwitchFailed {
+            provider,
+            error: format!("Failed to load {provider} accounts: {err:#}"),
+        },
+        Err(join_err) => BgEvent::ProviderSwitchFailed {
+            provider,
+            error: format!("Provider switch task failed: {join_err}"),
+        },
+    }
 }
 
 async fn handle_refresh_active(
@@ -773,6 +817,13 @@ mod tests {
             }],
             fetched_at: now,
         }
+    }
+
+    #[test]
+    fn process_name_maps_each_provider_kind() {
+        assert_eq!(process_name(ProviderKind::Agy), "agy");
+        assert_eq!(process_name(ProviderKind::Claude), "claude");
+        assert_eq!(process_name(ProviderKind::Codex), "codex");
     }
 
     #[test]

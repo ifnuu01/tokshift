@@ -19,7 +19,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 pub use app::App;
 pub use app::{
     AccountView, Action, BANNER_DURATION, Banner, BannerSeverity, BgCommand, BgEvent, InputMode,
-    TuiOptions,
+    PROVIDER_TABS, TuiOptions, cycle_provider,
 };
 pub use ui::{draw, render_buffer_snapshot};
 
