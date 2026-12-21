@@ -26,6 +26,9 @@ use crate::infra::http::HttpClient;
 
 pub const AGY_KEYRING_SERVICE: &str = "gemini:antigravity";
 pub const AGY_KEYRING_USER: &str = "antigravity";
+/// Newer `agy` builds prefer this "unified" entry over [`AGY_KEYRING_SERVICE`].
+pub const AGY_UNIFIED_KEYRING_SERVICE: &str = "gemini:antigravity-unified";
+pub const AGY_UNIFIED_KEYRING_USER: &str = "antigravity-unified";
 
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -47,6 +50,7 @@ const KEY_ID_TOKEN: &str = "id_token";
 const KEY_EXPIRY: &str = "expiry";
 const KEY_AUTH_METHOD: &str = "auth_method";
 const KEY_ID_TOKEN_EMAIL: &str = "id_token_email";
+const KEY_UNIFIED: &str = "unified";
 const DEFAULT_TOKEN_TYPE: &str = "Bearer";
 pub const DEFAULT_AUTH_METHOD: &str = "consumer";
 
@@ -98,11 +102,18 @@ impl AccountProvider for AgyProvider {
 pub struct AgyKeyringStore {
     service: String,
     user: String,
+    unified: Option<(String, String)>,
 }
 
 impl Default for AgyKeyringStore {
     fn default() -> Self {
-        Self::new(AGY_KEYRING_SERVICE, AGY_KEYRING_USER)
+        Self {
+            unified: Some((
+                AGY_UNIFIED_KEYRING_SERVICE.to_owned(),
+                AGY_UNIFIED_KEYRING_USER.to_owned(),
+            )),
+            ..Self::new(AGY_KEYRING_SERVICE, AGY_KEYRING_USER)
+        }
     }
 }
 
@@ -111,16 +122,49 @@ impl AgyKeyringStore {
         Self {
             service: service.into(),
             user: user.into(),
+            unified: None,
         }
     }
 
-    fn entry(&self) -> Result<keyring::Entry, AppError> {
-        #[cfg(windows)]
-        let result = keyring::Entry::new_with_target(&self.service, &self.service, &self.user);
-        #[cfg(not(windows))]
-        let result = keyring::Entry::new(&self.service, &self.user);
-        result.map_err(|err| AppError::Keyring(format!("failed to open agy keyring entry: {err}")))
+    /// Enables the newer `gemini:antigravity-unified` entry that `agy` prefers when present.
+    #[must_use]
+    pub fn with_unified(mut self, service: impl Into<String>, user: impl Into<String>) -> Self {
+        self.unified = Some((service.into(), user.into()));
+        self
     }
+
+    fn entry(&self) -> Result<keyring::Entry, AppError> {
+        open_keyring_entry(&self.service, &self.user)
+    }
+
+    fn unified_entry(&self) -> Result<Option<keyring::Entry>, AppError> {
+        self.unified
+            .as_ref()
+            .map(|(service, user)| open_keyring_entry(service, user))
+            .transpose()
+    }
+
+    /// Reads the unified entry's raw JSON, or `None` when unsupported / not present.
+    fn read_unified_raw(&self) -> Result<Option<String>, AppError> {
+        let Some(entry) = self.unified_entry()? else {
+            return Ok(None);
+        };
+        match entry.get_secret() {
+            Ok(bytes) => decode_keyring_secret_bytes(&bytes).map(Some),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(AppError::Keyring(format!(
+                "failed to read agy unified credential from keyring: {err}"
+            ))),
+        }
+    }
+}
+
+fn open_keyring_entry(service: &str, user: &str) -> Result<keyring::Entry, AppError> {
+    #[cfg(windows)]
+    let result = keyring::Entry::new_with_target(service, service, user);
+    #[cfg(not(windows))]
+    let result = keyring::Entry::new(service, user);
+    result.map_err(|err| AppError::Keyring(format!("failed to open agy keyring entry: {err}")))
 }
 
 impl CredentialStore for AgyKeyringStore {
@@ -129,6 +173,17 @@ impl CredentialStore for AgyKeyringStore {
             return Err(AppError::Unsupported(format!(
                 "AgyKeyringStore does not support provider {provider}"
             )));
+        }
+
+        // Newer `agy` prefers the unified entry; it is the account actually in use.
+        if let Some(raw) = self.read_unified_raw()? {
+            let mut envelope = parse_agy_keyring_json(&raw)?;
+            envelope.extra.remove(KEY_UNIFIED);
+            let account_id = resolve_active_account_id(&envelope);
+            return Ok(Some(ActiveCredential {
+                account_id,
+                envelope,
+            }));
         }
 
         let entry = self.entry()?;
@@ -156,7 +211,7 @@ impl CredentialStore for AgyKeyringStore {
     fn write_active(
         &self,
         provider: ProviderKind,
-        _account_id: &AccountId,
+        account_id: &AccountId,
         envelope: &CredentialEnvelope,
     ) -> Result<(), AppError> {
         if provider != ProviderKind::Agy {
@@ -169,8 +224,54 @@ impl CredentialStore for AgyKeyringStore {
         let entry = self.entry()?;
         entry.set_secret(encoded.as_bytes()).map_err(|err| {
             AppError::Keyring(format!("failed to write agy credential to keyring: {err}"))
-        })
+        })?;
+
+        // Keep the unified entry in sync, otherwise `agy` keeps using the previous account.
+        if let Some(existing_raw) = self.read_unified_raw()?
+            && let Some(unified_entry) = self.unified_entry()?
+        {
+            let merged = merge_unified_payload(&existing_raw, &encoded, account_id)?;
+            unified_entry.set_secret(merged.as_bytes()).map_err(|err| {
+                AppError::Keyring(format!(
+                    "failed to write agy unified credential to keyring: {err}"
+                ))
+            })?;
+        }
+        Ok(())
     }
+}
+
+/// Builds the unified keyring payload for `account_id`: keeps the existing opaque fields
+/// (`unified`, `auth_method`, ...) and swaps in the new `token` plus `id_token_email`.
+fn merge_unified_payload(
+    existing_raw: &str,
+    legacy_encoded: &str,
+    account_id: &AccountId,
+) -> Result<String, AppError> {
+    let Value::Object(mut unified) = serde_json::from_str::<Value>(existing_raw.trim())
+        .map_err(|_| AppError::VaultCorrupt("invalid agy unified keyring json".to_owned()))?
+    else {
+        return Err(AppError::VaultCorrupt(
+            "agy unified keyring credential must be a JSON object".to_owned(),
+        ));
+    };
+    let Value::Object(mut legacy) = serde_json::from_str::<Value>(legacy_encoded)? else {
+        return Err(AppError::VaultCorrupt(
+            "agy keyring credential must be a JSON object".to_owned(),
+        ));
+    };
+    let Some(token) = legacy.remove(KEY_TOKEN) else {
+        return Err(AppError::VaultCorrupt(
+            "agy keyring credential is missing 'token'".to_owned(),
+        ));
+    };
+    unified.insert(KEY_TOKEN.to_owned(), token);
+    unified.insert(
+        KEY_ID_TOKEN_EMAIL.to_owned(),
+        Value::String(account_id.as_str().to_owned()),
+    );
+    unified.remove(KEY_ID_TOKEN);
+    serde_json::to_string(&Value::Object(unified)).map_err(AppError::from)
 }
 
 /// Decodes raw keyring bytes as UTF-8, falling back to UTF-16LE for legacy Windows entries.
@@ -1427,6 +1528,72 @@ mod tests {
         assert_eq!(
             resolve_active_account_id(&env).map(|id| id.as_str().to_owned()),
             Some("fallback@example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn merge_unified_payload_swaps_token_and_email_but_keeps_opaque_fields() {
+        let existing = json!({
+            "auth_method": "consumer",
+            "id_token_email": "old@example.com",
+            "unified": {"scope": "keep-me"},
+            "token": {"access_token": "old-at", "refresh_token": "old-rt", "token_type": "Bearer"}
+        })
+        .to_string();
+        let legacy = json!({
+            "auth_method": "consumer",
+            "id_token": "legacy-id-token",
+            "token": {"access_token": "new-at", "refresh_token": "new-rt", "token_type": "Bearer"}
+        })
+        .to_string();
+        let account = AccountId::parse("new@example.com").expect("account id");
+
+        let merged = merge_unified_payload(&existing, &legacy, &account).expect("merge");
+        let out: Value = serde_json::from_str(&merged).expect("json");
+
+        assert_eq!(out["id_token_email"], "new@example.com");
+        assert_eq!(out["token"]["access_token"], "new-at");
+        assert_eq!(out["token"]["refresh_token"], "new-rt");
+        assert_eq!(out["unified"], json!({"scope": "keep-me"}));
+        assert_eq!(out["auth_method"], "consumer");
+        assert!(out.get("id_token").is_none());
+    }
+
+    #[test]
+    fn merge_unified_payload_rejects_non_object_and_missing_token() {
+        let account = AccountId::parse("a@example.com").expect("account id");
+        assert!(merge_unified_payload("[]", "{}", &account).is_err());
+        assert!(merge_unified_payload("{}", "{\"auth_method\":\"consumer\"}", &account).is_err());
+        assert!(merge_unified_payload("not-json", "{}", &account).is_err());
+    }
+
+    #[test]
+    fn unified_payload_resolves_account_from_id_token_email() {
+        let raw = json!({
+            "auth_method": "consumer",
+            "id_token_email": "unified@example.com",
+            "unified": {"x": 1},
+            "token": {"access_token": "at", "refresh_token": "rt", "token_type": "Bearer"}
+        })
+        .to_string();
+        let mut env = parse_agy_keyring_json(&raw).expect("parse unified");
+        env.extra.remove(KEY_UNIFIED);
+        assert!(!env.extra.contains_key(KEY_UNIFIED));
+        assert_eq!(
+            resolve_active_account_id(&env).map(|id| id.as_str().to_owned()),
+            Some("unified@example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn default_store_enables_unified_entry_and_new_does_not() {
+        assert!(AgyKeyringStore::default().unified.is_some());
+        assert!(AgyKeyringStore::new("svc", "usr").unified.is_none());
+        assert!(
+            AgyKeyringStore::new("svc", "usr")
+                .with_unified("svc-u", "usr-u")
+                .unified
+                .is_some()
         );
     }
 
