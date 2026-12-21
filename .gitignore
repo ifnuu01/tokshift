@@ -14,6 +14,12 @@ npm/*/bin/agy-switch*
 accounts.json
 cred_backup.json
 quota_cache.json
+active_switch.json
+update_check.json
+inspect_swap.json
+vault.v3.enc*
+*.v1-backup.enc
+*.v2.bak
 
 # IDE & Editor files
 .vscode/
@@ -25,10 +31,11 @@ quota_cache.json
 Thumbs.db
 [Dd]esktop.ini
 
-# Tickets, Documentation & Agent Orchestration
+# Tickets, internal analysis, reviews & agent orchestration
 tickets/
+docs/V3_RUST_REWRITE_ANALYSIS.md
 .agents/
 skills/
 TICKETS.md
 REVIEW_*.md
-.orca-role.json
+.orca-role.json
