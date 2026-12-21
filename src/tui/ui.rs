@@ -263,19 +263,38 @@ fn draw_header(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("[{}]", tab.as_str()), style));
     }
-    spans.extend([Span::styled(
-        format!("  {count} account(s)  active: {active_tag}"),
-        palette.muted_style(),
-    )]);
 
-    if !app.running_agy_pids.is_empty() {
+    let running_badge = (!app.running_agy_pids.is_empty()).then(|| {
+        format!(
+            "  {provider_label} running ({})",
+            app.running_agy_pids.len()
+        )
+    });
+
+    let prefix_width: usize = spans.iter().map(Span::width).sum();
+    let count_segment = format!("  {count} account(s)");
+    let active_prefix = "  active: ";
+    let badge_width = running_badge
+        .as_deref()
+        .map_or(0, |text| Span::raw(text).width());
+    let fixed_width = prefix_width
+        + Span::raw(count_segment.as_str()).width()
+        + Span::raw(active_prefix).width()
+        + badge_width;
+    let available_active = usize::from(area.width).saturating_sub(fixed_width);
+
+    if available_active > 0 {
+        let display_active = truncate_to_width(active_tag, available_active);
         spans.push(Span::styled(
-            format!(
-                "  {provider_label} running ({})",
-                app.running_agy_pids.len()
-            ),
-            palette.level_style(palette.warn),
+            format!("{count_segment}{active_prefix}{display_active}"),
+            palette.muted_style(),
         ));
+    } else {
+        spans.push(Span::styled(count_segment, palette.muted_style()));
+    }
+
+    if let Some(badge) = running_badge {
+        spans.push(Span::styled(badge, palette.level_style(palette.warn)));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -775,6 +794,41 @@ fn format_source(source: &AccountSource) -> &'static str {
         AccountSource::Oauth => "oauth",
         AccountSource::Manual => "manual",
     }
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0_u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
+fn truncate_to_width(text: &str, max_cols: usize) -> String {
+    if Span::raw(text).width() <= max_cols {
+        return text.to_owned();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return text
+            .chars()
+            .next()
+            .filter(|&ch| char_display_width(ch) <= 1)
+            .map_or_else(|| "~".to_owned(), |ch| ch.to_string());
+    }
+
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = char_display_width(ch);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('~');
+    out
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

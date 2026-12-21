@@ -5,6 +5,7 @@
 //! fields are never mixed across mode switches. Reads `~/.codex/config.toml`
 //! read-only to detect `cli_auth_credentials_store` (`file`, `keyring`, or `auto`).
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -260,22 +261,39 @@ pub struct CodexCredentialStore {
     keyring_account: String,
 }
 
+/// Resolves `OpenAI` Codex's `(auth.json, config.toml)` paths.
+///
+/// When `codex_home` (e.g. `CODEX_HOME`) is present and non-empty after
+/// trimming whitespace (handling non-UTF-8 values safely), both files resolve
+/// inside `codex_home`. Otherwise falls back to `<home>/.codex/auth.json`
+/// and `<home>/.codex/config.toml`.
+pub fn resolve_codex_paths(
+    codex_home: Option<&OsStr>,
+    home: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf), AppError> {
+    let base = if let Some(val) =
+        codex_home.filter(|v| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty()))
+    {
+        PathBuf::from(val)
+    } else {
+        home.ok_or_else(|| {
+            AppError::NotFound("could not determine user home directory".to_owned())
+        })?
+        .join(CODEX_DIR_NAME)
+    };
+    let auth_path = base.join(CODEX_AUTH_FILE_NAME);
+    let mut config_path = base;
+    config_path.push(CODEX_CONFIG_FILE_NAME);
+    Ok((auth_path, config_path))
+}
+
 impl CodexCredentialStore {
-    /// Uses `CODEX_HOME` (if set and non-empty) or `~/.codex` for `auth.json`
-    /// and `config.toml`.
+    /// Uses `CODEX_HOME` (if set and non-empty after trimming whitespace) or
+    /// `~/.codex` for `auth.json` and `config.toml`.
     pub fn default_paths() -> Result<Self, AppError> {
-        let codex_home = match std::env::var_os("CODEX_HOME") {
-            Some(val) if !val.is_empty() => PathBuf::from(val),
-            Some(_) | None => dirs::home_dir()
-                .ok_or_else(|| {
-                    AppError::NotFound("could not determine user home directory".to_owned())
-                })?
-                .join(CODEX_DIR_NAME),
-        };
-        Ok(Self::with_paths(
-            codex_home.join(CODEX_AUTH_FILE_NAME),
-            codex_home.join(CODEX_CONFIG_FILE_NAME),
-        ))
+        let (auth_path, config_path) =
+            resolve_codex_paths(std::env::var_os("CODEX_HOME").as_deref(), dirs::home_dir())?;
+        Ok(Self::with_paths(auth_path, config_path))
     }
 
     /// Creates a store targeting explicit `auth.json` and `config.toml` paths

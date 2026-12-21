@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -8,13 +10,13 @@ use chrono::{Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokshift::core::{
-    AccountId, AccountRecord, AccountSource, CredentialEnvelope, CredentialStore, ProviderKind,
-    RefreshError, SessionManager, SwitchOptions, TokenRefresher, VaultStore,
+    AccountId, AccountRecord, AccountSource, AppError, CredentialEnvelope, CredentialStore,
+    ProviderKind, RefreshError, SessionManager, SwitchOptions, TokenRefresher, VaultStore,
 };
 use tokshift::infra::crypto::{InMemoryKeyProvider, MasterKey};
 use tokshift::providers::codex::{
     CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
-    auth_mode_of, envelope_from_api_key, parse_codex_auth_json,
+    auth_mode_of, envelope_from_api_key, parse_codex_auth_json, resolve_codex_paths,
 };
 use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
@@ -527,4 +529,86 @@ fn explicit_store_mode_distinguishes_omitted_default_from_explicit_file() {
         store.resolve_explicit_store_mode().unwrap(),
         Some(CodexStoreMode::Keyring)
     );
+}
+
+#[test]
+fn resolve_codex_paths_uses_codex_home_when_set() {
+    let codex_home = OsStr::new("/custom/codex-profile");
+    let expected_auth = PathBuf::from(codex_home).join("auth.json");
+    let expected_config = PathBuf::from(codex_home).join("config.toml");
+
+    let with_home = resolve_codex_paths(Some(codex_home), Some(PathBuf::from("/home/user")))
+        .expect("should resolve with home present");
+    assert_eq!(with_home, (expected_auth.clone(), expected_config.clone()));
+
+    let without_home = resolve_codex_paths(Some(codex_home), None)
+        .expect("should resolve even when home is unavailable");
+    assert_eq!(without_home, (expected_auth, expected_config));
+}
+
+#[test]
+fn resolve_codex_paths_falls_back_to_home_when_codex_home_is_blank_or_whitespace() {
+    let home = PathBuf::from("/home/alice");
+    let expected = (
+        home.join(".codex").join("auth.json"),
+        home.join(".codex").join("config.toml"),
+    );
+
+    for raw in ["", "   ", "\t\n "] {
+        let resolved = resolve_codex_paths(Some(OsStr::new(raw)), Some(home.clone()))
+            .expect("blank CODEX_HOME should fall back to home");
+        assert_eq!(resolved, expected, "raw value: {raw:?}");
+    }
+}
+
+#[test]
+fn resolve_codex_paths_falls_back_to_home_when_codex_home_is_none() {
+    let home = PathBuf::from("/home/bob");
+    let resolved = resolve_codex_paths(None, Some(home.clone())).expect("should fall back");
+    assert_eq!(
+        resolved,
+        (
+            home.join(".codex").join("auth.json"),
+            home.join(".codex").join("config.toml"),
+        )
+    );
+}
+
+#[test]
+fn resolve_codex_paths_returns_not_found_when_codex_home_and_home_missing() {
+    let err_none =
+        resolve_codex_paths(None, None).expect_err("missing codex_home and home must fail");
+    assert!(matches!(err_none, AppError::NotFound(_)));
+
+    let err_blank = resolve_codex_paths(Some(OsStr::new("   ")), None)
+        .expect_err("blank codex_home with missing home must fail");
+    assert!(matches!(err_blank, AppError::NotFound(_)));
+}
+
+#[cfg(windows)]
+#[test]
+fn resolve_codex_paths_preserves_non_utf8_codex_home() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let raw = std::ffi::OsString::from_wide(&[0x0043, 0x003A, 0x005C, 0xD800]);
+    assert!(raw.to_str().is_none(), "test fixture must be non-UTF-8");
+
+    let resolved = resolve_codex_paths(Some(raw.as_os_str()), None)
+        .expect("non-UTF-8 CODEX_HOME should be preserved");
+    let base = PathBuf::from(&raw);
+    assert_eq!(resolved, (base.join("auth.json"), base.join("config.toml")));
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_codex_paths_preserves_non_utf8_codex_home() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = OsStr::from_bytes(b"/tmp/codex-\xff");
+    assert!(raw.to_str().is_none(), "test fixture must be non-UTF-8");
+
+    let resolved =
+        resolve_codex_paths(Some(raw), None).expect("non-UTF-8 CODEX_HOME should be preserved");
+    let base = PathBuf::from(raw);
+    assert_eq!(resolved, (base.join("auth.json"), base.join("config.toml")));
 }
