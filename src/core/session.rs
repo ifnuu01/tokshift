@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::vault::{AccountRecord, VaultStore};
 use super::{AccountId, AppError, CredentialEnvelope, ProviderKind, TokenHealth};
@@ -425,15 +426,28 @@ fn is_access_token_unexpired(envelope: &CredentialEnvelope, now: DateTime<Utc>) 
     has_non_empty_access_token(envelope) && envelope.expiry.is_some_and(|expiry| expiry > now)
 }
 
-fn merge_active_envelope(
+pub(crate) fn merge_active_envelope(
     existing: &mut AccountRecord,
     active: &CredentialEnvelope,
     now: DateTime<Utc>,
 ) -> bool {
     let mut changed = false;
 
-    // 1. Capture rotated refresh_token (never overwrite with None).
-    if let Some(active_rt) = &active.refresh_token {
+    let active_is_strictly_older = match (active.expiry, existing.envelope.expiry) {
+        (Some(new_exp), Some(old_exp)) => new_exp < old_exp,
+        _ => false,
+    };
+    let active_is_fresher_or_equal = match (active.expiry, existing.envelope.expiry) {
+        (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+
+    // 1. Capture rotated refresh_token (never overwrite with None or older active token).
+    let mut rotated_refresh_token = false;
+    if (!active_is_strictly_older || existing.envelope.refresh_token.is_none())
+        && let Some(active_rt) = &active.refresh_token
+    {
         let differs = existing
             .envelope
             .refresh_token
@@ -441,17 +455,12 @@ fn merge_active_envelope(
             .is_none_or(|old| old.expose_secret() != active_rt.expose_secret());
         if differs {
             existing.envelope.refresh_token = Some(active_rt.clone());
+            rotated_refresh_token = true;
             changed = true;
         }
     }
 
     // 2. Capture fresher expiry and associated access/id tokens.
-    let active_is_fresher_or_equal = match (active.expiry, existing.envelope.expiry) {
-        (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
-
     if let Some(new_exp) = active.expiry
         && existing
             .envelope
@@ -462,7 +471,10 @@ fn merge_active_envelope(
         changed = true;
     }
 
-    if active_is_fresher_or_equal || existing.envelope.access_token.is_none() {
+    if active_is_fresher_or_equal
+        || (!active_is_strictly_older && rotated_refresh_token)
+        || existing.envelope.access_token.is_none()
+    {
         if let Some(active_at) = &active.access_token {
             let differs = existing
                 .envelope
@@ -488,9 +500,30 @@ fn merge_active_envelope(
     }
 
     // 3. Merge new or updated unknown/extra fields without deleting existing vault keys.
-    for (k, v) in &active.extra {
-        if existing.envelope.extra.get(k) != Some(v) {
-            existing.envelope.extra.insert(k.clone(), v.clone());
+    if !active_is_strictly_older {
+        for (k, v) in &active.extra {
+            if existing.envelope.extra.get(k) != Some(v) {
+                existing.envelope.extra.insert(k.clone(), v.clone());
+                changed = true;
+            }
+        }
+    }
+
+    // 4. Reconcile Agy unified <-> legacy metadata on rotated refresh token or fresher/equal expiry.
+    if existing.provider == ProviderKind::Agy
+        && !active_is_strictly_older
+        && (rotated_refresh_token || active_is_fresher_or_equal)
+    {
+        if active.extra.get("unified").and_then(Value::as_bool) == Some(true)
+            && active.id_token.is_none()
+        {
+            if existing.envelope.id_token.take().is_some() {
+                changed = true;
+            }
+        } else if active.extra.get("unified").is_none()
+            && active.id_token.is_some()
+            && existing.envelope.extra.remove("unified").is_some()
+        {
             changed = true;
         }
     }
@@ -608,5 +641,186 @@ mod tests {
             ..CredentialEnvelope::default()
         };
         assert!(classify_token_health(&env, now, 300).needs_reauth());
+    }
+
+    #[test]
+    fn merge_active_envelope_clears_stale_id_token_on_agy_legacy_to_unified_relogin() {
+        use serde_json::json;
+
+        use crate::core::vault::AccountSource;
+
+        let now = Utc::now();
+        let mut record = AccountRecord {
+            id: AccountId::parse("agy@example.com").expect("valid id"),
+            provider: ProviderKind::Agy,
+            display_name: None,
+            source: AccountSource::Cli,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from("legacy-at")),
+                refresh_token: Some(SecretString::from("legacy-rt")),
+                id_token: Some(SecretString::from("legacy-jwt")),
+                expiry: Some(now - Duration::minutes(10)),
+                extra: serde_json::Map::new(),
+            },
+            last_updated: now - Duration::hours(1),
+        };
+
+        let mut active_extra = serde_json::Map::new();
+        active_extra.insert("unified".to_owned(), json!(true));
+        let active = CredentialEnvelope {
+            access_token: Some(SecretString::from("unified-at")),
+            refresh_token: Some(SecretString::from("unified-rt")),
+            id_token: None,
+            expiry: Some(now + Duration::hours(1)),
+            extra: active_extra,
+        };
+
+        assert!(merge_active_envelope(&mut record, &active, now));
+        assert!(record.envelope.id_token.is_none());
+        assert_eq!(record.envelope.extra.get("unified"), Some(&json!(true)));
+        assert_eq!(
+            record
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("unified-rt")
+        );
+        assert_eq!(
+            record
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("unified-at")
+        );
+        assert_eq!(record.envelope.expiry, Some(now + Duration::hours(1)));
+        assert_eq!(record.last_updated, now);
+
+        // Repeating the identical merge must report no change.
+        assert!(!merge_active_envelope(
+            &mut record,
+            &active,
+            now + Duration::minutes(5)
+        ));
+    }
+
+    #[test]
+    fn merge_active_envelope_removes_stale_unified_flag_on_agy_unified_to_legacy_relogin() {
+        use serde_json::json;
+
+        use crate::core::vault::AccountSource;
+
+        let now = Utc::now();
+        let mut vault_extra = serde_json::Map::new();
+        vault_extra.insert("unified".to_owned(), json!(true));
+        let mut record = AccountRecord {
+            id: AccountId::parse("agy@example.com").expect("valid id"),
+            provider: ProviderKind::Agy,
+            display_name: None,
+            source: AccountSource::Cli,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from("unified-at")),
+                refresh_token: Some(SecretString::from("unified-rt")),
+                id_token: None,
+                expiry: Some(now + Duration::minutes(10)),
+                extra: vault_extra,
+            },
+            last_updated: now - Duration::hours(1),
+        };
+
+        let active = CredentialEnvelope {
+            access_token: Some(SecretString::from("legacy-at")),
+            refresh_token: Some(SecretString::from("legacy-rt")),
+            id_token: Some(SecretString::from("legacy-jwt")),
+            expiry: Some(now + Duration::hours(1)),
+            extra: serde_json::Map::new(),
+        };
+
+        assert!(merge_active_envelope(&mut record, &active, now));
+        assert!(record.envelope.extra.get("unified").is_none());
+        assert_eq!(
+            record
+                .envelope
+                .id_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("legacy-jwt")
+        );
+        assert_eq!(
+            record
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("legacy-rt")
+        );
+        assert_eq!(record.last_updated, now);
+
+        assert!(!merge_active_envelope(
+            &mut record,
+            &active,
+            now + Duration::minutes(5)
+        ));
+    }
+
+    #[test]
+    fn merge_active_envelope_does_not_regress_fresher_vault_token() {
+        use serde_json::json;
+
+        use crate::core::vault::AccountSource;
+
+        let now = Utc::now();
+        let fresh_expiry = now + Duration::hours(2);
+        let old_expiry = now + Duration::minutes(30);
+        let mut vault_extra = serde_json::Map::new();
+        vault_extra.insert("unified".to_owned(), json!(true));
+        let mut record = AccountRecord {
+            id: AccountId::parse("agy@example.com").expect("valid id"),
+            provider: ProviderKind::Agy,
+            display_name: None,
+            source: AccountSource::Cli,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from("fresh-at")),
+                refresh_token: Some(SecretString::from("fresh-rt")),
+                id_token: None,
+                expiry: Some(fresh_expiry),
+                extra: vault_extra,
+            },
+            last_updated: now - Duration::minutes(5),
+        };
+
+        let mut old_extra = serde_json::Map::new();
+        old_extra.insert("stale_key".to_owned(), json!("should-not-overwrite"));
+        let older_active = CredentialEnvelope {
+            access_token: Some(SecretString::from("old-at")),
+            refresh_token: Some(SecretString::from("old-rt")),
+            id_token: Some(SecretString::from("old-jwt")),
+            expiry: Some(old_expiry),
+            extra: old_extra,
+        };
+
+        assert!(!merge_active_envelope(&mut record, &older_active, now));
+        assert_eq!(
+            record
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-at")
+        );
+        assert_eq!(
+            record
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-rt")
+        );
+        assert!(record.envelope.id_token.is_none());
+        assert_eq!(record.envelope.expiry, Some(fresh_expiry));
+        assert_eq!(record.envelope.extra.get("unified"), Some(&json!(true)));
+        assert!(record.envelope.extra.get("stale_key").is_none());
+        assert_eq!(record.last_updated, now - Duration::minutes(5));
     }
 }

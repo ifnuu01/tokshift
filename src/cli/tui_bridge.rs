@@ -243,7 +243,9 @@ async fn handle_refresh_active(
             let report_clone = report.clone();
             let reloaded = spawn_blocking(move || -> Result<(Vec<AccountView>, Vec<u32>)> {
                 let cache = open_cache(&cache_paths, &cache_cfg);
-                let _ = cache.insert(report_clone, Utc::now());
+                if let Err(err) = cache.insert(report_clone, Utc::now()) {
+                    tracing::warn!(error = %err, "failed to persist quota cache");
+                }
                 load_snapshot(provider, &cache_paths, &cache_cfg)
             })
             .await;
@@ -280,11 +282,16 @@ async fn handle_refresh_active_oauth(
     let init_paths = paths.clone();
     let init = spawn_blocking(
         move || -> Result<(Option<AccountId>, Option<AccountRecord>)> {
+            let vault = open_vault(&init_paths)?;
+            super::commands::auto_capture_active_if_missing(provider, &init_paths, &vault);
             let Some(active) = read_active_email(provider) else {
                 return Ok((None, None));
             };
-            let vault = open_vault(&init_paths)?;
-            let rec = vault.list(provider)?.into_iter().find(|r| r.id == active);
+            let rec = if vault.path().exists() {
+                vault.list(provider)?.into_iter().find(|r| r.id == active)
+            } else {
+                None
+            };
             Ok((Some(active), rec))
         },
     )
@@ -395,6 +402,7 @@ async fn handle_refresh_all_oauth(
     let init_paths = paths.clone();
     let accounts = spawn_blocking(move || -> Result<Vec<AccountRecord>> {
         let vault = open_vault(&init_paths)?;
+        super::commands::auto_capture_active_if_missing(provider, &init_paths, &vault);
         Ok(if vault.path().exists() {
             vault.list(provider)?
         } else {
@@ -701,7 +709,9 @@ async fn handle_refresh_all(
         Ok(live) => {
             let cache_clone = Arc::clone(&cache);
             let _ = spawn_blocking(move || {
-                let _ = cache_clone.insert(live, Utc::now());
+                if let Err(err) = cache_clone.insert(live, Utc::now()) {
+                    tracing::warn!(error = %err, "failed to persist quota cache");
+                }
             })
             .await;
             refreshed_count += 1;

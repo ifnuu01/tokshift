@@ -1060,3 +1060,101 @@ fn unsupported_refresh_allows_switch_with_refresh_token_and_blocks_without() {
         .expect_err("NeedsReauth without refresh_token must fail");
     assert!(matches!(err, AppError::AuthRequired(_)));
 }
+
+#[test]
+fn capture_before_switch_reconciles_agy_unified_and_legacy_metadata() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.json"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let id_a = AccountId::parse("alice@example.com").unwrap();
+    let id_b = AccountId::parse("bob@example.com").unwrap();
+
+    let mut legacy_env = make_envelope(
+        "at_legacy_1",
+        "rt_legacy_1",
+        now + Duration::minutes(30),
+        vec![],
+    );
+    legacy_env.id_token = Some(SecretString::from("legacy-jwt-1"));
+    vault
+        .upsert(make_record(
+            "alice@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            legacy_env,
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            "bob@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_b", "rt_b", now + Duration::hours(4), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    let refresher = MockRefresher::new();
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    // 1. Legacy -> unified re-login on Account A must clear stale id_token and set unified: true.
+    let unified_active = make_envelope(
+        "at_unified",
+        "rt_unified",
+        now + Duration::hours(2),
+        vec![("unified", json!(true))],
+    );
+    store.set(ProviderKind::Agy, id_a.clone(), unified_active);
+
+    let outcome_to_b = mgr
+        .switch_to(ProviderKind::Agy, &id_b, now, SwitchOptions::default())
+        .expect("switch A->B captures unified A");
+    assert_eq!(outcome_to_b.captured_previous.as_ref(), Some(&id_a));
+    let vaulted_unified = vault.find(ProviderKind::Agy, &id_a).unwrap().unwrap();
+    assert!(vaulted_unified.envelope.id_token.is_none());
+    assert_eq!(
+        vaulted_unified.envelope.extra.get("unified"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        secret_str(vaulted_unified.envelope.refresh_token.as_ref()),
+        Some("rt_unified")
+    );
+
+    // 2. Reactivate A, then simulate unified -> legacy re-login; stale unified flag must be removed.
+    mgr.switch_to(ProviderKind::Agy, &id_a, now, SwitchOptions::default())
+        .expect("switch B->A activates unified A");
+    let mut legacy_active_2 = make_envelope(
+        "at_legacy_2",
+        "rt_legacy_2",
+        now + Duration::hours(3),
+        vec![],
+    );
+    legacy_active_2.id_token = Some(SecretString::from("legacy-jwt-2"));
+    store.set(ProviderKind::Agy, id_a.clone(), legacy_active_2);
+
+    let outcome_to_b_again = mgr
+        .switch_to(ProviderKind::Agy, &id_b, now, SwitchOptions::default())
+        .expect("switch A->B captures legacy A");
+    assert_eq!(outcome_to_b_again.captured_previous.as_ref(), Some(&id_a));
+    let vaulted_legacy = vault.find(ProviderKind::Agy, &id_a).unwrap().unwrap();
+    assert!(vaulted_legacy.envelope.extra.get("unified").is_none());
+    assert_eq!(
+        secret_str(vaulted_legacy.envelope.id_token.as_ref()),
+        Some("legacy-jwt-2")
+    );
+    assert_eq!(
+        secret_str(vaulted_legacy.envelope.refresh_token.as_ref()),
+        Some("rt_legacy_2")
+    );
+}

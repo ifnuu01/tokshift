@@ -32,7 +32,7 @@ use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
     CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
-    classify_token_health,
+    classify_token_health, merge_active_envelope,
 };
 use crate::core::update::{
     UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
@@ -277,7 +277,9 @@ impl OAuthQuotaClient {
         let cache_clone = Arc::clone(cache);
         let to_store = report.clone();
         let _ = spawn_blocking(move || {
-            let _ = cache_clone.insert(to_store, now);
+            if let Err(err) = cache_clone.insert(to_store, now) {
+                tracing::warn!(error = %err, "failed to persist quota cache");
+            }
         })
         .await;
         Ok(Some(report))
@@ -361,21 +363,38 @@ where
     } else {
         None
     };
-    let has_email = existing.iter().any(|acc| acc.id == id);
     let has_placeholder = placeholder_id
         .as_ref()
         .is_some_and(|pid| existing.iter().any(|acc| acc.id == *pid));
-    if has_email && !has_placeholder {
-        return Ok(None);
-    }
     let display_name = derive_display_name(provider, &active.envelope);
+    if !has_placeholder && let Some(existing_rec) = existing.iter().find(|acc| acc.id == id) {
+        let mut preview = existing_rec.clone();
+        let envelope_changed = merge_active_envelope(&mut preview, &active.envelope, now);
+        let display_name_changed = preview.display_name.is_none() && display_name.is_some();
+        if !envelope_changed && !display_name_changed {
+            return Ok(None);
+        }
+    }
     let id_for_insert = id.clone();
-    let inserted = vault.mutate(|data| {
+    let changed = vault.mutate(|data| {
         let removed_placeholder = placeholder_id
             .as_ref()
             .and_then(|pid| data.remove(provider, pid));
-        if data.find(provider, &id_for_insert).is_some() {
-            return Ok(removed_placeholder.is_some());
+        if let Some(existing_rec) = data.find_mut(provider, &id_for_insert) {
+            let mut modified = removed_placeholder.is_some();
+            if merge_active_envelope(existing_rec, &active.envelope, now) {
+                modified = true;
+            }
+            let candidate_name =
+                display_name.or_else(|| removed_placeholder.and_then(|old| old.display_name));
+            if existing_rec.display_name.is_none()
+                && let Some(name) = candidate_name
+            {
+                existing_rec.display_name = Some(name);
+                existing_rec.last_updated = now;
+                modified = true;
+            }
+            return Ok(modified);
         }
         let source = removed_placeholder
             .as_ref()
@@ -392,10 +411,11 @@ where
         });
         Ok(true)
     })?;
-    Ok(inserted.then_some(id))
+    Ok(changed.then_some(id))
 }
 
-/// Imports the currently logged-in native CLI account into `vault` if it is not yet enrolled.
+/// Imports the currently logged-in native CLI account into `vault` if missing,
+/// or merges fresher active credentials and metadata into the existing record.
 ///
 /// Strictly no-ops in isolated mode (`TOKSHIFT_KEY_HEX` set) and swallows transient credential
 /// read errors at `debug` level so `status` and TUI startup never fail.
@@ -787,6 +807,7 @@ async fn cmd_usage(
     let (config, vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
         let config = load_config_or_default(&init_paths)?;
         let vault = Arc::new(open_vault(&init_paths)?);
+        auto_capture_active_if_missing(provider, &init_paths, &vault);
         let accounts = load_accounts_or_empty(&vault, provider)?;
         let active_id = read_active_email(provider);
         Ok((config, vault, accounts, active_id))
@@ -846,7 +867,9 @@ async fn cmd_usage(
                     let cache_clone = Arc::clone(&cache);
                     let live_clone = live.clone();
                     let _ = spawn_blocking(move || {
-                        let _ = cache_clone.insert(live_clone, now);
+                        if let Err(err) = cache_clone.insert(live_clone, now) {
+                            tracing::warn!(error = %err, "failed to persist quota cache");
+                        }
                     })
                     .await;
                     reports_by_id.insert(acc.id.clone(), live);
@@ -1395,6 +1418,7 @@ async fn run_guard_cycle(
     let init_paths = paths.clone();
     let (vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
         let vault = Arc::new(open_vault(&init_paths)?);
+        auto_capture_active_if_missing(provider, &init_paths, &vault);
         let accounts = load_accounts_or_empty(&vault, provider)?;
         let active_id = read_active_email(provider).ok_or_else(|| {
             AppError::NotFound("no active account detected in OS credential store".to_owned())
@@ -1590,7 +1614,9 @@ async fn fetch_active_guard_report(
             let cache_clone = Arc::clone(cache);
             let live_clone = live.clone();
             let _ = spawn_blocking(move || {
-                let _ = cache_clone.insert(live_clone, now);
+                if let Err(err) = cache_clone.insert(live_clone, now) {
+                    tracing::warn!(error = %err, "failed to persist quota cache");
+                }
             })
             .await;
             Ok(live)
@@ -2033,6 +2059,7 @@ mod tests {
         let claude_json_path = dir.path().join(".claude.json");
         let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
         let now = Utc::now();
+        let fresher_expiry = now + Duration::hours(2);
 
         vault
             .upsert(make_record(
@@ -2050,7 +2077,7 @@ mod tests {
                 "claudeAiOauth": {
                     "accessToken": "sk-ant-new",
                     "refreshToken": "sk-ant-new-rt",
-                    "expiresAt": (now + Duration::hours(2)).timestamp_millis()
+                    "expiresAt": fresher_expiry.timestamp_millis()
                 }
             })
             .to_string(),
@@ -2059,17 +2086,127 @@ mod tests {
         std::fs::write(
             &claude_json_path,
             serde_json::json!({
-                "oauthAccount": { "emailAddress": "existing@example.com" }
+                "oauthAccount": {
+                    "emailAddress": "existing@example.com",
+                    "displayName": "Synced User"
+                }
             })
             .to_string(),
         )
         .expect("write claude.json");
 
         let captured = auto_capture_with_store(ProviderKind::Claude, &store, &vault, false, now)
-            .expect("auto-capture");
-        assert!(captured.is_none());
+            .expect("auto-capture")
+            .expect("fresher active token should merge into existing record");
+        assert_eq!(captured.as_str(), "existing@example.com");
 
         let records = vault.list(ProviderKind::Claude).expect("list");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source, AccountSource::Oauth);
+        assert_eq!(records[0].display_name.as_deref(), Some("Synced User"));
+        assert_eq!(
+            records[0]
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("sk-ant-new")
+        );
+        assert_eq!(
+            records[0]
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("sk-ant-new-rt")
+        );
+        assert_eq!(
+            records[0].envelope.expiry.map(|d| d.timestamp_millis()),
+            Some(fresher_expiry.timestamp_millis())
+        );
+
+        let repeated = auto_capture_with_store(
+            ProviderKind::Claude,
+            &store,
+            &vault,
+            false,
+            now + Duration::minutes(1),
+        )
+        .expect("repeat auto-capture");
+        assert!(repeated.is_none());
+    }
+
+    struct MockSingleStore {
+        active: Option<crate::core::ActiveCredential>,
+    }
+
+    impl CredentialStore for MockSingleStore {
+        fn read_active(
+            &self,
+            _provider: ProviderKind,
+        ) -> Result<Option<crate::core::ActiveCredential>, AppError> {
+            Ok(self.active.clone())
+        }
+
+        fn write_active(
+            &self,
+            _provider: ProviderKind,
+            _account_id: &AccountId,
+            _envelope: &CredentialEnvelope,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn auto_capture_with_store_syncs_fresher_agy_unified_token_without_duplicating() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let id = AccountId::parse("agy.user@example.com").expect("valid id");
+        let fresher_expiry = now + Duration::hours(1);
+
+        vault
+            .upsert(AccountRecord {
+                id: id.clone(),
+                provider: ProviderKind::Agy,
+                display_name: None,
+                source: AccountSource::Cli,
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("legacy-at")),
+                    refresh_token: Some(SecretString::from("legacy-rt")),
+                    id_token: Some(SecretString::from("legacy-jwt")),
+                    expiry: Some(now - Duration::minutes(10)),
+                    extra: serde_json::Map::new(),
+                },
+                last_updated: now - Duration::hours(1),
+            })
+            .expect("upsert legacy agy");
+
+        let mut unified_extra = serde_json::Map::new();
+        unified_extra.insert("unified".to_owned(), serde_json::json!(true));
+        let store = MockSingleStore {
+            active: Some(crate::core::ActiveCredential {
+                account_id: Some(id.clone()),
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("unified-at")),
+                    refresh_token: Some(SecretString::from("unified-rt")),
+                    id_token: None,
+                    expiry: Some(fresher_expiry),
+                    extra: unified_extra,
+                },
+            }),
+        };
+
+        let captured = auto_capture_with_store(ProviderKind::Agy, &store, &vault, false, now)
+            .expect("auto-capture agy")
+            .expect("should sync unified token");
+        assert_eq!(captured, id);
+
+        let records = vault.list(ProviderKind::Agy).expect("list agy");
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0]
@@ -2077,8 +2214,182 @@ mod tests {
                 .access_token
                 .as_ref()
                 .map(ExposeSecret::expose_secret),
-            Some("existing-at")
+            Some("unified-at")
         );
+        assert_eq!(
+            records[0]
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("unified-rt")
+        );
+        assert!(records[0].envelope.id_token.is_none());
+        assert_eq!(
+            records[0].envelope.extra.get("unified"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(records[0].envelope.expiry, Some(fresher_expiry));
+
+        let repeated = auto_capture_with_store(
+            ProviderKind::Agy,
+            &store,
+            &vault,
+            false,
+            now + Duration::minutes(1),
+        )
+        .expect("repeat auto-capture agy");
+        assert!(repeated.is_none());
+    }
+
+    #[test]
+    fn auto_capture_with_store_does_not_regress_fresher_claude_vault_token() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let claude_store =
+            ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+        let fresh_expiry = now + Duration::hours(2);
+        let older_expiry = now + Duration::minutes(30);
+
+        vault
+            .upsert(make_record(
+                ProviderKind::Claude,
+                "claude@example.com",
+                Some("fresh-at"),
+                Some("fresh-rt"),
+                Some(fresh_expiry),
+            ))
+            .expect("upsert fresh claude");
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "older-at",
+                    "refreshToken": "older-rt",
+                    "expiresAt": older_expiry.timestamp_millis()
+                }
+            })
+            .to_string(),
+        )
+        .expect("write older claude creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": { "emailAddress": "claude@example.com" }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let captured =
+            auto_capture_with_store(ProviderKind::Claude, &claude_store, &vault, false, now)
+                .expect("claude auto-capture");
+        assert!(captured.is_none());
+        let stored = vault
+            .find(
+                ProviderKind::Claude,
+                &AccountId::parse("claude@example.com").expect("valid id"),
+            )
+            .expect("find claude")
+            .expect("claude present");
+        assert_eq!(
+            stored
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-at")
+        );
+        assert_eq!(
+            stored
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-rt")
+        );
+        assert_eq!(stored.envelope.expiry, Some(fresh_expiry));
+    }
+
+    #[test]
+    fn auto_capture_with_store_does_not_regress_fresher_agy_vault_token() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let fresh_expiry = now + Duration::hours(2);
+        let older_expiry = now + Duration::minutes(30);
+        let agy_id = AccountId::parse("agy@example.com").expect("valid id");
+
+        let mut unified_extra = serde_json::Map::new();
+        unified_extra.insert("unified".to_owned(), serde_json::json!(true));
+        vault
+            .upsert(AccountRecord {
+                id: agy_id.clone(),
+                provider: ProviderKind::Agy,
+                display_name: None,
+                source: AccountSource::Cli,
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("fresh-at")),
+                    refresh_token: Some(SecretString::from("fresh-rt")),
+                    id_token: None,
+                    expiry: Some(fresh_expiry),
+                    extra: unified_extra,
+                },
+                last_updated: now,
+            })
+            .expect("upsert fresh agy");
+
+        let agy_store = MockSingleStore {
+            active: Some(crate::core::ActiveCredential {
+                account_id: Some(agy_id.clone()),
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("older-at")),
+                    refresh_token: Some(SecretString::from("older-rt")),
+                    id_token: Some(SecretString::from("older-jwt")),
+                    expiry: Some(older_expiry),
+                    extra: serde_json::Map::new(),
+                },
+            }),
+        };
+
+        let captured = auto_capture_with_store(ProviderKind::Agy, &agy_store, &vault, false, now)
+            .expect("agy auto-capture");
+        assert!(captured.is_none());
+        let stored = vault
+            .find(ProviderKind::Agy, &agy_id)
+            .expect("find agy")
+            .expect("agy present");
+        assert_eq!(
+            stored
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-at")
+        );
+        assert_eq!(
+            stored
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-rt")
+        );
+        assert!(stored.envelope.id_token.is_none());
+        assert_eq!(
+            stored.envelope.extra.get("unified"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(stored.envelope.expiry, Some(fresh_expiry));
     }
 
     #[test]
