@@ -19,10 +19,13 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{AccountProvider, IdeSyncSupport, OAuthSupport, ProviderCapabilities, QuotaSupport};
+use crate::core::quota::{bucket_from_used_pct, fetch_oauth_usage_json, sanitize_reset};
 use crate::core::{
     AccountId, ActiveCredential, AppError, CredentialEnvelope, CredentialStore, ProviderKind,
+    QuotaGroup, QuotaReport, QuotaWindow,
 };
 use crate::infra::fs as infra_fs;
+use crate::infra::http::HttpClient;
 
 pub const CODEX_DIR_NAME: &str = ".codex";
 pub const CODEX_AUTH_FILE_NAME: &str = "auth.json";
@@ -749,6 +752,200 @@ fn decode_jwt_claims(token: &str) -> Option<JwtClaims> {
     serde_json::from_slice(&decoded).ok()
 }
 
+/// Default `ChatGPT` backend base URL.
+pub const CODEX_API_BASE_URL: &str = "https://chatgpt.com";
+
+const CODEX_USAGE_PATH: &str = "/backend-api/wham/usage";
+
+/// Live quota fetcher for Codex `ChatGPT` OAuth accounts (undocumented `wham/usage`).
+///
+/// Uses the vaulted access token directly; never touches on-disk credentials.
+#[derive(Debug, Clone)]
+pub struct CodexOAuthQuotaFetcher {
+    http: HttpClient,
+    base_url: String,
+}
+
+impl CodexOAuthQuotaFetcher {
+    /// Builds a fetcher targeting the production endpoint.
+    pub fn new() -> Result<Self, AppError> {
+        Self::with_base_url(CODEX_API_BASE_URL)
+    }
+
+    /// Builds a fetcher targeting a custom base URL (used by mock-server tests).
+    pub fn with_base_url(base_url: &str) -> Result<Self, AppError> {
+        Ok(Self {
+            http: HttpClient::new()?.with_max_retries(0),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// Fetches live quota for a `ChatGPT` OAuth account.
+    ///
+    /// Returns [`AppError::Unsupported`] for API-key accounts (no subscription quota).
+    pub async fn fetch_report(
+        &self,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaReport, AppError> {
+        if auth_mode_of(envelope) == CodexAuthMode::ApiKey {
+            return Err(AppError::Unsupported(
+                "N/A: Codex API-key accounts have no subscription quota".to_owned(),
+            ));
+        }
+        let token = envelope
+            .access_token
+            .as_ref()
+            .filter(|t| !t.expose_secret().trim().is_empty())
+            .ok_or_else(|| {
+                AppError::AuthRequired(format!(
+                    "account {account_id} has no Codex access token; sign in again via the native 'codex' CLI"
+                ))
+            })?;
+        let url = format!("{}{CODEX_USAGE_PATH}", self.base_url);
+        let chatgpt_account = envelope
+            .extra
+            .get(KEY_ACCOUNT_ID)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut headers = vec![("Accept", "application/json")];
+        if let Some(acc) = chatgpt_account {
+            headers.push(("ChatGPT-Account-Id", acc));
+        }
+        let value = fetch_oauth_usage_json(&self.http, &url, token, &headers, "Codex").await?;
+        parse_codex_usage(&value, account_id, now)
+    }
+}
+
+/// Parses a Codex `wham/usage` payload into a [`QuotaReport`].
+///
+/// Reads `rate_limit` (and `code_review_rate_limit` / `additional_rate_limits[]` when
+/// present). Fails when no window is found so callers keep cached quota.
+pub fn parse_codex_usage(
+    value: &Value,
+    account_id: &AccountId,
+    now: DateTime<Utc>,
+) -> Result<QuotaReport, AppError> {
+    let obj = value.as_object().ok_or_else(|| {
+        AppError::InvalidInput("Codex usage payload is not a JSON object".to_owned())
+    })?;
+
+    let mut groups = Vec::new();
+    if let Some(group) = codex_group("codex", "Codex", obj.get("rate_limit"), now) {
+        groups.push(group);
+    }
+    if let Some(group) = codex_group(
+        "code_review",
+        "Code review",
+        obj.get("code_review_rate_limit"),
+        now,
+    ) {
+        groups.push(group);
+    }
+    if let Some(extra) = obj.get("additional_rate_limits").and_then(Value::as_array) {
+        for (idx, item) in extra.iter().enumerate() {
+            let name = item
+                .get("limit_name")
+                .or_else(|| item.get("metered_feature"))
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("extra {idx}"), str::to_owned);
+            let id = format!("extra_{idx}");
+            if let Some(group) = codex_group(&id, &name, item.get("rate_limit"), now) {
+                groups.push(group);
+            }
+        }
+    }
+
+    if groups.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Codex usage payload contained no rate limit windows".to_owned(),
+        ));
+    }
+
+    Ok(QuotaReport {
+        provider: ProviderKind::Codex,
+        account_id: account_id.clone(),
+        groups,
+        fetched_at: now,
+    })
+}
+
+fn codex_bucket_from_window(
+    group_id: &str,
+    key: &str,
+    win: &Value,
+    fallback: QuotaWindow,
+    now: DateTime<Utc>,
+) -> Option<crate::core::QuotaBucket> {
+    if !win.is_object() {
+        return None;
+    }
+    let used = win.get("used_percent").and_then(Value::as_f64)?;
+    let window_secs = win.get("limit_window_seconds").and_then(Value::as_i64);
+    let window = match window_secs {
+        Some(secs) if secs > 0 && secs <= 6 * 3_600 => QuotaWindow::FiveHour,
+        Some(86_400) => QuotaWindow::Daily,
+        Some(604_800) => QuotaWindow::Weekly,
+        Some(secs) if secs > 0 => QuotaWindow::Custom(format!("{secs}s")),
+        _ => fallback,
+    };
+    let reset_at = sanitize_reset(
+        win.get("reset_at")
+            .and_then(Value::as_i64)
+            .and_then(|epoch| DateTime::from_timestamp(epoch, 0)),
+    )
+    .or_else(|| {
+        win.get("reset_after_seconds")
+            .and_then(Value::as_i64)
+            .filter(|&secs| secs > 0)
+            .and_then(|secs| now.checked_add_signed(chrono::Duration::seconds(secs)))
+    });
+    let bucket_id = format!("{group_id}_{key}");
+    let label = key.replace('_', " ");
+    bucket_from_used_pct(&bucket_id, &label, window, used, reset_at)
+}
+
+fn codex_group(
+    id: &str,
+    name: &str,
+    rate_limit: Option<&Value>,
+    now: DateTime<Utc>,
+) -> Option<QuotaGroup> {
+    let rate_limit = rate_limit?.as_object()?;
+    let mut buckets = Vec::new();
+    for (key, fallback) in [
+        ("primary_window", QuotaWindow::FiveHour),
+        ("secondary_window", QuotaWindow::Weekly),
+    ] {
+        let Some(win) = rate_limit.get(key) else {
+            continue;
+        };
+        if let Some(bucket) = codex_bucket_from_window(id, key, win, fallback, now) {
+            buckets.push(bucket);
+        }
+    }
+    for (key, win) in rate_limit {
+        if key == "primary_window" || key == "secondary_window" {
+            continue;
+        }
+        if let Some(bucket) =
+            codex_bucket_from_window(id, key, win, QuotaWindow::Custom(key.clone()), now)
+        {
+            buckets.push(bucket);
+        }
+    }
+    if buckets.is_empty() {
+        return None;
+    }
+    Some(QuotaGroup {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: None,
+        buckets,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
