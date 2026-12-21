@@ -1,0 +1,495 @@
+//! Claude Code (`claude`) provider implementation.
+//!
+//! Supports lossless multi-account switching for Claude Code's OAuth credentials:
+//! - Windows & Linux: `~/.claude/.credentials.json` + `~/.claude.json`
+//! - macOS: Keychain (`Claude Code-credentials`) + `~/.claude.json`
+//!
+//! Preserves sibling keys such as `mcpOAuth` and arbitrary unknown fields inside
+//! both `.credentials.json` and the `claudeAiOauth` object.
+
+use std::path::{Path, PathBuf};
+
+use chrono::DateTime;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Map, Value};
+
+use super::{AccountProvider, IdeSyncSupport, OAuthSupport, ProviderCapabilities, QuotaSupport};
+use crate::core::{
+    AccountId, ActiveCredential, AppError, CredentialEnvelope, CredentialStore, ProviderKind,
+    QuotaReport, RefreshError, TokenRefresher,
+};
+use crate::infra::fs as infra_fs;
+
+/// macOS Keychain service name used by Claude Code.
+pub const CLAUDE_KEYRING_SERVICE: &str = "Claude Code-credentials";
+/// Top-level JSON key inside `.credentials.json` holding OAuth tokens.
+pub const CLAUDE_OAUTH_KEY: &str = "claudeAiOauth";
+/// Top-level JSON key inside `~/.claude.json` holding active account metadata.
+pub const CLAUDE_OAUTH_ACCOUNT_KEY: &str = "oauthAccount";
+
+const ACCESS_TOKEN_KEY: &str = "accessToken";
+const REFRESH_TOKEN_KEY: &str = "refreshToken";
+const EXPIRES_AT_KEY: &str = "expiresAt";
+const EMAIL_ADDRESS_KEY: &str = "emailAddress";
+
+/// Claude Code provider metadata and capability matrix.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ClaudeProvider;
+
+impl AccountProvider for ClaudeProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Claude
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Claude Code"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            quota: QuotaSupport::ExperimentalApi,
+            oauth: OAuthSupport::Supported,
+            ide_sync: IdeSyncSupport::Unsupported,
+        }
+    }
+}
+
+/// Result of attempting to fetch Claude Code quota from an experimental endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaudeQuotaStatus {
+    Available(QuotaReport),
+    Unavailable { reason: String },
+}
+
+/// Safe fallback refresher when no external Claude token refresh endpoint is configured.
+///
+/// Allows [`crate::core::SessionManager`] to run Capture-Before-Switch cleanly so
+/// rotating `refreshToken` values are preserved without fabricating refresh calls.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopClaudeRefresher;
+
+impl TokenRefresher for NoopClaudeRefresher {
+    fn refresh(
+        &self,
+        provider: ProviderKind,
+        _account_id: &AccountId,
+        _envelope: &CredentialEnvelope,
+    ) -> Result<CredentialEnvelope, RefreshError> {
+        if provider != ProviderKind::Claude {
+            return Err(RefreshError::Unsupported(format!(
+                "NoopClaudeRefresher does not support provider {provider}"
+            )));
+        }
+        Err(RefreshError::Unsupported(
+            "no external Claude token refresh endpoint configured".to_owned(),
+        ))
+    }
+}
+
+/// Storage backend for Claude Code OAuth credentials.
+#[derive(Debug, Clone)]
+enum CredentialBackend {
+    File {
+        creds_path: PathBuf,
+    },
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "used on macOS Keychain backend")
+    )]
+    Keychain {
+        service: String,
+        user: String,
+    },
+}
+
+/// Lossless credential store for Claude Code.
+///
+/// - On Windows & Linux, reads/writes `~/.claude/.credentials.json` atomically.
+/// - On macOS, reads/writes Keychain entry `Claude Code-credentials`.
+/// - In tests, use [`ClaudeCredentialStore::with_paths`] to stay isolated in a tempdir.
+#[derive(Debug, Clone)]
+pub struct ClaudeCredentialStore {
+    backend: CredentialBackend,
+    claude_json_path: PathBuf,
+}
+
+impl ClaudeCredentialStore {
+    /// Constructs a store targeting the platform's default Claude Code locations.
+    pub fn default_paths() -> Result<Self, AppError> {
+        let home = dirs::home_dir().ok_or_else(|| {
+            AppError::NotFound("could not determine home directory for Claude Code".to_owned())
+        })?;
+        let claude_json_path = home.join(".claude.json");
+
+        #[cfg(target_os = "macos")]
+        {
+            let user = std::env::var("USER").unwrap_or_else(|_| "claude".to_owned());
+            Ok(Self {
+                backend: CredentialBackend::Keychain {
+                    service: CLAUDE_KEYRING_SERVICE.to_owned(),
+                    user,
+                },
+                claude_json_path,
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let creds_path = home.join(".claude").join(".credentials.json");
+            Ok(Self {
+                backend: CredentialBackend::File { creds_path },
+                claude_json_path,
+            })
+        }
+    }
+
+    /// Constructs a file-backed store with explicit paths (ideal for isolated tests).
+    pub fn with_paths(creds_path: PathBuf, claude_json_path: PathBuf) -> Self {
+        Self {
+            backend: CredentialBackend::File { creds_path },
+            claude_json_path,
+        }
+    }
+
+    /// Returns the `.credentials.json` path when using the file backend.
+    pub fn creds_path(&self) -> Option<&Path> {
+        match &self.backend {
+            CredentialBackend::File { creds_path } => Some(creds_path.as_path()),
+            CredentialBackend::Keychain { .. } => None,
+        }
+    }
+
+    /// Returns the `~/.claude.json` metadata path.
+    pub fn claude_json_path(&self) -> &Path {
+        &self.claude_json_path
+    }
+
+    /// Reads the `oauthAccount` metadata object from `~/.claude.json`, if present.
+    ///
+    /// Returns `Ok(None)` if the file or key does not exist.
+    /// Returns `Err` if `~/.claude.json` exists but is corrupt or not a JSON object.
+    pub fn read_oauth_account(&self) -> Result<Option<Value>, AppError> {
+        let Some(root) = read_json_object_if_exists(&self.claude_json_path)? else {
+            return Ok(None);
+        };
+        Ok(root.get(CLAUDE_OAUTH_ACCOUNT_KEY).cloned())
+    }
+
+    /// Best-effort atomic sync of `oauthAccount` into `~/.claude.json`.
+    ///
+    /// - If `~/.claude.json` does not exist, returns `Ok(())` without creating it.
+    /// - If `~/.claude.json` exists and is valid JSON object, updates only `oauthAccount`,
+    ///   preserving all project and MCP settings untouched.
+    /// - If `~/.claude.json` exists and is corrupt or not an object, returns `Err`
+    ///   without overwriting the file.
+    pub fn sync_oauth_account(&self, oauth_account: &Value) -> Result<(), AppError> {
+        if !self.claude_json_path.exists() {
+            tracing::debug!(
+                path = %self.claude_json_path.display(),
+                "skipping oauthAccount sync because .claude.json does not exist"
+            );
+            return Ok(());
+        }
+
+        let _cj_lock =
+            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+        let Some(mut root) = read_json_object_if_exists(&self.claude_json_path)? else {
+            tracing::debug!(
+                path = %self.claude_json_path.display(),
+                "skipping oauthAccount sync because .claude.json does not exist"
+            );
+            return Ok(());
+        };
+
+        root.insert(CLAUDE_OAUTH_ACCOUNT_KEY.to_owned(), oauth_account.clone());
+        let encoded = serde_json::to_vec_pretty(&Value::Object(root))?;
+        infra_fs::write_atomic(&self.claude_json_path, &encoded)
+    }
+
+    fn read_raw_credentials(&self) -> Result<Option<String>, AppError> {
+        match &self.backend {
+            CredentialBackend::File { creds_path } => match std::fs::read_to_string(creds_path) {
+                Ok(text) => Ok(Some(text)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(AppError::ReadFile {
+                    path: creds_path.clone(),
+                    source,
+                }),
+            },
+            CredentialBackend::Keychain { service, user } => {
+                let entry = keyring::Entry::new(service, user).map_err(|err| {
+                    AppError::Keyring(format!("failed to open Claude keyring entry: {err}"))
+                })?;
+                match entry.get_password() {
+                    Ok(text) => Ok(Some(text)),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(err) => Err(AppError::Keyring(format!(
+                        "failed to read Claude credential from keyring: {err}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn write_raw_credentials(&self, encoded: &[u8]) -> Result<(), AppError> {
+        match &self.backend {
+            CredentialBackend::File { creds_path } => infra_fs::write_atomic(creds_path, encoded),
+            CredentialBackend::Keychain { service, user } => {
+                let text = std::str::from_utf8(encoded).map_err(|err| {
+                    AppError::InvalidInput(format!("Claude credential is not valid UTF-8: {err}"))
+                })?;
+                let entry = keyring::Entry::new(service, user).map_err(|err| {
+                    AppError::Keyring(format!("failed to open Claude keyring entry: {err}"))
+                })?;
+                entry.set_password(text).map_err(|err| {
+                    AppError::Keyring(format!(
+                        "failed to write Claude credential to keyring: {err}"
+                    ))
+                })
+            }
+        }
+    }
+
+    fn read_active_account_id(&self) -> Result<Option<AccountId>, AppError> {
+        let Some(account) = self.read_oauth_account()? else {
+            return Ok(None);
+        };
+        let Some(email) = account
+            .get(EMAIL_ADDRESS_KEY)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AccountId::parse(email)?))
+    }
+}
+
+impl CredentialStore for ClaudeCredentialStore {
+    fn read_active(&self, provider: ProviderKind) -> Result<Option<ActiveCredential>, AppError> {
+        ensure_claude_provider(provider)?;
+
+        let Some(raw) = self.read_raw_credentials()? else {
+            return Ok(None);
+        };
+        let root = parse_json_object(&raw, "Claude credentials")?;
+        let Some(oauth_value) = root.get(CLAUDE_OAUTH_KEY) else {
+            return Ok(None);
+        };
+        let Some(oauth_obj) = oauth_value.as_object() else {
+            return Err(AppError::InvalidInput(format!(
+                "'{CLAUDE_OAUTH_KEY}' in Claude credentials must be a JSON object"
+            )));
+        };
+
+        let envelope = oauth_object_to_envelope(oauth_obj)?;
+        let account_id = self.read_active_account_id()?;
+
+        Ok(Some(ActiveCredential {
+            account_id,
+            envelope,
+        }))
+    }
+
+    fn write_active(
+        &self,
+        provider: ProviderKind,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+    ) -> Result<(), AppError> {
+        ensure_claude_provider(provider)?;
+
+        // Acquire sidecar locks in deterministic order before reading to prevent
+        // concurrent `watch` + `switch` from clobbering `mcpOAuth` or settings.
+        let _creds_lock = match &self.backend {
+            CredentialBackend::File { creds_path } => Some(infra_fs::FileLock::acquire(
+                &infra_fs::sidecar_lock_path(creds_path),
+            )?),
+            CredentialBackend::Keychain { .. } => None,
+        };
+        let _claude_json_lock =
+            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+
+        let mut root = match self.read_raw_credentials()? {
+            Some(raw) => parse_json_object(&raw, "Claude credentials")?,
+            None => Map::new(),
+        };
+
+        if let Some(val) = root.get(CLAUDE_OAUTH_KEY)
+            && !val.is_object()
+        {
+            return Err(AppError::InvalidInput(format!(
+                "'{CLAUDE_OAUTH_KEY}' in Claude credentials must be a JSON object"
+            )));
+        }
+
+        let updated_oauth = envelope_to_oauth_object(envelope);
+        root.insert(CLAUDE_OAUTH_KEY.to_owned(), Value::Object(updated_oauth));
+
+        // Ensure `.claude.json` (if present) is valid before mutating `.credentials.json`.
+        let claude_json_root = read_json_object_if_exists(&self.claude_json_path)?;
+
+        let encoded = serde_json::to_vec_pretty(&Value::Object(root))?;
+        self.write_raw_credentials(&encoded)?;
+
+        if let Some(mut cj_root) = claude_json_root {
+            let current_email = cj_root
+                .get(CLAUDE_OAUTH_ACCOUNT_KEY)
+                .and_then(|v| v.get(EMAIL_ADDRESS_KEY))
+                .and_then(Value::as_str);
+            if current_email != Some(account_id.as_str()) {
+                let mut account_obj = match cj_root.remove(CLAUDE_OAUTH_ACCOUNT_KEY) {
+                    Some(Value::Object(existing)) => existing,
+                    Some(_) | None => Map::new(),
+                };
+                account_obj.insert(
+                    EMAIL_ADDRESS_KEY.to_owned(),
+                    Value::String(account_id.as_str().to_owned()),
+                );
+                cj_root.insert(
+                    CLAUDE_OAUTH_ACCOUNT_KEY.to_owned(),
+                    Value::Object(account_obj),
+                );
+                let cj_encoded = serde_json::to_vec_pretty(&Value::Object(cj_root))?;
+                infra_fs::write_atomic(&self.claude_json_path, &cj_encoded)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ensure_claude_provider(provider: ProviderKind) -> Result<(), AppError> {
+    if provider != ProviderKind::Claude {
+        return Err(AppError::Unsupported(format!(
+            "ClaudeCredentialStore does not support provider {provider}"
+        )));
+    }
+    Ok(())
+}
+
+fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>, AppError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(AppError::ReadFile {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    parse_json_object(&raw, &path.display().to_string()).map(Some)
+}
+
+fn parse_json_object(raw: &str, label: &str) -> Result<Map<String, Value>, AppError> {
+    let value: Value = serde_json::from_str(raw).map_err(|err| {
+        AppError::VaultCorrupt(format!(
+            "{label} is not valid JSON (line {}, column {})",
+            err.line(),
+            err.column()
+        ))
+    })?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(AppError::InvalidInput(format!(
+            "{label} must be a JSON object"
+        ))),
+    }
+}
+
+fn oauth_object_to_envelope(obj: &Map<String, Value>) -> Result<CredentialEnvelope, AppError> {
+    let access_token = extract_secret(obj, ACCESS_TOKEN_KEY);
+    let refresh_token = extract_secret(obj, REFRESH_TOKEN_KEY);
+
+    let expiry = match obj.get(EXPIRES_AT_KEY) {
+        Some(Value::Number(num)) => {
+            let millis = num.as_i64().ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "'{EXPIRES_AT_KEY}' in '{CLAUDE_OAUTH_KEY}' must be an integer timestamp in milliseconds"
+                ))
+            })?;
+            let dt = DateTime::from_timestamp_millis(millis).ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "'{EXPIRES_AT_KEY}' timestamp {millis} is out of range"
+                ))
+            })?;
+            Some(dt)
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(AppError::InvalidInput(format!(
+                "'{EXPIRES_AT_KEY}' in '{CLAUDE_OAUTH_KEY}' must be a numeric millisecond timestamp"
+            )));
+        }
+    };
+
+    let mut extra = Map::new();
+    for (k, v) in obj {
+        if k != ACCESS_TOKEN_KEY && k != REFRESH_TOKEN_KEY && k != EXPIRES_AT_KEY {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(CredentialEnvelope {
+        access_token,
+        refresh_token,
+        id_token: None,
+        expiry,
+        extra,
+    })
+}
+
+fn envelope_to_oauth_object(envelope: &CredentialEnvelope) -> Map<String, Value> {
+    let mut out = Map::new();
+
+    for (k, v) in &envelope.extra {
+        if k != ACCESS_TOKEN_KEY && k != REFRESH_TOKEN_KEY && k != EXPIRES_AT_KEY {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+
+    match &envelope.access_token {
+        Some(token) => {
+            out.insert(
+                ACCESS_TOKEN_KEY.to_owned(),
+                Value::String(token.expose_secret().to_owned()),
+            );
+        }
+        None => {
+            out.remove(ACCESS_TOKEN_KEY);
+        }
+    }
+
+    match &envelope.refresh_token {
+        Some(token) => {
+            out.insert(
+                REFRESH_TOKEN_KEY.to_owned(),
+                Value::String(token.expose_secret().to_owned()),
+            );
+        }
+        None => {
+            out.remove(REFRESH_TOKEN_KEY);
+        }
+    }
+
+    match envelope.expiry {
+        Some(dt) => {
+            out.insert(
+                EXPIRES_AT_KEY.to_owned(),
+                Value::Number(serde_json::Number::from(dt.timestamp_millis())),
+            );
+        }
+        None => {
+            out.remove(EXPIRES_AT_KEY);
+        }
+    }
+
+    out
+}
+
+fn extract_secret(obj: &Map<String, Value>, key: &str) -> Option<SecretString> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(SecretString::from)
+}

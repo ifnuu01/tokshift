@@ -1,0 +1,1616 @@
+//! Command execution handlers bridging [`crate::cli::Cli`] to core domain APIs.
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::task::spawn_blocking;
+use zeroize::Zeroizing;
+
+use super::output::{
+    self, AccountStatusView, QuotaJson, StatusPayload, UsageAccountEntry, UsagePayload,
+};
+use super::{
+    BrowserChoice, Cli, Command, ConfigCommand, ENV_KEY_HEX, ENV_NO_UPDATE_CHECK, LiveSwitchArgs,
+    OutputFormat, RuntimeKeyProvider, RuntimePaths, VaultCommand, load_config_or_default,
+    parse_duration_str,
+};
+use crate::core::cache::QuotaCache;
+use crate::core::guard::{
+    AllowSwap, GuardContext, GuardMode, InspectSwapCoordinator, InspectSwapDeps, WatchConfig,
+    evaluate_guard, inspect_inactive_accounts, run_watch_loop,
+};
+use crate::core::live_switch::{
+    AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, coordinate_live_switch,
+    launch_provider_command,
+};
+use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
+use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
+use crate::core::session::{
+    CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
+    classify_token_health,
+};
+use crate::core::update::{
+    UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
+    is_update_check_disabled,
+};
+use crate::core::vault::{AccountRecord, AccountSource, VaultIntegrity, VaultStore};
+use crate::core::{
+    AccountId, AppConfig, AppError, CredentialEnvelope, GuardConfig, ProviderKind, QuotaReport,
+    TokenHealth,
+};
+use crate::infra::fs as infra_fs;
+use crate::infra::http::HttpClient;
+use crate::infra::ide_sqlite;
+use crate::infra::notify::{DesktopNotifier, NoopNotifier};
+use crate::infra::orca::CliOrcaClient;
+use crate::providers::agy::{
+    AgyKeyringStore, AgyOAuthClient, BrowserOpenMode, OAuthCredentials, OAuthEndpoints,
+    ensure_default_auth_method,
+};
+use crate::providers::claude::{ClaudeCredentialStore, NoopClaudeRefresher};
+use crate::providers::codex::{CodexCredentialStore, api_key_account_id, envelope_from_api_key};
+
+const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
+
+/// No-op token refresher for Codex so `SessionManager` still performs
+/// Capture-Before-Switch without inventing an unconfigured OAuth endpoint.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct NoopCodexRefresher;
+
+impl TokenRefresher for NoopCodexRefresher {
+    fn refresh(
+        &self,
+        _provider: ProviderKind,
+        _account_id: &AccountId,
+        _envelope: &CredentialEnvelope,
+    ) -> Result<CredentialEnvelope, RefreshError> {
+        Err(RefreshError::Unsupported(
+            "no external Codex token refresh endpoint configured".to_owned(),
+        ))
+    }
+}
+
+/// Dispatches a parsed [`Cli`] invocation to its command handler.
+pub async fn execute(cli: &Cli) -> Result<ExitCode> {
+    let provider = cli.provider.to_kind();
+    let paths = RuntimePaths::resolve();
+
+    let Some(command) = &cli.command else {
+        let res = if cli.effective_format() == OutputFormat::Json
+            || !std::io::stdin().is_terminal()
+            || !std::io::stdout().is_terminal()
+        {
+            cmd_status(cli, provider, &paths)
+        } else {
+            super::tui_bridge::launch(cli, provider, &paths).await
+        };
+        return res.map(|()| ExitCode::SUCCESS);
+    };
+
+    let is_update_cmd = matches!(command, Command::Update { .. });
+    let outcome: Result<ExitCode> = match command {
+        Command::Status => cmd_status(cli, provider, &paths).map(|()| ExitCode::SUCCESS),
+        Command::Switch {
+            target,
+            source,
+            live,
+        } => cmd_switch(cli, provider, &paths, target, source.to_core(), live),
+        Command::Best { live } => cmd_best(cli, provider, &paths, live),
+        Command::Next { live } => cmd_next(cli, provider, &paths, live),
+        Command::Run { args } => cmd_run(provider, args),
+        Command::Usage { target, all } => cmd_usage(cli, provider, &paths, target.as_deref(), *all)
+            .await
+            .map(|()| ExitCode::SUCCESS),
+        Command::Add {
+            token,
+            token_stdin,
+            browser,
+        } => cmd_add(
+            cli,
+            provider,
+            &paths,
+            token.as_deref(),
+            *token_stdin,
+            *browser,
+        )
+        .await
+        .map(|()| ExitCode::SUCCESS),
+        Command::Sync => cmd_sync(cli, provider, &paths)
+            .await
+            .map(|()| ExitCode::SUCCESS),
+        Command::Remove { target } => {
+            cmd_remove(cli, provider, &paths, target).map(|()| ExitCode::SUCCESS)
+        }
+        Command::Guard { threshold, dry_run } => {
+            cmd_guard(cli, provider, &paths, *threshold, *dry_run)
+                .await
+                .map(|()| ExitCode::SUCCESS)
+        }
+        Command::Watch {
+            interval,
+            threshold,
+            dry_run,
+            once,
+        } => cmd_watch(cli, provider, &paths, interval, *threshold, *dry_run, *once)
+            .await
+            .map(|()| ExitCode::SUCCESS),
+        Command::Vault {
+            command: VaultCommand::Check,
+        } => cmd_vault_check(cli, &paths).map(|()| ExitCode::SUCCESS),
+        Command::Config {
+            command: ConfigCommand::Show,
+        } => {
+            let config = load_config_or_default(&paths)?;
+            output::render_config_show(cli, &config).map(|()| ExitCode::SUCCESS)
+        }
+        Command::Config {
+            command: ConfigCommand::Path,
+        } => output::render_config_path(cli, &paths).map(|()| ExitCode::SUCCESS),
+        Command::Update { check: _ } => cmd_update(cli, &paths).await.map(|()| ExitCode::SUCCESS),
+    };
+
+    if outcome.is_ok() && !is_update_cmd && !matches!(command, Command::Run { .. }) {
+        maybe_print_update_hint(cli, &paths);
+    }
+
+    outcome
+}
+
+pub(super) fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvider>> {
+    let key_provider = RuntimeKeyProvider::from_env()?;
+    paths.migrate_legacy_vault_if_needed(&key_provider)?;
+    Ok(VaultStore::new(paths.vault.clone(), key_provider))
+}
+
+fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
+    QuotaCache::new(
+        paths.cache.clone(),
+        Duration::from_secs(config.quota.cache_ttl_secs),
+    )
+}
+
+pub(super) fn is_isolated_mode() -> bool {
+    std::env::var_os(ENV_KEY_HEX).is_some_and(|v| !v.is_empty())
+}
+
+pub(super) fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
+    if is_isolated_mode() {
+        return None;
+    }
+    match provider {
+        ProviderKind::Agy => AgyKeyringStore::default()
+            .read_active(provider)
+            .ok()
+            .flatten()
+            .and_then(|active| active.account_id),
+        ProviderKind::Claude => ClaudeCredentialStore::default_paths()
+            .ok()
+            .and_then(|store| store.read_active(provider).ok().flatten())
+            .and_then(|active| active.account_id),
+        ProviderKind::Codex => CodexCredentialStore::default_paths()
+            .ok()
+            .and_then(|store| store.read_active(provider).ok().flatten())
+            .and_then(|active| active.account_id),
+    }
+}
+
+fn load_accounts_or_empty(
+    vault: &VaultStore<RuntimeKeyProvider>,
+    provider: ProviderKind,
+) -> Result<Vec<AccountRecord>> {
+    if !vault.path().exists() {
+        return Ok(Vec::new());
+    }
+    Ok(vault.list(provider)?)
+}
+
+fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a AccountRecord> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("target account must not be empty".to_owned()).into());
+    }
+
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let index = trimmed
+            .parse::<usize>()
+            .with_context(|| format!("invalid account index {trimmed:?}"))?;
+        return index
+            .checked_sub(1)
+            .and_then(|zero_based| accounts.get(zero_based))
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "no account #{index} in vault (see `agy-switch status`)"
+                ))
+                .into()
+            });
+    }
+
+    let account_id = AccountId::parse(trimmed)?;
+    accounts
+        .iter()
+        .find(|acc| acc.id == account_id)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "account {account_id} not found in vault (see `agy-switch status`)"
+            ))
+            .into()
+        })
+}
+
+fn map_switch_error(err: AppError) -> anyhow::Error {
+    match err {
+        AppError::AuthRequired(reason) => AppError::AuthRequired(format!(
+            "{reason}; run `agy-switch add` to re-login, or pass `--force`"
+        ))
+        .into(),
+        other => other.into(),
+    }
+}
+
+fn build_oauth_client() -> Result<AgyOAuthClient> {
+    let http = HttpClient::new()?;
+    Ok(AgyOAuthClient::new(
+        http,
+        OAuthEndpoints::default(),
+        OAuthCredentials::from_env_or_default(),
+    ))
+}
+
+pub(super) fn switch_provider_account(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target_id: &AccountId,
+    force: bool,
+    source: SwitchSource,
+) -> Result<crate::core::session::SwitchOutcome> {
+    let _switch_lock = infra_fs::FileLock::acquire(&paths.provider_switch_lock_path(provider))?;
+    let vault = open_vault(paths)?;
+    let opts = SwitchOptions {
+        force,
+        source,
+        ..SwitchOptions::default()
+    };
+    let now = Utc::now();
+
+    let outcome = match provider {
+        ProviderKind::Agy => {
+            let store = AgyKeyringStore::default();
+            let refresher = build_oauth_client()?;
+            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+            session.switch_to(provider, target_id, now, opts)
+        }
+        ProviderKind::Claude => {
+            let store = ClaudeCredentialStore::default_paths()?;
+            let refresher = NoopClaudeRefresher;
+            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+            session.switch_to(provider, target_id, now, opts)
+        }
+        ProviderKind::Codex => {
+            let store = CodexCredentialStore::default_paths()?;
+            let refresher = NoopCodexRefresher;
+            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+            session.switch_to(provider, target_id, now, opts)
+        }
+    }
+    .map_err(map_switch_error)?;
+
+    if provider == ProviderKind::Agy {
+        let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
+        if let Err(err) = coord.note_user_switch(&outcome.account_id) {
+            tracing::warn!(error = %err, "failed to record user switch on inspect_swap marker");
+        }
+    }
+
+    Ok(outcome)
+}
+
+fn build_live_switch_options(cli: &Cli, live: &LiveSwitchArgs) -> Result<LiveSwitchOptions> {
+    let opts = LiveSwitchOptions {
+        no_reload_server: live.no_reload_server,
+        force_server_restart: cli.force,
+        resume: live.resume,
+        conversation_id: live.conversation.clone(),
+        reload_orca: live.reload_orca,
+        orca_terminal: live.orca_terminal.clone(),
+        caller_handle: std::env::var("ORCA_TERMINAL_HANDLE").ok(),
+        current_workspace: std::env::current_dir().ok(),
+        orca_delay: DEFAULT_ORCA_RELOAD_DELAY,
+    };
+    opts.validate()?;
+    Ok(opts)
+}
+
+fn build_session_and_switch(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target_id: &AccountId,
+    source: SwitchSource,
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let live_opts = build_live_switch_options(cli, live)?;
+    let outcome = switch_provider_account(provider, paths, target_id, cli.force, source)?;
+    let server_reloader = AgyServerReloader::default();
+    let orca_client = CliOrcaClient::default();
+    let report = coordinate_live_switch(provider, &live_opts, &server_reloader, &orca_client)?;
+    output::render_switch(cli, &outcome, Some(&report))?;
+
+    if let Some(resume_args) = &report.resume_command {
+        Ok(launch_provider_command(provider, resume_args)?)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn cmd_run(provider: ProviderKind, args: &[String]) -> Result<ExitCode> {
+    Ok(launch_provider_command(provider, args)?)
+}
+
+fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    let config = load_config_or_default(paths)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let cache = open_cache(paths, &config);
+    let active_id = read_active_email(provider);
+    let now = Utc::now();
+
+    let rows: Vec<AccountStatusView> = accounts
+        .iter()
+        .enumerate()
+        .map(|(idx, acc)| {
+            let is_active = active_id.as_ref() == Some(&acc.id);
+            let token_health = classify_token_health(
+                &acc.envelope,
+                now,
+                SwitchOptions::default().expiring_soon_threshold_secs,
+            );
+            let quota = cache
+                .get_stale(provider, &acc.id)
+                .map(|report| QuotaJson::from_report(&report, &config.scoring));
+            AccountStatusView {
+                index: idx + 1,
+                email: acc.id.as_str().to_owned(),
+                name: acc.display_name.clone(),
+                source: acc.source.clone(),
+                active: is_active,
+                token_health,
+                quota,
+            }
+        })
+        .collect();
+
+    let payload = StatusPayload {
+        status: "ok",
+        provider,
+        active: active_id.map(|id| id.as_str().to_owned()),
+        total: rows.len(),
+        accounts: rows,
+    };
+    output::render_status(cli, &payload)
+}
+
+fn cmd_switch(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target: &str,
+    source: SwitchSource,
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let _ = build_live_switch_options(cli, live)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let record = resolve_target(&accounts, target)?;
+    build_session_and_switch(cli, provider, paths, &record.id, source, live)
+}
+
+fn cmd_best(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let _ = build_live_switch_options(cli, live)?;
+    let config = load_config_or_default(paths)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let cache = open_cache(paths, &config);
+    let now = Utc::now();
+
+    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = accounts
+        .iter()
+        .filter_map(|acc| {
+            let report = cache.get_stale(provider, &acc.id)?;
+            let health = classify_token_health(
+                &acc.envelope,
+                now,
+                SwitchOptions::default().expiring_soon_threshold_secs,
+            );
+            Some((acc.id.clone(), health, report))
+        })
+        .collect();
+
+    let candidates: Vec<AccountCandidate<'_>> = prepared
+        .iter()
+        .map(|(id, health, report)| AccountCandidate {
+            account_id: id,
+            health,
+            report,
+            excluded: false,
+        })
+        .collect();
+
+    let best = find_best_account(&candidates, &config.scoring).ok_or_else(|| {
+        AppError::NotFound(
+            "no eligible healthy account with cached quota found (run `agy-switch usage --all`)"
+                .to_owned(),
+        )
+    })?;
+
+    build_session_and_switch(
+        cli,
+        provider,
+        paths,
+        &best.account_id,
+        SwitchSource::Cli,
+        live,
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NextSelection {
+    SwitchTo(AccountId),
+    AlreadyOnlyAccount(AccountId),
+}
+
+fn select_next_account(
+    accounts: &[AccountRecord],
+    active_id: Option<&AccountId>,
+    now: chrono::DateTime<Utc>,
+) -> Result<NextSelection, AppError> {
+    let Some(first) = accounts.first() else {
+        return Err(AppError::NotFound(
+            "no accounts in vault (run `agy-switch add` or `agy-switch sync`)".to_owned(),
+        ));
+    };
+
+    if accounts.len() == 1 {
+        return Ok(NextSelection::AlreadyOnlyAccount(first.id.clone()));
+    }
+
+    let threshold = SwitchOptions::default().expiring_soon_threshold_secs;
+    let current_pos = active_id.and_then(|id| accounts.iter().position(|a| a.id == *id));
+    let start_pos = current_pos.map_or(0, |pos| (pos + 1) % accounts.len());
+
+    for offset in 0..accounts.len() {
+        let idx = (start_pos + offset) % accounts.len();
+        let Some(candidate) = accounts.get(idx) else {
+            continue;
+        };
+        if current_pos == Some(idx) {
+            return Ok(NextSelection::AlreadyOnlyAccount(candidate.id.clone()));
+        }
+        let health = classify_token_health(&candidate.envelope, now, threshold);
+        if !health.needs_reauth() {
+            return Ok(NextSelection::SwitchTo(candidate.id.clone()));
+        }
+    }
+
+    Err(AppError::AuthRequired(
+        "all accounts require re-authentication (run `agy-switch add`)".to_owned(),
+    ))
+}
+
+fn cmd_next(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    live: &LiveSwitchArgs,
+) -> Result<ExitCode> {
+    let _ = build_live_switch_options(cli, live)?;
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let active_id = read_active_email(provider);
+
+    match select_next_account(&accounts, active_id.as_ref(), Utc::now())? {
+        NextSelection::SwitchTo(target_id) => {
+            build_session_and_switch(cli, provider, paths, &target_id, SwitchSource::Cli, live)
+        }
+        NextSelection::AlreadyOnlyAccount(id) => {
+            if cli.effective_format() == OutputFormat::Json {
+                output::write_json(&serde_json::json!({
+                    "status": "ok",
+                    "provider": provider,
+                    "email": id.as_str(),
+                    "unchanged": true,
+                    "message": "no other eligible account to switch to"
+                }))?;
+            } else {
+                output::write_stdout_line(&format!(
+                    "Only eligible account is {id}; staying on current account."
+                ))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+async fn cmd_usage(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    target: Option<&str>,
+    all: bool,
+) -> Result<()> {
+    let init_paths = paths.clone();
+    let (config, vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
+        let config = load_config_or_default(&init_paths)?;
+        let vault = Arc::new(open_vault(&init_paths)?);
+        let accounts = load_accounts_or_empty(&vault, provider)?;
+        let active_id = read_active_email(provider);
+        Ok((config, vault, accounts, active_id))
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("usage init task failed: {err}")))??;
+
+    let cache = Arc::new(open_cache(paths, &config));
+    let now = Utc::now();
+
+    let selected: Vec<AccountRecord> = if let Some(raw_target) = target {
+        vec![resolve_target(&accounts, raw_target)?.clone()]
+    } else if all || active_id.is_none() {
+        accounts.clone()
+    } else {
+        accounts
+            .iter()
+            .filter(|a| active_id.as_ref() == Some(&a.id))
+            .cloned()
+            .collect()
+    };
+
+    let fetcher = AgyCliQuotaFetcher::default();
+    let mut reports_by_id: std::collections::HashMap<AccountId, QuotaReport> =
+        std::collections::HashMap::new();
+    let mut inactive_needing_inspect: Vec<AccountRecord> = Vec::new();
+
+    for acc in &selected {
+        let is_active = active_id.as_ref() == Some(&acc.id);
+        let fresh = {
+            let cache_clone = Arc::clone(&cache);
+            let id_clone = acc.id.clone();
+            spawn_blocking(move || cache_clone.get_fresh(provider, &id_clone, now))
+                .await
+                .ok()
+                .flatten()
+        };
+
+        if let Some(report) = fresh {
+            reports_by_id.insert(acc.id.clone(), report);
+            continue;
+        }
+
+        if is_active && provider == ProviderKind::Agy {
+            match fetcher.fetch_quota(&acc.id, now).await {
+                Ok(live) => {
+                    let cache_clone = Arc::clone(&cache);
+                    let live_clone = live.clone();
+                    let _ = spawn_blocking(move || {
+                        let _ = cache_clone.insert(live_clone, now);
+                    })
+                    .await;
+                    reports_by_id.insert(acc.id.clone(), live);
+                }
+                Err(err) => {
+                    tracing::warn!(account = %acc.id, error = %err, "live quota fetch failed; falling back to cache");
+                }
+            }
+        } else if provider == ProviderKind::Agy && !is_isolated_mode() {
+            inactive_needing_inspect.push(acc.clone());
+        }
+    }
+
+    if !inactive_needing_inspect.is_empty()
+        && let Some(orig_active) = active_id.clone()
+    {
+        inspect_inactive_for_usage(
+            cli,
+            paths,
+            provider,
+            Arc::clone(&vault),
+            Arc::clone(&cache),
+            &fetcher,
+            orig_active,
+            &inactive_needing_inspect,
+            &mut reports_by_id,
+        )
+        .await?;
+    }
+
+    let payload = build_usage_payload(
+        provider,
+        &selected,
+        active_id,
+        &cache,
+        &mut reports_by_id,
+        &config,
+    )
+    .await;
+    output::render_usage(cli, &payload)
+}
+
+async fn build_usage_payload(
+    provider: ProviderKind,
+    selected: &[AccountRecord],
+    active_id: Option<AccountId>,
+    cache: &Arc<QuotaCache>,
+    reports_by_id: &mut std::collections::HashMap<AccountId, QuotaReport>,
+    config: &AppConfig,
+) -> UsagePayload {
+    let mut entries = Vec::with_capacity(selected.len());
+    for acc in selected {
+        let is_active = active_id.as_ref() == Some(&acc.id);
+        let report = if let Some(r) = reports_by_id.remove(&acc.id) {
+            Some(r)
+        } else {
+            let cache_clone = Arc::clone(cache);
+            let id_clone = acc.id.clone();
+            spawn_blocking(move || cache_clone.get_stale(provider, &id_clone))
+                .await
+                .ok()
+                .flatten()
+        };
+
+        entries.push(UsageAccountEntry {
+            email: acc.id.as_str().to_owned(),
+            active: is_active,
+            quota: report.map(|r| QuotaJson::from_report(&r, &config.scoring)),
+        });
+    }
+
+    let primary = entries
+        .iter()
+        .find(|e| e.active && e.quota.is_some())
+        .or_else(|| (entries.len() == 1).then(|| entries.first()).flatten())
+        .and_then(|e| e.quota.clone());
+
+    UsagePayload {
+        status: "ok",
+        provider,
+        active: active_id.map(|id| id.as_str().to_owned()),
+        email: primary.as_ref().map(|q| q.email.clone()),
+        groups: primary.as_ref().map(|q| q.groups.clone()),
+        lowest_limit: primary.as_ref().map(|q| q.lowest_limit),
+        weighted_pct: primary.as_ref().map(|q| q.weighted_pct),
+        last_checked: primary.as_ref().map(|q| q.last_checked),
+        quota: primary,
+        accounts: entries,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling usage inspect dependencies"
+)]
+async fn inspect_inactive_for_usage(
+    cli: &Cli,
+    paths: &RuntimePaths,
+    provider: ProviderKind,
+    vault: Arc<VaultStore<RuntimeKeyProvider>>,
+    cache: Arc<QuotaCache>,
+    fetcher: &AgyCliQuotaFetcher,
+    original_active: AccountId,
+    targets: &[AccountRecord],
+    reports_by_id: &mut std::collections::HashMap<AccountId, QuotaReport>,
+) -> Result<()> {
+    let allow = if cli.force {
+        AllowSwap::Force
+    } else {
+        AllowSwap::OnlyIfIdle
+    };
+    let summary = inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::new(InspectSwapCoordinator::new(paths.inspect_swap_path())),
+            vault,
+            store: Arc::new(AgyKeyringStore::default()),
+            cache,
+            fetcher,
+            provider,
+            original_active,
+            allow,
+            switch_lock_path: paths.provider_switch_lock_path(provider),
+        },
+        targets,
+    )
+    .await?;
+
+    if let Some(pids) = summary.blocked_pids {
+        tracing::warn!(
+            ?pids,
+            "skipping inactive account inspection while agy is running (pass --force to override)"
+        );
+        if !cli.silent && cli.effective_format() != OutputFormat::Json {
+            eprintln!(
+                "warning: active agy process(es) detected ({}); showing cached quota for inactive accounts (pass --force to inspect)",
+                pids.iter()
+                    .take(5)
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    if let Some(holder_pid) = summary.busy_holder_pid {
+        tracing::warn!(
+            holder_pid,
+            "skipping inactive account inspection because another inspect-swap is active"
+        );
+    }
+    for (id, err) in summary.errors {
+        tracing::warn!(account = %id, error = %err, "inactive quota inspection failed; falling back to cache");
+    }
+    for (id, report) in summary.reports {
+        reports_by_id.insert(id, report);
+    }
+    Ok(())
+}
+
+fn import_active_session<K, C>(
+    vault: &VaultStore<K>,
+    store: &C,
+    provider: ProviderKind,
+    now: chrono::DateTime<Utc>,
+) -> Result<AccountId, AppError>
+where
+    K: crate::infra::crypto::KeyProvider,
+    C: CredentialStore,
+{
+    let active = store.read_active(provider)?.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "no active {provider} session found; sign in via the native '{provider}' CLI first"
+        ))
+    })?;
+    let id = active.account_id.ok_or_else(|| {
+        AppError::AuthRequired(format!(
+            "could not determine account id from active {provider} session"
+        ))
+    })?;
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider,
+        display_name: None,
+        source: AccountSource::Cli,
+        envelope: active.envelope,
+        last_updated: now,
+    })?;
+    Ok(id)
+}
+
+fn render_added_account(
+    cli: &Cli,
+    provider: ProviderKind,
+    id: &AccountId,
+    source: &str,
+    label: &str,
+) -> Result<()> {
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "email": id.as_str(),
+            "source": source
+        }))
+    } else {
+        output::write_stdout_line(&format!("Added account {id} ({label})."))
+    }
+}
+
+fn cmd_add_codex_api_key(
+    cli: &Cli,
+    vault: &VaultStore<RuntimeKeyProvider>,
+    raw_key: &SecretString,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let trimmed = raw_key.expose_secret().trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("API key must not be empty".to_owned()).into());
+    }
+    let id = api_key_account_id(trimmed)?;
+    let envelope = envelope_from_api_key(SecretString::from(trimmed.to_owned()));
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider: ProviderKind::Codex,
+        display_name: Some("Codex API Key".to_owned()),
+        source: AccountSource::Manual,
+        envelope,
+        last_updated: now,
+    })?;
+    render_added_account(cli, ProviderKind::Codex, &id, "manual", "Codex API key")
+}
+
+async fn cmd_add_agy_token(
+    cli: &Cli,
+    vault: &VaultStore<RuntimeKeyProvider>,
+    raw_token: &SecretString,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let trimmed = raw_token.expose_secret().trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("refresh token must not be empty".to_owned()).into());
+    }
+    let mut envelope = CredentialEnvelope {
+        refresh_token: Some(SecretString::from(trimmed.to_owned())),
+        ..CredentialEnvelope::default()
+    };
+    let oauth = build_oauth_client()?;
+    envelope = oauth
+        .refresh_async(&envelope)
+        .await
+        .map_err(|err| match err {
+            crate::core::RefreshError::NeedsReauth { reason } => AppError::AuthRequired(format!(
+                "{reason}; verify the token or run `agy-switch add` to login via browser"
+            )),
+            crate::core::RefreshError::Transient { reason } => AppError::Transient(reason),
+            crate::core::RefreshError::Unsupported(reason) => AppError::Unsupported(reason),
+        })?;
+    ensure_default_auth_method(&mut envelope);
+    let jwt_email = envelope
+        .id_token
+        .as_ref()
+        .and_then(|t| crate::providers::agy::decode_jwt_email(t.expose_secret()));
+    let email = if let Some(found) = jwt_email {
+        found
+    } else {
+        let access = envelope.access_token.as_ref().ok_or_else(|| {
+            AppError::AuthRequired("could not determine account email from token".to_owned())
+        })?;
+        oauth.fetch_userinfo(access).await?.email
+    };
+    let id = AccountId::parse(&email)?;
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider: ProviderKind::Agy,
+        display_name: None,
+        source: AccountSource::Manual,
+        envelope,
+        last_updated: now,
+    })?;
+    render_added_account(cli, ProviderKind::Agy, &id, "manual", "manual token")
+}
+
+fn read_token_from_stdin() -> Result<SecretString, AppError> {
+    if !io::stdin().is_terminal() {
+        let mut buf = Zeroizing::new(Vec::new());
+        io::stdin()
+            .take(MAX_STDIN_TOKEN_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_STDIN_TOKEN_BYTES {
+            return Err(AppError::InvalidInput(
+                "stdin token exceeds maximum allowed size of 64 KiB".to_owned(),
+            ));
+        }
+        let text =
+            Zeroizing::new(String::from_utf8(buf.to_vec()).map_err(|_| {
+                AppError::InvalidInput("stdin token must be valid UTF-8".to_owned())
+            })?);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "token read from stdin must not be empty".to_owned(),
+            ));
+        }
+        return Ok(SecretString::from(trimmed.to_owned()));
+    }
+
+    read_hidden_prompt("Enter token/API key (input hidden): ")
+}
+
+fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
+    use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::terminal;
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "{prompt}");
+        let _ = stderr.flush();
+    }
+
+    terminal::enable_raw_mode()?;
+    let raw_guard = RawModeGuard;
+    let mut secret = Zeroizing::new(String::new());
+
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                drop(raw_guard);
+                let _ = writeln!(io::stderr().lock());
+                return Err(AppError::InvalidInput("token input cancelled".to_owned()));
+            }
+            match key.code {
+                KeyCode::Enter => break,
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
+                KeyCode::Char(ch) => {
+                    if u64::try_from(secret.len()).unwrap_or(u64::MAX) >= MAX_STDIN_TOKEN_BYTES {
+                        return Err(AppError::InvalidInput(
+                            "token exceeds maximum allowed size of 64 KiB".to_owned(),
+                        ));
+                    }
+                    secret.push(ch);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    drop(raw_guard);
+    let _ = writeln!(io::stderr().lock());
+
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "token input must not be empty".to_owned(),
+        ));
+    }
+    Ok(SecretString::from(trimmed.to_owned()))
+}
+
+async fn cmd_add(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    token_arg: Option<&str>,
+    token_stdin: bool,
+    browser: BrowserChoice,
+) -> Result<()> {
+    let manual_token: Option<SecretString> = if token_stdin {
+        Some(read_token_from_stdin()?)
+    } else if let Some(raw_arg) = token_arg {
+        eprintln!(
+            "warning: passing --token on the command line may expose secrets in process listings and shell history; prefer --token-stdin"
+        );
+        Some(SecretString::from(raw_arg.to_owned()))
+    } else {
+        None
+    };
+
+    let vault = open_vault(paths)?;
+    let now = Utc::now();
+
+    match provider {
+        ProviderKind::Codex => {
+            if let Some(ref raw_key) = manual_token {
+                return cmd_add_codex_api_key(cli, &vault, raw_key, now);
+            }
+            let store = CodexCredentialStore::default_paths()?;
+            let id = import_active_session(&vault, &store, provider, now)?;
+            return render_added_account(
+                cli,
+                provider,
+                &id,
+                "cli",
+                "imported active codex session",
+            );
+        }
+        ProviderKind::Claude => {
+            if manual_token.is_some() {
+                return Err(AppError::Unsupported(
+                    "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `agy-switch --provider claude add`".to_owned(),
+                )
+                .into());
+            }
+            let store = ClaudeCredentialStore::default_paths()?;
+            let id = import_active_session(&vault, &store, provider, now)?;
+            return render_added_account(
+                cli,
+                provider,
+                &id,
+                "cli",
+                "imported active claude session",
+            );
+        }
+        ProviderKind::Agy => {}
+    }
+
+    if let Some(ref raw_token) = manual_token {
+        return cmd_add_agy_token(cli, &vault, raw_token, now).await;
+    }
+
+    let open_mode = match browser {
+        BrowserChoice::Default => BrowserOpenMode::OpenDefault,
+        BrowserChoice::None => BrowserOpenMode::PrintOnly,
+    };
+    let oauth = build_oauth_client()?;
+    let (id, envelope) = oauth.browser_login_with_mode(open_mode).await?;
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider,
+        display_name: None,
+        source: AccountSource::Oauth,
+        envelope,
+        last_updated: now,
+    })?;
+    render_added_account(cli, provider, &id, "oauth", "OAuth")
+}
+
+async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    if provider != ProviderKind::Agy {
+        return Err(AppError::Unsupported(format!(
+            "IDE sync is not supported for provider '{provider}'"
+        ))
+        .into());
+    }
+    let ide_paths = ide_sqlite::find_ide_paths()?;
+    let decrypted = ide_sqlite::read_and_decrypt_ide_accounts(ide_paths).await?;
+
+    let vault_paths = paths.clone();
+    let report = spawn_blocking(move || -> Result<ide_sqlite::IdeSyncReport> {
+        let vault = open_vault(&vault_paths)?;
+        if decrypted.accounts.is_empty() {
+            return Ok(ide_sqlite::IdeSyncReport {
+                discovered: decrypted.discovered,
+                skipped: decrypted.skipped,
+                ..ide_sqlite::IdeSyncReport::default()
+            });
+        }
+        let report = vault.mutate(|data| {
+            Ok(ide_sqlite::merge_ide_accounts_into_vault(
+                decrypted,
+                data,
+                provider,
+                Utc::now(),
+            ))
+        })?;
+        Ok(report)
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("ide sync vault task failed: {err}")))??;
+
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "discovered": report.discovered,
+            "added": report.added,
+            "updated": report.updated,
+            "preserved": report.preserved,
+            "skipped": report.skipped
+        }))
+    } else {
+        output::write_stdout_line(&format!(
+            "IDE sync complete: {} discovered, {} added, {} updated, {} preserved, {} skipped.",
+            report.discovered, report.added, report.updated, report.preserved, report.skipped
+        ))
+    }
+}
+
+fn cmd_remove(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths, target: &str) -> Result<()> {
+    let vault = open_vault(paths)?;
+    let accounts = load_accounts_or_empty(&vault, provider)?;
+    let record = resolve_target(&accounts, target)?;
+    let removed_id = record.id.clone();
+    vault.remove(provider, &removed_id)?;
+
+    if cli.effective_format() == OutputFormat::Json {
+        output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": provider,
+            "removed": removed_id.as_str()
+        }))
+    } else {
+        output::write_stdout_line(&format!("Removed account {removed_id}."))
+    }
+}
+
+async fn cmd_guard(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    threshold: Option<f64>,
+    dry_run: bool,
+) -> Result<()> {
+    let mut config = load_config_or_default(paths)?;
+    if let Some(pct) = threshold {
+        config.guard.threshold_pct = pct;
+        config.validate()?;
+    }
+    let mode = if dry_run {
+        GuardMode::DryRun
+    } else {
+        GuardMode::Apply
+    };
+
+    let (decision, lowest_limit) = run_guard_cycle(cli, provider, paths, &config, mode).await?;
+    output::render_guard(cli, &decision, lowest_limit)
+}
+
+async fn run_guard_cycle(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+    mode: GuardMode,
+) -> Result<(crate::core::guard::GuardDecision, Option<f64>)> {
+    let init_paths = paths.clone();
+    let (vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
+        let vault = Arc::new(open_vault(&init_paths)?);
+        let accounts = load_accounts_or_empty(&vault, provider)?;
+        let active_id = read_active_email(provider).ok_or_else(|| {
+            AppError::NotFound("no active account detected in OS credential store".to_owned())
+        })?;
+        Ok((vault, accounts, active_id))
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("guard init task failed: {err}")))??;
+
+    let cache = Arc::new(open_cache(paths, config));
+    let now = Utc::now();
+
+    let fetcher = AgyCliQuotaFetcher::default();
+    let active_report =
+        fetch_active_guard_report(provider, &fetcher, &cache, &active_id, now).await?;
+
+    let current_lowest = score_report(&active_report, &config.scoring).lowest_pct;
+    let guard_cfg = GuardConfig {
+        threshold_pct: config.guard.threshold_pct,
+        target_group: config.guard.target_group.clone(),
+    };
+    let active_pct =
+        crate::core::guard::effective_guard_pct(&active_report, &guard_cfg, &config.scoring);
+
+    // If active account is low on agy, inspect inactive accounts lacking fresh cached quota.
+    if provider == ProviderKind::Agy
+        && !is_isolated_mode()
+        && active_pct.is_some_and(|pct| pct <= config.guard.threshold_pct)
+    {
+        inspect_stale_inactives_for_guard(
+            cli, paths, provider, &vault, &cache, &fetcher, &active_id, &accounts, now,
+        )
+        .await;
+    }
+
+    let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = {
+        let cache_clone = Arc::clone(&cache);
+        let active_clone = active_id.clone();
+        let active_rep_clone = active_report.clone();
+        spawn_blocking(move || {
+            accounts
+                .iter()
+                .filter_map(|acc| {
+                    let report = if acc.id == active_clone {
+                        active_rep_clone.clone()
+                    } else {
+                        cache_clone.get_stale(provider, &acc.id)?
+                    };
+                    let health = classify_token_health(
+                        &acc.envelope,
+                        now,
+                        SwitchOptions::default().expiring_soon_threshold_secs,
+                    );
+                    Some((acc.id.clone(), health, report))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|err| AppError::Transient(format!("guard cache read task failed: {err}")))?
+    };
+
+    let candidates: Vec<AccountCandidate<'_>> = prepared
+        .iter()
+        .map(|(id, health, report)| AccountCandidate {
+            account_id: id,
+            health,
+            report,
+            excluded: false,
+        })
+        .collect();
+
+    let decision = evaluate_guard(&GuardContext {
+        active_id: &active_id,
+        active_report: &active_report,
+        candidates: &candidates,
+        guard: &guard_cfg,
+        scoring: &config.scoring,
+        mode,
+        now,
+    });
+
+    if let crate::core::guard::GuardDecision::Switch { ref target, .. } = decision {
+        let switch_paths = paths.clone();
+        let target_clone = target.clone();
+        let force = cli.force;
+        spawn_blocking(move || {
+            switch_provider_account(
+                provider,
+                &switch_paths,
+                &target_clone,
+                force,
+                SwitchSource::Cli,
+            )
+        })
+        .await
+        .map_err(|err| AppError::Transient(format!("guard switch task failed: {err}")))??;
+    }
+
+    Ok((decision, Some(current_lowest)))
+}
+
+async fn fetch_active_guard_report(
+    provider: ProviderKind,
+    fetcher: &AgyCliQuotaFetcher,
+    cache: &Arc<QuotaCache>,
+    active_id: &AccountId,
+    now: chrono::DateTime<Utc>,
+) -> Result<QuotaReport> {
+    match provider {
+        ProviderKind::Agy => {
+            // Always fetch fresh quota for the active account during guard checks.
+            let live = fetcher.fetch_quota(active_id, now).await?;
+            let cache_clone = Arc::clone(cache);
+            let live_clone = live.clone();
+            let _ = spawn_blocking(move || {
+                let _ = cache_clone.insert(live_clone, now);
+            })
+            .await;
+            Ok(live)
+        }
+        ProviderKind::Claude | ProviderKind::Codex => {
+            let cache_clone = Arc::clone(cache);
+            let active_clone = active_id.clone();
+            let cached = spawn_blocking(move || cache_clone.get_stale(provider, &active_clone))
+                .await
+                .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
+            cached.ok_or_else(|| {
+                AppError::Unsupported(format!(
+                    "live quota guard fetch is not supported for provider '{provider}' and no cached quota exists"
+                ))
+                .into()
+            })
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling guard inspect dependencies"
+)]
+async fn inspect_stale_inactives_for_guard(
+    cli: &Cli,
+    paths: &RuntimePaths,
+    provider: ProviderKind,
+    vault: &Arc<VaultStore<RuntimeKeyProvider>>,
+    cache: &Arc<QuotaCache>,
+    fetcher: &AgyCliQuotaFetcher,
+    active_id: &AccountId,
+    accounts: &[AccountRecord],
+    now: chrono::DateTime<Utc>,
+) {
+    let mut stale_inactives = Vec::new();
+    for acc in accounts {
+        if acc.id == *active_id {
+            continue;
+        }
+        let cache_clone = Arc::clone(cache);
+        let id_clone = acc.id.clone();
+        let fresh = spawn_blocking(move || cache_clone.get_fresh(provider, &id_clone, now))
+            .await
+            .ok()
+            .flatten();
+        if fresh.is_none() {
+            stale_inactives.push(acc.clone());
+        }
+    }
+    if stale_inactives.is_empty() {
+        return;
+    }
+    let allow = if cli.force {
+        AllowSwap::Force
+    } else {
+        AllowSwap::OnlyIfIdle
+    };
+    match inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::new(InspectSwapCoordinator::new(paths.inspect_swap_path())),
+            vault: Arc::clone(vault),
+            store: Arc::new(AgyKeyringStore::default()),
+            cache: Arc::clone(cache),
+            fetcher,
+            provider,
+            original_active: active_id.clone(),
+            allow,
+            switch_lock_path: paths.provider_switch_lock_path(provider),
+        },
+        &stale_inactives,
+    )
+    .await
+    {
+        Ok(summary) => {
+            if let Some(pids) = summary.blocked_pids {
+                tracing::warn!(
+                    ?pids,
+                    "guard deferred inactive account inspection while agy is running"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "guard inactive inspection failed; using cached quotas");
+        }
+    }
+}
+
+async fn cmd_watch(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    interval_str: &str,
+    threshold: Option<f64>,
+    dry_run: bool,
+    once: bool,
+) -> Result<()> {
+    let mut config = load_config_or_default(paths)?;
+    if let Some(pct) = threshold {
+        config.guard.threshold_pct = pct;
+        config.validate()?;
+    }
+    let interval = parse_duration_str(interval_str)?;
+    let mode = if dry_run {
+        GuardMode::DryRun
+    } else {
+        GuardMode::Apply
+    };
+
+    if once {
+        let (decision, lowest_limit) = run_guard_cycle(cli, provider, paths, &config, mode).await?;
+        return output::render_guard(cli, &decision, lowest_limit);
+    }
+
+    let watch_cfg = WatchConfig {
+        interval,
+        guard: config.guard.clone(),
+        mode,
+    };
+    if cli.silent {
+        run_watch_loop(&watch_cfg, &NoopNotifier, || async {
+            let (decision, _) = run_guard_cycle(cli, provider, paths, &config, mode)
+                .await
+                .map_err(|err| AppError::Transient(err.to_string()))?;
+            Ok(decision)
+        })
+        .await?;
+    } else {
+        let notifier = DesktopNotifier::default();
+        run_watch_loop(&watch_cfg, &notifier, || async {
+            let (decision, _) = run_guard_cycle(cli, provider, paths, &config, mode)
+                .await
+                .map_err(|err| AppError::Transient(err.to_string()))?;
+            Ok(decision)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
+    let key_provider = RuntimeKeyProvider::from_env()?;
+    let target_path = if !paths.vault.exists()
+        && let Some(ref legacy) = paths.legacy_vault
+    {
+        legacy.clone()
+    } else {
+        paths.vault.clone()
+    };
+    let vault = VaultStore::new(target_path, key_provider);
+    let integrity = vault.check_integrity();
+    if let VaultIntegrity::Corrupt { reason } = integrity {
+        return Err(AppError::VaultCorrupt(reason).into());
+    }
+    output::render_vault_check(cli, paths, &integrity)
+}
+
+async fn cmd_update(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
+    let http = HttpClient::new()?;
+    let endpoints = UpdateEndpoints::from_env_or_default();
+    let install_method = detect_current_install_method();
+    let result = check_for_update(
+        &http,
+        &endpoints,
+        env!("CARGO_PKG_VERSION"),
+        install_method,
+        Utc::now(),
+    )
+    .await?;
+
+    let cache = UpdateCache::with_default_ttl(paths.update_cache.clone());
+    if let Err(err) = cache.write(&result) {
+        tracing::warn!(
+            path = %cache.path().display(),
+            error = %err,
+            "failed to persist update check cache"
+        );
+    }
+
+    output::render_update(cli, &result)
+}
+
+fn maybe_print_update_hint(cli: &Cli, paths: &RuntimePaths) {
+    if cli.silent || cli.effective_format() == OutputFormat::Json {
+        return;
+    }
+    if is_update_check_disabled(std::env::var(ENV_NO_UPDATE_CHECK).ok().as_deref()) {
+        return;
+    }
+    let cache = UpdateCache::with_default_ttl(paths.update_cache.clone());
+    let running_version = env!("CARGO_PKG_VERSION");
+    if let Some(cached) = cache.read_fresh(Utc::now())
+        && cached.is_update_available_for(running_version)
+    {
+        output::render_update_hint(&cached, running_version);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::infra::crypto::{InMemoryKeyProvider, MasterKey};
+
+    fn make_record(
+        provider: ProviderKind,
+        id: &str,
+        access: Option<&str>,
+        refresh: Option<&str>,
+        expiry: Option<chrono::DateTime<Utc>>,
+    ) -> AccountRecord {
+        AccountRecord {
+            id: AccountId::parse(id).expect("valid id"),
+            provider,
+            display_name: None,
+            source: AccountSource::Oauth,
+            envelope: CredentialEnvelope {
+                access_token: access.map(|s| SecretString::from(s.to_owned())),
+                refresh_token: refresh.map(|s| SecretString::from(s.to_owned())),
+                id_token: None,
+                expiry,
+                extra: serde_json::Map::new(),
+            },
+            last_updated: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn select_next_account_short_circuits_and_skips_needs_reauth() {
+        let now = Utc::now();
+        let future = now + Duration::hours(1);
+        let past = now - Duration::hours(1);
+
+        assert!(select_next_account(&[], None, now).is_err());
+
+        let single = vec![make_record(
+            ProviderKind::Agy,
+            "only@example.com",
+            Some("a"),
+            Some("r"),
+            Some(future),
+        )];
+        assert_eq!(
+            select_next_account(&single, Some(&single[0].id), now).expect("single"),
+            NextSelection::AlreadyOnlyAccount(single[0].id.clone())
+        );
+
+        let mixed = vec![
+            make_record(
+                ProviderKind::Agy,
+                "a@example.com",
+                Some("a"),
+                Some("r"),
+                Some(future),
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "dead@example.com",
+                Some("expired"),
+                None,
+                Some(past),
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "c@example.com",
+                Some("c"),
+                Some("r"),
+                Some(future),
+            ),
+        ];
+        assert_eq!(
+            select_next_account(&mixed, Some(&mixed[0].id), now).expect("skip dead"),
+            NextSelection::SwitchTo(mixed[2].id.clone())
+        );
+
+        let all_dead = vec![
+            make_record(
+                ProviderKind::Agy,
+                "dead1@example.com",
+                Some("e"),
+                None,
+                Some(past),
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "dead2@example.com",
+                Some("e"),
+                None,
+                Some(past),
+            ),
+        ];
+        assert!(matches!(
+            select_next_account(&all_dead, None, now),
+            Err(AppError::AuthRequired(_))
+        ));
+    }
+
+    #[test]
+    fn import_active_session_supports_claude_and_errors_when_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+
+        assert!(matches!(
+            import_active_session(&vault, &store, ProviderKind::Claude, now),
+            Err(AppError::NotFound(_))
+        ));
+
+        let future_ms = (now + Duration::hours(2)).timestamp_millis();
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-test",
+                    "refreshToken": "sk-ant-rt",
+                    "expiresAt": future_ms
+                }
+            })
+            .to_string(),
+        )
+        .expect("write creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": { "emailAddress": "claude.user@example.com" }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let imported = import_active_session(&vault, &store, ProviderKind::Claude, now)
+            .expect("import active claude session");
+        assert_eq!(imported.as_str(), "claude.user@example.com");
+        assert!(
+            vault
+                .find(ProviderKind::Claude, &imported)
+                .expect("find")
+                .is_some()
+        );
+    }
+}

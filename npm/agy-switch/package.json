@@ -1,0 +1,31 @@
+{
+  "name": "agy-switch",
+  "version": "3.0.0",
+  "description": "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ifnuu01/agy-switch.git",
+    "directory": "npm/agy-switch"
+  },
+  "homepage": "https://github.com/ifnuu01/agy-switch#readme",
+  "bugs": {
+    "url": "https://github.com/ifnuu01/agy-switch/issues"
+  },
+  "bin": {
+    "agy-switch": "bin/cli.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "agy-switch-win32-x64": "3.0.0",
+    "agy-switch-darwin-arm64": "3.0.0",
+    "agy-switch-darwin-x64": "3.0.0",
+    "agy-switch-linux-x64-gnu": "3.0.0",
+    "agy-switch-linux-arm64-gnu": "3.0.0"
+  }
+}

@@ -1,0 +1,640 @@
+//! Isolated integration tests for the Claude Code provider (`src/providers/claude.rs`).
+//!
+//! Every test runs inside a dedicated `tempfile::tempdir()` and never touches the
+//! user's real `~/.claude` or `~/.claude.json` files.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Duration, Utc};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Map, Value, json};
+
+use agy_switch::core::vault::{AccountRecord, AccountSource, VaultStore};
+use agy_switch::core::{
+    AccountId, AppError, CredentialEnvelope, CredentialStore, ProviderKind, RefreshError,
+    SessionManager, SwitchOptions,
+};
+use agy_switch::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
+use agy_switch::providers::claude::{
+    CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider, NoopClaudeRefresher,
+};
+use agy_switch::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+
+struct TestEnv {
+    _dir: tempfile::TempDir,
+    creds_path: PathBuf,
+    claude_json_path: PathBuf,
+    event_path: PathBuf,
+    vault: VaultStore<InMemoryKeyProvider>,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds_path = dir.path().join(".claude").join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let vault_path = dir.path().join("vault.json");
+        let event_path = dir.path().join("active_switch.json");
+        fs::create_dir_all(creds_path.parent().expect("parent")).expect("mkdir .claude");
+        Self {
+            _dir: dir,
+            creds_path,
+            claude_json_path,
+            event_path,
+            vault: VaultStore::new(vault_path, memory_key_provider()),
+        }
+    }
+
+    fn write_json(path: &Path, value: &Value) {
+        fs::write(path, serde_json::to_vec_pretty(value).expect("serialize")).expect("write");
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).expect("read")).expect("parse")
+    }
+
+    fn store(&self) -> ClaudeCredentialStore {
+        ClaudeCredentialStore::with_paths(self.creds_path.clone(), self.claude_json_path.clone())
+    }
+}
+
+fn memory_key_provider() -> InMemoryKeyProvider {
+    InMemoryKeyProvider::new(MasterKey::from_bytes([0x42; MASTER_KEY_LEN]))
+}
+
+fn make_record(
+    provider: ProviderKind,
+    email: &str,
+    access: &str,
+    refresh: &str,
+    expiry: DateTime<Utc>,
+    extra: Map<String, Value>,
+) -> AccountRecord {
+    AccountRecord {
+        id: AccountId::parse(email).expect("valid email"),
+        provider,
+        display_name: None,
+        source: AccountSource::Oauth,
+        envelope: CredentialEnvelope {
+            access_token: Some(SecretString::from(access.to_owned())),
+            refresh_token: Some(SecretString::from(refresh.to_owned())),
+            id_token: None,
+            expiry: Some(expiry),
+            extra,
+        },
+        last_updated: Utc::now(),
+    }
+}
+
+fn extra_with(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    let mut map = Map::new();
+    for (k, v) in pairs {
+        map.insert((*k).to_owned(), v.clone());
+    }
+    map
+}
+
+#[test]
+fn provider_metadata_and_capabilities_match_contract() {
+    let provider = ClaudeProvider;
+    assert_eq!(provider.kind(), ProviderKind::Claude);
+    assert_eq!(provider.display_name(), "Claude Code");
+
+    let caps = provider.capabilities();
+    assert_eq!(caps.quota, QuotaSupport::ExperimentalApi);
+    assert_eq!(caps.oauth, OAuthSupport::Supported);
+    assert_eq!(caps.ide_sync, IdeSyncSupport::Unsupported);
+    assert!(caps.supports_quota());
+    assert!(caps.supports_oauth());
+    assert!(!caps.supports_ide_sync());
+}
+
+#[test]
+fn switch_a_to_b_to_a_preserves_mcp_oauth_and_unknown_sibling_keys() {
+    let env = TestEnv::new();
+    let now = Utc::now();
+    let future = now + Duration::hours(2);
+
+    let initial_creds = json!({
+        "mcpOAuth": { "linear": { "serverUrl": "https://mcp.linear.app", "token": "mcp-1" } },
+        "futureTopLevelKey": { "enabled": true, "version": 42 },
+        "claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-a",
+            "refreshToken": "sk-ant-ort01-a",
+            "expiresAt": future.timestamp_millis(),
+            "scopes": ["user:inference", "user:profile"],
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_5x"
+        }
+    });
+    let initial_claude_json = json!({
+        "oauthAccount": { "emailAddress": "alice@example.com", "accountUuid": "uuid-a" },
+        "projects": { "/repo": { "allowedTools": ["Read"] } },
+        "mcpServers": { "custom": { "command": "node" } }
+    });
+    TestEnv::write_json(&env.creds_path, &initial_creds);
+    TestEnv::write_json(&env.claude_json_path, &initial_claude_json);
+
+    let extra_a = extra_with(&[
+        ("scopes", json!(["user:inference", "user:profile"])),
+        ("subscriptionType", json!("max")),
+        ("rateLimitTier", json!("default_claude_max_5x")),
+    ]);
+    let extra_b = extra_with(&[
+        ("scopes", json!(["user:inference"])),
+        ("subscriptionType", json!("pro")),
+    ]);
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Claude,
+            "alice@example.com",
+            "sk-ant-oat01-a",
+            "sk-ant-ort01-a",
+            future,
+            extra_a,
+        ))
+        .expect("upsert alice");
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Claude,
+            "bob@example.com",
+            "sk-ant-oat01-b",
+            "sk-ant-ort01-b",
+            future,
+            extra_b,
+        ))
+        .expect("upsert bob");
+
+    let store = env.store();
+    let refresher = NoopClaudeRefresher;
+    let manager = SessionManager::new(&env.vault, &store, &refresher, env.event_path.clone());
+    let alice_id = AccountId::parse("alice@example.com").expect("alice");
+    let bob_id = AccountId::parse("bob@example.com").expect("bob");
+
+    // Switch A -> B: top-level keys preserved, A's rateLimitTier must not leak into B.
+    manager
+        .switch_to(ProviderKind::Claude, &bob_id, now, SwitchOptions::default())
+        .expect("switch to bob");
+    let after_bob = TestEnv::read_json(&env.creds_path);
+    assert_eq!(after_bob["mcpOAuth"], initial_creds["mcpOAuth"]);
+    assert_eq!(
+        after_bob["futureTopLevelKey"],
+        initial_creds["futureTopLevelKey"]
+    );
+    assert_eq!(
+        after_bob[CLAUDE_OAUTH_KEY]["accessToken"],
+        json!("sk-ant-oat01-b")
+    );
+    assert_eq!(
+        after_bob[CLAUDE_OAUTH_KEY]["subscriptionType"],
+        json!("pro")
+    );
+    assert!(after_bob[CLAUDE_OAUTH_KEY].get("rateLimitTier").is_none());
+
+    // Switch B -> A: all of A's fields and sibling keys remain intact.
+    manager
+        .switch_to(
+            ProviderKind::Claude,
+            &alice_id,
+            now,
+            SwitchOptions::default(),
+        )
+        .expect("switch back to alice");
+    let after_alice = TestEnv::read_json(&env.creds_path);
+    assert_eq!(after_alice["mcpOAuth"], initial_creds["mcpOAuth"]);
+    assert_eq!(
+        after_alice["futureTopLevelKey"],
+        initial_creds["futureTopLevelKey"]
+    );
+    assert_eq!(
+        after_alice[CLAUDE_OAUTH_KEY]["accessToken"],
+        json!("sk-ant-oat01-a")
+    );
+    assert_eq!(
+        after_alice[CLAUDE_OAUTH_KEY]["refreshToken"],
+        json!("sk-ant-ort01-a")
+    );
+    assert_eq!(
+        after_alice[CLAUDE_OAUTH_KEY]["rateLimitTier"],
+        json!("default_claude_max_5x")
+    );
+}
+
+#[test]
+fn sync_oauth_account_preserves_projects_and_mcp_servers() {
+    let env = TestEnv::new();
+    let initial_claude_json = json!({
+        "oauthAccount": { "emailAddress": "alice@example.com", "accountUuid": "uuid-a" },
+        "projects": { "/repo": { "allowedTools": ["Read"] } },
+        "mcpServers": { "custom": { "command": "node" } }
+    });
+    TestEnv::write_json(&env.claude_json_path, &initial_claude_json);
+
+    env.store()
+        .sync_oauth_account(&json!({ "emailAddress": "bob@example.com", "accountUuid": "uuid-b" }))
+        .expect("sync bob");
+
+    let cj_after = TestEnv::read_json(&env.claude_json_path);
+    assert_eq!(cj_after["projects"], initial_claude_json["projects"]);
+    assert_eq!(cj_after["mcpServers"], initial_claude_json["mcpServers"]);
+    assert_eq!(
+        cj_after["oauthAccount"]["emailAddress"],
+        json!("bob@example.com")
+    );
+}
+
+#[test]
+fn capture_before_switch_preserves_rotated_refresh_token_and_newer_expiry() {
+    let env = TestEnv::new();
+    let now = Utc::now();
+    let old_expiry = now + Duration::hours(1);
+    let rotated_expiry = now + Duration::hours(6);
+
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Claude,
+            "alice@example.com",
+            "old-a",
+            "old-rt-a",
+            old_expiry,
+            Map::new(),
+        ))
+        .expect("upsert alice");
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Claude,
+            "bob@example.com",
+            "acc-b",
+            "rt-b",
+            old_expiry,
+            Map::new(),
+        ))
+        .expect("upsert bob");
+
+    TestEnv::write_json(
+        &env.creds_path,
+        &json!({
+            "mcpOAuth": { "github": { "enabled": true } },
+            "claudeAiOauth": {
+                "accessToken": "rotated-a",
+                "refreshToken": "rotated-rt-a",
+                "expiresAt": rotated_expiry.timestamp_millis(),
+                "rateLimitTier": "default_claude_max_5x"
+            }
+        }),
+    );
+    TestEnv::write_json(
+        &env.claude_json_path,
+        &json!({ "oauthAccount": { "emailAddress": "alice@example.com" } }),
+    );
+
+    let store = env.store();
+    let refresher = NoopClaudeRefresher;
+    let manager = SessionManager::new(&env.vault, &store, &refresher, env.event_path.clone());
+    let alice_id = AccountId::parse("alice@example.com").expect("alice");
+    let bob_id = AccountId::parse("bob@example.com").expect("bob");
+
+    let outcome = manager
+        .switch_to(ProviderKind::Claude, &bob_id, now, SwitchOptions::default())
+        .expect("switch to bob");
+    assert_eq!(outcome.captured_previous, Some(alice_id.clone()));
+
+    let stored = env
+        .vault
+        .find(ProviderKind::Claude, &alice_id)
+        .expect("find")
+        .expect("exists");
+    assert_eq!(
+        stored
+            .envelope
+            .refresh_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("rotated-rt-a")
+    );
+    assert_eq!(
+        stored
+            .envelope
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("rotated-a")
+    );
+    assert_eq!(
+        stored.envelope.expiry.map(|dt| dt.timestamp_millis()),
+        Some(rotated_expiry.timestamp_millis())
+    );
+    assert_eq!(
+        stored.envelope.extra.get("rateLimitTier"),
+        Some(&json!("default_claude_max_5x"))
+    );
+
+    manager
+        .switch_to(
+            ProviderKind::Claude,
+            &alice_id,
+            now,
+            SwitchOptions::default(),
+        )
+        .expect("switch back to alice");
+    let restored = TestEnv::read_json(&env.creds_path);
+    assert_eq!(
+        restored[CLAUDE_OAUTH_KEY]["refreshToken"],
+        json!("rotated-rt-a")
+    );
+    assert_eq!(
+        restored["mcpOAuth"],
+        json!({ "github": { "enabled": true } })
+    );
+}
+
+#[test]
+fn corrupt_credentials_and_claude_json_return_err_without_overwriting() {
+    let env = TestEnv::new();
+    let corrupt_creds = b"{not valid json!!!";
+    let corrupt_claude_json = b"{\"broken\": [1, 2";
+    fs::write(&env.creds_path, corrupt_creds).expect("write corrupt creds");
+    fs::write(&env.claude_json_path, corrupt_claude_json).expect("write corrupt claude.json");
+
+    let store = env.store();
+    let id = AccountId::parse("alice@example.com").expect("id");
+    let envelope = CredentialEnvelope::default();
+
+    assert!(store.read_active(ProviderKind::Claude).is_err());
+    assert!(
+        store
+            .write_active(ProviderKind::Claude, &id, &envelope)
+            .is_err()
+    );
+    assert!(store.read_oauth_account().is_err());
+    assert!(
+        store
+            .sync_oauth_account(&json!({ "emailAddress": "alice@example.com" }))
+            .is_err()
+    );
+
+    assert_eq!(
+        fs::read(&env.creds_path).expect("read creds"),
+        corrupt_creds
+    );
+    assert_eq!(
+        fs::read(&env.claude_json_path).expect("read claude.json"),
+        corrupt_claude_json
+    );
+}
+
+#[test]
+fn sync_oauth_account_is_noop_when_claude_json_is_missing() {
+    let env = TestEnv::new();
+    let store = env.store();
+    store
+        .sync_oauth_account(&json!({ "emailAddress": "alice@example.com" }))
+        .expect("missing file should be ok");
+    assert!(!env.claude_json_path.exists());
+}
+
+#[test]
+fn vault_isolates_claude_accounts_from_agy_accounts() {
+    let env = TestEnv::new();
+    let future = Utc::now() + Duration::hours(1);
+
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Claude,
+            "same@example.com",
+            "claude-access",
+            "claude-refresh",
+            future,
+            Map::new(),
+        ))
+        .expect("upsert claude");
+    env.vault
+        .upsert(make_record(
+            ProviderKind::Agy,
+            "same@example.com",
+            "agy-access",
+            "agy-refresh",
+            future,
+            Map::new(),
+        ))
+        .expect("upsert agy");
+
+    assert_eq!(
+        env.vault
+            .list(ProviderKind::Claude)
+            .expect("list claude")
+            .len(),
+        1
+    );
+    assert_eq!(
+        env.vault.list(ProviderKind::Agy).expect("list agy").len(),
+        1
+    );
+    assert_eq!(
+        env.vault
+            .list(ProviderKind::Codex)
+            .expect("list codex")
+            .len(),
+        0
+    );
+
+    let id = AccountId::parse("same@example.com").expect("id");
+    let claude_acc = env
+        .vault
+        .find(ProviderKind::Claude, &id)
+        .expect("find")
+        .expect("exists");
+    let agy_acc = env
+        .vault
+        .find(ProviderKind::Agy, &id)
+        .expect("find")
+        .expect("exists");
+    assert_eq!(
+        claude_acc
+            .envelope
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("claude-access")
+    );
+    assert_eq!(
+        agy_acc
+            .envelope
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("agy-access")
+    );
+}
+
+#[test]
+fn debug_output_redacts_claude_tokens() {
+    let env = TestEnv::new();
+    let secret_access = "sk-ant-oat01-VERY-SECRET-ACCESS";
+    let secret_refresh = "sk-ant-ort01-VERY-SECRET-REFRESH";
+    TestEnv::write_json(
+        &env.creds_path,
+        &json!({
+            "claudeAiOauth": {
+                "accessToken": secret_access,
+                "refreshToken": secret_refresh,
+                "expiresAt": (Utc::now() + Duration::hours(1)).timestamp_millis()
+            }
+        }),
+    );
+
+    let active = env
+        .store()
+        .read_active(ProviderKind::Claude)
+        .expect("read")
+        .expect("some");
+    let debug = format!("{active:?}");
+    assert!(debug.contains("REDACTED"));
+    assert!(!debug.contains(secret_access));
+    assert!(!debug.contains(secret_refresh));
+}
+
+#[test]
+fn store_and_refresher_reject_other_providers() {
+    let env = TestEnv::new();
+    let store = env.store();
+    let id = AccountId::parse("user@example.com").expect("id");
+    let envelope = CredentialEnvelope::default();
+
+    assert!(matches!(
+        store.read_active(ProviderKind::Agy),
+        Err(AppError::Unsupported(_))
+    ));
+    assert!(matches!(
+        store.write_active(ProviderKind::Codex, &id, &envelope),
+        Err(AppError::Unsupported(_))
+    ));
+
+    let refresher = NoopClaudeRefresher;
+    assert!(matches!(
+        agy_switch::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
+        Err(RefreshError::Unsupported(_))
+    ));
+    assert!(matches!(
+        agy_switch::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
+        Err(RefreshError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn write_active_merges_oauth_account_fields_and_preserves_metadata() {
+    let env = TestEnv::new();
+    let now = Utc::now();
+    let initial_claude_json = json!({
+        "oauthAccount": {
+            "emailAddress": "alice@example.com",
+            "accountUuid": "uuid-123",
+            "organizationUuid": "org-456",
+            "organizationRole": "admin",
+            "customMeta": { "plan": "max" }
+        },
+        "projects": { "/repo": { "allowedTools": ["Read"] } }
+    });
+    TestEnv::write_json(&env.claude_json_path, &initial_claude_json);
+
+    let bob_id = AccountId::parse("bob@example.com").expect("bob");
+    let envelope = CredentialEnvelope {
+        access_token: Some(SecretString::from("sk-ant-oat-bob")),
+        refresh_token: Some(SecretString::from("sk-ant-ort-bob")),
+        id_token: None,
+        expiry: Some(now + Duration::hours(1)),
+        extra: Map::new(),
+    };
+    env.store()
+        .write_active(ProviderKind::Claude, &bob_id, &envelope)
+        .expect("write bob");
+
+    let cj = TestEnv::read_json(&env.claude_json_path);
+    assert_eq!(cj["oauthAccount"]["emailAddress"], json!("bob@example.com"));
+    assert_eq!(cj["oauthAccount"]["accountUuid"], json!("uuid-123"));
+    assert_eq!(cj["oauthAccount"]["organizationUuid"], json!("org-456"));
+    assert_eq!(cj["oauthAccount"]["organizationRole"], json!("admin"));
+    assert_eq!(cj["oauthAccount"]["customMeta"], json!({ "plan": "max" }));
+    assert_eq!(cj["projects"], initial_claude_json["projects"]);
+
+    // When oauthAccount is missing or non-object, creates a fresh object cleanly.
+    TestEnv::write_json(
+        &env.claude_json_path,
+        &json!({ "oauthAccount": "not-an-object", "keep": true }),
+    );
+    env.store()
+        .write_active(ProviderKind::Claude, &bob_id, &envelope)
+        .expect("replace non-object oauthAccount");
+    let replaced = TestEnv::read_json(&env.claude_json_path);
+    assert_eq!(
+        replaced["oauthAccount"],
+        json!({ "emailAddress": "bob@example.com" })
+    );
+    assert_eq!(replaced["keep"], json!(true));
+}
+
+#[test]
+fn corrupt_claude_json_error_does_not_leak_secrets() {
+    let env = TestEnv::new();
+    let secret = "sk-ant-oat01-NEVER-LEAK-IN-ERROR";
+    fs::write(
+        &env.creds_path,
+        format!(r#"{{"claudeAiOauth":{{"accessToken":"{secret}","broken"#),
+    )
+    .expect("write corrupt creds");
+
+    let err = env
+        .store()
+        .read_active(ProviderKind::Claude)
+        .expect_err("corrupt creds must fail");
+    assert_eq!(err.kind(), "vaultCorrupt");
+    assert!(!err.to_string().contains(secret));
+}
+
+#[test]
+fn concurrent_claude_writes_preserve_mcp_oauth_with_file_lock() {
+    let env = TestEnv::new();
+    TestEnv::write_json(
+        &env.creds_path,
+        &json!({
+            "mcpOAuth": { "linear": { "enabled": true } },
+            "claudeAiOauth": { "accessToken": "init" }
+        }),
+    );
+    TestEnv::write_json(
+        &env.claude_json_path,
+        &json!({
+            "oauthAccount": { "emailAddress": "init@example.com", "accountUuid": "keep-uuid" },
+            "projects": { "/app": { "ok": true } }
+        }),
+    );
+
+    let store = env.store();
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let s = store.clone();
+            std::thread::spawn(move || {
+                let id = AccountId::parse(&format!("user{i}@example.com")).expect("id");
+                let env = CredentialEnvelope {
+                    access_token: Some(SecretString::from(format!("tok-{i}"))),
+                    ..CredentialEnvelope::default()
+                };
+                s.write_active(ProviderKind::Claude, &id, &env)
+                    .expect("concurrent write");
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    let final_creds = TestEnv::read_json(&env.creds_path);
+    assert_eq!(
+        final_creds["mcpOAuth"],
+        json!({ "linear": { "enabled": true } })
+    );
+    let final_cj = TestEnv::read_json(&env.claude_json_path);
+    assert_eq!(final_cj["oauthAccount"]["accountUuid"], json!("keep-uuid"));
+    assert_eq!(final_cj["projects"], json!({ "/app": { "ok": true } }));
+}

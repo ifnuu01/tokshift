@@ -1,0 +1,737 @@
+//! Pure TUI state machine, commands, events, and transitions (zero rendering or I/O).
+
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use ratatui::widgets::ListState;
+
+use crate::core::scoring::{ScoreSummary, score_report};
+use crate::core::{
+    AccountId, AccountSource, ProviderKind, QuotaReport, ScoringConfig, TokenHealth,
+};
+
+/// Default lifetime of a transient status banner.
+pub const BANNER_DURATION: Duration = Duration::from_secs(4);
+
+/// Visual and provider configuration passed into the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TuiOptions {
+    pub ascii: bool,
+    pub no_color: bool,
+    pub active_provider: ProviderKind,
+}
+
+impl Default for TuiOptions {
+    fn default() -> Self {
+        Self {
+            ascii: false,
+            no_color: false,
+            active_provider: ProviderKind::Agy,
+        }
+    }
+}
+
+/// View model representing a single account row in the TUI.
+#[derive(Debug, Clone)]
+pub struct AccountView {
+    pub id: AccountId,
+    pub display_name: Option<String>,
+    pub source: AccountSource,
+    pub is_active: bool,
+    pub token_health: TokenHealth,
+    pub quota: Option<QuotaReport>,
+    pub score: Option<ScoreSummary>,
+    pub is_stale: bool,
+    pub is_refreshing: bool,
+}
+
+impl AccountView {
+    /// Returns the preferred human-readable label for this account.
+    pub fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| self.id.as_str())
+    }
+}
+
+/// Active keyboard interaction mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Filter {
+        query: String,
+    },
+    ConfirmDelete {
+        account_id: AccountId,
+    },
+    ConfirmGlobalRefresh {
+        running_pids: Vec<u32>,
+    },
+    ConfirmOrcaReload {
+        handle: String,
+        title: String,
+        resume_command: String,
+    },
+    Help,
+}
+
+/// Severity styling level for transient status banners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Expiring status banner rendered near the footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Banner {
+    pub message: String,
+    pub severity: BannerSeverity,
+    pub expires_at: Instant,
+}
+
+/// Commands emitted by the UI thread to the background async worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgCommand {
+    RefreshActive,
+    RefreshAll { force_swap: bool },
+    SwitchAccount(AccountId),
+    SwitchBest,
+    SyncIde,
+    DeleteAccount(AccountId),
+    ProbeOrcaReload,
+    ConfirmOrcaReload { handle: String },
+}
+
+/// Events sent back from the background async worker to the UI thread.
+#[derive(Debug, Clone)]
+pub enum BgEvent {
+    QuotaUpdated {
+        account_id: AccountId,
+        report: QuotaReport,
+        is_stale: bool,
+    },
+    SwitchCompleted {
+        account_id: AccountId,
+        message: String,
+    },
+    SwitchFailed {
+        account_id: Option<AccountId>,
+        error: String,
+    },
+    SyncCompleted {
+        message: String,
+        accounts: Option<Vec<AccountView>>,
+    },
+    DeleteCompleted {
+        account_id: AccountId,
+        message: String,
+    },
+    ActionError {
+        account_id: Option<AccountId>,
+        error: String,
+    },
+    StateReloaded {
+        accounts: Vec<AccountView>,
+        running_agy_pids: Vec<u32>,
+        message: Option<(BannerSeverity, String)>,
+    },
+    OrcaReloadCandidate {
+        handle: String,
+        title: String,
+        resume_command: String,
+    },
+    StatusMessage {
+        severity: BannerSeverity,
+        message: String,
+    },
+}
+
+/// High-level semantic user actions produced from raw terminal key events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Up,
+    Down,
+    Select,
+    SwitchBest,
+    RefreshActive,
+    RefreshAll,
+    SyncIde,
+    RequestOrcaReload,
+    AddInfo,
+    RequestDelete,
+    OpenFilter,
+    ToggleHelp,
+    Quit,
+    ConfirmYes,
+    ConfirmNo,
+    FilterChar(char),
+    FilterBackspace,
+    FilterSubmit,
+}
+
+/// Full TUI state owned by the event loop and borrowed by the renderer.
+#[derive(Debug, Clone)]
+pub struct App {
+    pub accounts: Vec<AccountView>,
+    pub list_state: ListState,
+    pub mode: InputMode,
+    pub banner: Option<Banner>,
+    pub running_agy_pids: Vec<u32>,
+    pub last_error: Option<String>,
+    pub should_quit: bool,
+    pub options: TuiOptions,
+    pub scoring_config: ScoringConfig,
+    pub now: DateTime<Utc>,
+}
+
+impl App {
+    /// Creates a new [`App`] selecting the active account (or the first row) when available.
+    pub fn new(
+        accounts: Vec<AccountView>,
+        options: TuiOptions,
+        scoring_config: ScoringConfig,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let mut list_state = ListState::default();
+        if let Some(active_idx) = accounts.iter().position(|acc| acc.is_active) {
+            list_state.select(Some(active_idx));
+        } else if !accounts.is_empty() {
+            list_state.select(Some(0));
+        }
+
+        Self {
+            accounts,
+            list_state,
+            mode: InputMode::Normal,
+            banner: None,
+            running_agy_pids: Vec::new(),
+            last_error: None,
+            should_quit: false,
+            options,
+            scoring_config,
+            now,
+        }
+    }
+
+    /// Returns the indices into `self.accounts` matching the current filter query.
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let query = match &self.mode {
+            InputMode::Filter { query } => query.trim().to_ascii_lowercase(),
+            InputMode::Normal
+            | InputMode::ConfirmDelete { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::Help => return (0..self.accounts.len()).collect(),
+        };
+
+        if query.is_empty() {
+            return (0..self.accounts.len()).collect();
+        }
+
+        self.accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, acc)| {
+                acc.id.as_str().to_ascii_lowercase().contains(&query)
+                    || acc
+                        .display_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Returns the currently highlighted account, respecting any active filter.
+    pub fn selected_account(&self) -> Option<&AccountView> {
+        let filtered = self.filtered_indices();
+        let selected_pos = self.list_state.selected()?;
+        let account_idx = *filtered.get(selected_pos)?;
+        self.accounts.get(account_idx)
+    }
+
+    /// Displays a transient banner that automatically clears after [`BANNER_DURATION`].
+    pub fn set_banner(&mut self, severity: BannerSeverity, message: impl Into<String>) {
+        self.set_banner_at(severity, message, Instant::now());
+    }
+
+    /// Displays a transient banner expiring relative to `now` (deterministic for tests).
+    pub fn set_banner_at(
+        &mut self,
+        severity: BannerSeverity,
+        message: impl Into<String>,
+        now: Instant,
+    ) {
+        self.banner = Some(Banner {
+            message: message.into(),
+            severity,
+            expires_at: now + BANNER_DURATION,
+        });
+    }
+
+    /// Advances time-based UI state, expiring stale banners.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(banner) = &self.banner
+            && now >= banner.expires_at
+        {
+            self.banner = None;
+        }
+    }
+
+    /// Applies a semantic user action, returning an optional background command.
+    pub fn handle_action(&mut self, action: Action) -> Option<BgCommand> {
+        match &self.mode {
+            InputMode::Normal => self.handle_normal_action(action),
+            InputMode::Filter { .. } => {
+                self.handle_filter_action(action);
+                None
+            }
+            InputMode::ConfirmDelete { .. } => self.handle_confirm_delete_action(action),
+            InputMode::ConfirmGlobalRefresh { .. } => self.handle_confirm_refresh_action(action),
+            InputMode::ConfirmOrcaReload { .. } => self.handle_confirm_orca_reload_action(action),
+            InputMode::Help => {
+                self.handle_help_action(action);
+                None
+            }
+        }
+    }
+
+    fn handle_normal_action(&mut self, action: Action) -> Option<BgCommand> {
+        match action {
+            Action::Up => {
+                self.move_selection(-1);
+                None
+            }
+            Action::Down => {
+                self.move_selection(1);
+                None
+            }
+            Action::Select => self.request_switch_selected(),
+            Action::SwitchBest => Some(BgCommand::SwitchBest),
+            Action::RefreshActive => {
+                self.mark_active_refreshing(true);
+                Some(BgCommand::RefreshActive)
+            }
+            Action::RefreshAll => {
+                if self.running_agy_pids.is_empty() {
+                    self.mark_all_refreshing(true);
+                    Some(BgCommand::RefreshAll { force_swap: false })
+                } else {
+                    self.mode = InputMode::ConfirmGlobalRefresh {
+                        running_pids: self.running_agy_pids.clone(),
+                    };
+                    None
+                }
+            }
+            Action::SyncIde => {
+                self.set_banner(BannerSeverity::Info, "Syncing accounts from IDE...");
+                Some(BgCommand::SyncIde)
+            }
+            Action::RequestOrcaReload => {
+                self.set_banner(BannerSeverity::Info, "Inspecting Orca panes...");
+                Some(BgCommand::ProbeOrcaReload)
+            }
+            Action::AddInfo => {
+                self.set_banner(
+                    BannerSeverity::Info,
+                    "Add an account from your shell: agy-switch add",
+                );
+                None
+            }
+            Action::RequestDelete => {
+                if let Some(selected) = self.selected_account() {
+                    self.mode = InputMode::ConfirmDelete {
+                        account_id: selected.id.clone(),
+                    };
+                }
+                None
+            }
+            Action::OpenFilter => {
+                self.mode = InputMode::Filter {
+                    query: String::new(),
+                };
+                self.clamp_selection();
+                None
+            }
+            Action::ToggleHelp => {
+                self.mode = InputMode::Help;
+                None
+            }
+            Action::Quit => {
+                self.should_quit = true;
+                None
+            }
+            Action::ConfirmYes
+            | Action::ConfirmNo
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => None,
+        }
+    }
+
+    fn handle_filter_action(&mut self, action: Action) {
+        match action {
+            Action::FilterChar(ch) => {
+                if let InputMode::Filter { query } = &mut self.mode {
+                    query.push(ch);
+                }
+                self.clamp_selection();
+            }
+            Action::FilterBackspace => {
+                if let InputMode::Filter { query } = &mut self.mode {
+                    query.pop();
+                }
+                self.clamp_selection();
+            }
+            Action::Up => self.move_selection(-1),
+            Action::Down => self.move_selection(1),
+            Action::FilterSubmit => {
+                let target_idx = self
+                    .list_state
+                    .selected()
+                    .and_then(|pos| self.filtered_indices().get(pos).copied());
+                self.mode = InputMode::Normal;
+                if let Some(idx) = target_idx {
+                    self.list_state.select(Some(idx));
+                } else {
+                    self.clamp_selection();
+                }
+            }
+            Action::Quit | Action::ConfirmNo => {
+                self.mode = InputMode::Normal;
+                self.clamp_selection();
+            }
+            Action::Select
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::AddInfo
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::ConfirmYes => {}
+        }
+    }
+
+    fn handle_confirm_delete_action(&mut self, action: Action) -> Option<BgCommand> {
+        let account_id = match &self.mode {
+            InputMode::ConfirmDelete { account_id } => account_id.clone(),
+            InputMode::Normal
+            | InputMode::Filter { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::Help => return None,
+        };
+
+        match action {
+            Action::ConfirmYes => {
+                self.mode = InputMode::Normal;
+                Some(BgCommand::DeleteAccount(account_id))
+            }
+            Action::ConfirmNo | Action::Quit => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Delete cancelled.");
+                None
+            }
+            Action::Up
+            | Action::Down
+            | Action::Select
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::AddInfo
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => None,
+        }
+    }
+
+    fn handle_confirm_refresh_action(&mut self, action: Action) -> Option<BgCommand> {
+        match action {
+            Action::ConfirmYes => {
+                self.mode = InputMode::Normal;
+                self.mark_all_refreshing(true);
+                self.set_banner(
+                    BannerSeverity::Warning,
+                    "Refreshing all accounts (inspect-swap enabled)...",
+                );
+                Some(BgCommand::RefreshAll { force_swap: true })
+            }
+            Action::ConfirmNo | Action::Quit => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Global refresh cancelled.");
+                None
+            }
+            Action::Up
+            | Action::Down
+            | Action::Select
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::AddInfo
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => None,
+        }
+    }
+
+    fn handle_confirm_orca_reload_action(&mut self, action: Action) -> Option<BgCommand> {
+        let handle = match &self.mode {
+            InputMode::ConfirmOrcaReload { handle, .. } => handle.clone(),
+            InputMode::Normal
+            | InputMode::Filter { .. }
+            | InputMode::ConfirmDelete { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::Help => return None,
+        };
+
+        match action {
+            Action::ConfirmYes => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Reloading Orca pane...");
+                Some(BgCommand::ConfirmOrcaReload { handle })
+            }
+            Action::ConfirmNo | Action::Quit => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Orca pane reload cancelled.");
+                None
+            }
+            Action::Up
+            | Action::Down
+            | Action::Select
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::AddInfo
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => None,
+        }
+    }
+
+    fn handle_help_action(&mut self, action: Action) {
+        match action {
+            Action::ToggleHelp | Action::Quit | Action::ConfirmNo | Action::Select => {
+                self.mode = InputMode::Normal;
+            }
+            Action::Up
+            | Action::Down
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::AddInfo
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ConfirmYes
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => {}
+        }
+    }
+
+    fn request_switch_selected(&mut self) -> Option<BgCommand> {
+        let selected = self.selected_account()?;
+        let id = selected.id.clone();
+
+        if selected.token_health.needs_reauth() {
+            let msg = format!("{id}: re-login required: run 'agy-switch add' before switching.");
+            self.last_error = Some(msg.clone());
+            self.set_banner(BannerSeverity::Error, msg);
+            return None;
+        }
+
+        Some(BgCommand::SwitchAccount(id))
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.list_state.select(None);
+            return;
+        }
+
+        let current = self.list_state.selected().unwrap_or(0);
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current.saturating_add(delta.unsigned_abs()).min(len - 1)
+        };
+        self.list_state.select(Some(next));
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.list_state.select(None);
+        } else {
+            let current = self.list_state.selected().unwrap_or(0);
+            self.list_state.select(Some(current.min(len - 1)));
+        }
+    }
+
+    fn mark_active_refreshing(&mut self, refreshing: bool) {
+        if let Some(active) = self.accounts.iter_mut().find(|acc| acc.is_active) {
+            active.is_refreshing = refreshing;
+        }
+    }
+
+    fn mark_all_refreshing(&mut self, refreshing: bool) {
+        for acc in &mut self.accounts {
+            acc.is_refreshing = refreshing;
+        }
+    }
+
+    fn clear_refreshing(&mut self, account_id: Option<&AccountId>) {
+        match account_id {
+            Some(id) => {
+                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == *id) {
+                    acc.is_refreshing = false;
+                }
+            }
+            None => self.mark_all_refreshing(false),
+        }
+    }
+
+    /// Applies an event received from the background worker task.
+    pub fn apply_event(&mut self, event: BgEvent) {
+        match event {
+            BgEvent::QuotaUpdated {
+                account_id,
+                report,
+                is_stale,
+            } => {
+                let score = score_report(&report, &self.scoring_config);
+                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                    acc.quota = Some(report);
+                    acc.score = Some(score);
+                    acc.is_stale = is_stale;
+                    acc.is_refreshing = false;
+                }
+            }
+            BgEvent::SwitchCompleted {
+                account_id,
+                message,
+            } => {
+                for acc in &mut self.accounts {
+                    acc.is_active = acc.id == account_id;
+                }
+                self.last_error = None;
+                self.set_banner(BannerSeverity::Success, message);
+            }
+            BgEvent::SwitchFailed { account_id, error } => {
+                if let Some(id) = account_id
+                    && let Some(acc) = self.accounts.iter_mut().find(|a| a.id == id)
+                {
+                    acc.is_refreshing = false;
+                }
+                self.last_error = Some(error.clone());
+                self.set_banner(BannerSeverity::Error, error);
+            }
+            BgEvent::SyncCompleted { message, accounts } => {
+                if let Some(updated) = accounts {
+                    self.accounts = updated;
+                    self.clamp_selection();
+                }
+                self.set_banner(BannerSeverity::Success, message);
+            }
+            BgEvent::DeleteCompleted {
+                account_id,
+                message,
+            } => {
+                self.accounts.retain(|acc| acc.id != account_id);
+                self.clamp_selection();
+                self.set_banner(BannerSeverity::Success, message);
+            }
+            BgEvent::ActionError { account_id, error } => {
+                self.clear_refreshing(account_id.as_ref());
+                self.last_error = Some(error.clone());
+                self.set_banner(BannerSeverity::Error, error);
+            }
+            BgEvent::StateReloaded {
+                accounts,
+                running_agy_pids,
+                message,
+            } => self.apply_state_reloaded(accounts, running_agy_pids, message),
+            BgEvent::OrcaReloadCandidate {
+                handle,
+                title,
+                resume_command,
+            } => {
+                if self.mode == InputMode::Normal {
+                    self.banner = None;
+                    self.mode = InputMode::ConfirmOrcaReload {
+                        handle,
+                        title,
+                        resume_command,
+                    };
+                }
+            }
+            BgEvent::StatusMessage { severity, message } => {
+                if matches!(severity, BannerSeverity::Warning | BannerSeverity::Error) {
+                    self.mark_all_refreshing(false);
+                }
+                if severity == BannerSeverity::Error {
+                    self.last_error = Some(message.clone());
+                }
+                self.set_banner(severity, message);
+            }
+        }
+    }
+
+    fn apply_state_reloaded(
+        &mut self,
+        accounts: Vec<AccountView>,
+        running_agy_pids: Vec<u32>,
+        message: Option<(BannerSeverity, String)>,
+    ) {
+        let previously_selected_id = self.selected_account().map(|a| a.id.clone());
+        self.accounts = accounts;
+        self.running_agy_pids = running_agy_pids;
+        self.mark_all_refreshing(false);
+
+        if let Some(prev_id) = previously_selected_id
+            && let Some(pos) = self.accounts.iter().position(|a| a.id == prev_id)
+        {
+            let filtered = self.filtered_indices();
+            if let Some(filtered_pos) = filtered.iter().position(|&idx| idx == pos) {
+                self.list_state.select(Some(filtered_pos));
+            } else {
+                self.clamp_selection();
+            }
+        } else {
+            self.clamp_selection();
+        }
+
+        if let Some((severity, text)) = message {
+            if severity == BannerSeverity::Error {
+                self.last_error = Some(text.clone());
+            } else {
+                self.last_error = None;
+            }
+            self.set_banner(severity, text);
+        }
+    }
+}
