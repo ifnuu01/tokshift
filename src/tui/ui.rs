@@ -243,7 +243,7 @@ fn draw_header(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         .map_or("none", AccountView::label);
 
     let mut spans = vec![
-        Span::styled(" aisw", palette.accent_style()),
+        Span::styled(" tokshift", palette.accent_style()),
         Span::styled(format!("  [{provider_label}]"), palette.text_style()),
         Span::styled(
             format!("  {count} account(s)  active: {active_tag}"),
@@ -285,7 +285,7 @@ fn draw_account_list(
 
     if app.accounts.is_empty() {
         let empty = Paragraph::new(
-            "No accounts in vault yet.\nPress [s] to sync from IDE\nor run 'aisw add'.",
+            "No accounts in vault yet.\nPress [s] to sync from IDE\nor run 'tokshift add'.",
         )
         .style(palette.muted_style())
         .wrap(Wrap { trim: true })

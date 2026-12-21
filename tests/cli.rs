@@ -2,28 +2,28 @@
 
 use std::path::Path;
 
-use aisw::core::cache::QuotaCache;
-use aisw::core::vault::{AccountRecord, AccountSource, VaultData, VaultStore};
-use aisw::core::{
-    AccountId, CredentialEnvelope, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
-};
-use aisw::infra::crypto::{InMemoryKeyProvider, MasterKey};
 use assert_cmd::Command;
 use chrono::{Duration as ChronoDuration, Utc};
 use predicates::str::{contains, is_empty};
 use secrecy::SecretString;
 use serde_json::Value;
 use tempfile::TempDir;
+use tokshift::core::cache::QuotaCache;
+use tokshift::core::vault::{AccountRecord, AccountSource, VaultData, VaultStore};
+use tokshift::core::{
+    AccountId, CredentialEnvelope, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
+};
+use tokshift::infra::crypto::{InMemoryKeyProvider, MasterKey};
 
 const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn cli_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("aisw").unwrap();
-    cmd.env("AISW_VAULT_PATH", dir.join("vault.v3.enc"))
-        .env("AISW_CONFIG_PATH", dir.join("config.toml"))
-        .env("AISW_CACHE_PATH", dir.join("quota_cache.json"))
-        .env("AISW_EVENT_PATH", dir.join("active_switch.json"))
-        .env("AISW_KEY_HEX", TEST_KEY_HEX);
+    let mut cmd = Command::cargo_bin("tokshift").unwrap();
+    cmd.env("TOKSHIFT_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("TOKSHIFT_CONFIG_PATH", dir.join("config.toml"))
+        .env("TOKSHIFT_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("TOKSHIFT_EVENT_PATH", dir.join("active_switch.json"))
+        .env("TOKSHIFT_KEY_HEX", TEST_KEY_HEX);
     cmd
 }
 

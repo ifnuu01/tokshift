@@ -19,27 +19,27 @@ use crate::infra::http::HttpClient;
 pub const UPDATE_CACHE_TTL_SECS: u64 = 86_400;
 
 /// Primary npm registry endpoint for the latest published version.
-pub const DEFAULT_NPM_LATEST_URL: &str = "https://registry.npmjs.org/aisw/latest";
+pub const DEFAULT_NPM_LATEST_URL: &str = "https://registry.npmjs.org/tokshift/latest";
 
 /// Fallback GitHub Releases endpoint for the latest release metadata.
 pub const DEFAULT_GITHUB_LATEST_URL: &str =
-    "https://api.github.com/repos/ifnuu01/agy-switch/releases/latest";
+    "https://api.github.com/repos/ifnuu01/tokshift/releases/latest";
 
 /// Default GitHub Releases web page shown for standalone upgrades.
 pub const DEFAULT_GITHUB_RELEASES_PAGE: &str =
-    "https://github.com/ifnuu01/agy-switch/releases/latest";
+    "https://github.com/ifnuu01/tokshift/releases/latest";
 
 /// Environment variable overriding detected installation method (`npm` or `standalone`).
-pub const ENV_INSTALL_METHOD: &str = "AISW_INSTALL_METHOD";
+pub const ENV_INSTALL_METHOD: &str = "TOKSHIFT_INSTALL_METHOD";
 
 /// Optional environment variable overriding the npm latest endpoint URL.
-pub const ENV_UPDATE_NPM_URL: &str = "AISW_UPDATE_NPM_URL";
+pub const ENV_UPDATE_NPM_URL: &str = "TOKSHIFT_UPDATE_NPM_URL";
 
 /// Optional environment variable overriding the GitHub Releases latest endpoint URL.
-pub const ENV_UPDATE_GITHUB_URL: &str = "AISW_UPDATE_GITHUB_URL";
+pub const ENV_UPDATE_GITHUB_URL: &str = "TOKSHIFT_UPDATE_GITHUB_URL";
 
 /// Upgrade command shown to users installed via npm.
-pub const NPM_UPGRADE_COMMAND: &str = "npm install -g aisw@latest";
+pub const NPM_UPGRADE_COMMAND: &str = "npm install -g tokshift@latest";
 
 /// Strict numeric `major.minor.patch` semantic version (no pre-release drift).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -117,7 +117,7 @@ impl fmt::Display for UpdateSource {
     }
 }
 
-/// How the running `aisw` binary was installed.
+/// How the running `tokshift` binary was installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstallMethod {
@@ -172,7 +172,7 @@ impl UpdateEndpoints {
     }
 }
 
-/// Result of checking for a newer `aisw` release.
+/// Result of checking for a newer `tokshift` release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
@@ -279,7 +279,7 @@ impl UpdateCache {
     }
 }
 
-/// Detects whether `aisw` was installed via npm or as a standalone binary.
+/// Detects whether `tokshift` was installed via npm or as a standalone binary.
 pub fn detect_install_method(exe_path: Option<&Path>, env_override: Option<&str>) -> InstallMethod {
     if let Some(raw) = env_override {
         let normalized = raw.trim().to_ascii_lowercase();
@@ -329,7 +329,7 @@ fn sanitize_release_url(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Returns `true` when `AISW_NO_UPDATE_CHECK` requests disabling update hints.
+/// Returns `true` when `TOKSHIFT_NO_UPDATE_CHECK` requests disabling update hints.
 pub fn is_update_check_disabled(env_value: Option<&str>) -> bool {
     env_value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }

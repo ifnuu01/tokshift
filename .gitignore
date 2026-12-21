@@ -6,9 +6,9 @@
 *.dylib
 dist/
 bin/
-!npm/aisw/bin/
+!npm/tokshift/bin/
 target/
-npm/*/bin/aisw*
+npm/*/bin/tokshift*
 
 # Local state & accounts data
 accounts.json

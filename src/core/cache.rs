@@ -89,7 +89,7 @@ impl QuotaCacheSnapshot {
 #[derive(Debug, Clone)]
 pub struct QuotaCache {
     path: PathBuf,
-    legacy_fallback: Option<PathBuf>,
+    legacy_fallbacks: Vec<PathBuf>,
     ttl: Duration,
 }
 
@@ -98,7 +98,7 @@ impl QuotaCache {
     pub fn new(path: PathBuf, ttl: Duration) -> Self {
         Self {
             path,
-            legacy_fallback: None,
+            legacy_fallbacks: Vec::new(),
             ttl,
         }
     }
@@ -108,7 +108,16 @@ impl QuotaCache {
     /// All future writes continue to target `self.path`.
     #[must_use]
     pub fn with_legacy_fallback(mut self, legacy_path: PathBuf) -> Self {
-        self.legacy_fallback = Some(legacy_path);
+        self.legacy_fallbacks.push(legacy_path);
+        self
+    }
+
+    /// Configures ordered read-only fallback paths checked when `self.path` does not exist yet.
+    ///
+    /// All future writes continue to target `self.path`.
+    #[must_use]
+    pub fn with_legacy_fallbacks(mut self, legacy_paths: Vec<PathBuf>) -> Self {
+        self.legacy_fallbacks = legacy_paths;
         self
     }
 
@@ -211,22 +220,27 @@ impl QuotaCache {
         let (active_path, bytes) = match fs::read(&self.path) {
             Ok(bytes) => (self.path.as_path(), bytes),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(legacy_path) = self.legacy_fallback.as_deref() else {
-                    return CacheFile::default();
-                };
-                match fs::read(legacy_path) {
-                    Ok(bytes) => (legacy_path, bytes),
-                    Err(legacy_err) if legacy_err.kind() == io::ErrorKind::NotFound => {
-                        return CacheFile::default();
+                let mut found = None;
+                for legacy_path in &self.legacy_fallbacks {
+                    match fs::read(legacy_path) {
+                        Ok(bytes) => {
+                            found = Some((legacy_path.as_path(), bytes));
+                            break;
+                        }
+                        Err(legacy_err) if legacy_err.kind() == io::ErrorKind::NotFound => {}
+                        Err(legacy_err) => {
+                            tracing::warn!(
+                                path = %legacy_path.display(),
+                                error = %legacy_err,
+                                "failed to read legacy quota cache; falling back to empty cache"
+                            );
+                            return CacheFile::default();
+                        }
                     }
-                    Err(legacy_err) => {
-                        tracing::warn!(
-                            path = %legacy_path.display(),
-                            error = %legacy_err,
-                            "failed to read legacy quota cache; falling back to empty cache"
-                        );
-                        return CacheFile::default();
-                    }
+                }
+                match found {
+                    Some(pair) => pair,
+                    None => return CacheFile::default(),
                 }
             }
             Err(err) => {
@@ -432,11 +446,16 @@ fn convert_legacy_entry(raw_key: &str, raw_entry: &Value) -> Option<(String, Cac
                         .remaining_fraction
                         .or_else(|| b.remaining_pct.map(|pct| pct / 100.0))
                         .unwrap_or(0.0);
-                    let reset_at = b
-                        .reset_time
-                        .as_deref()
-                        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-                        .map(|dt| dt.with_timezone(&Utc));
+                    let reset_at = b.reset_time.as_deref().and_then(|raw| {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() || trimmed == "0001-01-01T00:00:00Z" {
+                            return None;
+                        }
+                        let dt = DateTime::parse_from_rfc3339(trimmed)
+                            .ok()?
+                            .with_timezone(&Utc);
+                        (dt.timestamp() > 0).then_some(dt)
+                    });
                     QuotaBucket::new(
                         b.id,
                         label,

@@ -2,20 +2,20 @@
 
 use std::time::{Duration, Instant};
 
-use aisw::core::scoring::score_report;
-use aisw::core::{
-    AccountId, AccountSource, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
-    ScoringConfig, TokenHealth,
-};
-use aisw::tui::App;
-use aisw::tui::app::{
-    AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode, TuiOptions,
-};
-use aisw::tui::events::map_key_event;
-use aisw::tui::ui::render_buffer_snapshot;
 use chrono::{TimeZone, Utc};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tokshift::core::scoring::score_report;
+use tokshift::core::{
+    AccountId, AccountSource, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
+    ScoringConfig, TokenHealth,
+};
+use tokshift::tui::App;
+use tokshift::tui::app::{
+    AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode, TuiOptions,
+};
+use tokshift::tui::events::map_key_event;
+use tokshift::tui::ui::render_buffer_snapshot;
 
 fn fixed_now() -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()
@@ -180,7 +180,7 @@ fn empty_vault_shows_honest_actionable_message() {
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
     assert!(text.contains("No accounts in vault yet."));
     assert!(text.contains("Press [s] to sync from IDE"));
-    assert!(text.contains("aisw add"));
+    assert!(text.contains("tokshift add"));
 }
 
 #[test]
@@ -416,7 +416,11 @@ fn switching_to_needs_reauth_account_shows_actionable_banner() {
     assert_eq!(app.handle_action(Action::Select), None);
     let banner = app.banner.as_ref().expect("banner should be set");
     assert_eq!(banner.severity, BannerSeverity::Error);
-    assert!(banner.message.contains("re-login required: run 'aisw add'"));
+    assert!(
+        banner
+            .message
+            .contains("re-login required: run 'tokshift add'")
+    );
 
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
     assert!(text.contains("NEEDS RE-AUTH"));

@@ -1,4 +1,4 @@
-//! Pure domain layer for `aisw` (zero OS, UI, or HTTP dependencies).
+//! Pure domain layer for `tokshift` (zero OS, UI, or HTTP dependencies).
 
 pub mod cache;
 pub mod config;

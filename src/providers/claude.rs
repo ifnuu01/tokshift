@@ -28,7 +28,9 @@ pub const CLAUDE_OAUTH_KEY: &str = "claudeAiOauth";
 pub const CLAUDE_OAUTH_ACCOUNT_KEY: &str = "oauthAccount";
 /// Internal vault metadata key holding the full per-account `oauthAccount` snapshot.
 /// Never written into `.credentials.json`.
-pub const CLAUDE_OAUTH_ACCOUNT_META_KEY: &str = "__aisw_claude_oauth_account";
+pub const CLAUDE_OAUTH_ACCOUNT_META_KEY: &str = "__tokshift_claude_oauth_account";
+/// Legacy vault metadata key from `aisw` v3.1.0 (read fallback only; never written to `.credentials.json`).
+pub const LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY: &str = "__aisw_claude_oauth_account";
 
 const ACCESS_TOKEN_KEY: &str = "accessToken";
 const REFRESH_TOKEN_KEY: &str = "refreshToken";
@@ -373,7 +375,16 @@ fn build_next_oauth_account(
     account_id: &AccountId,
     envelope: &CredentialEnvelope,
 ) -> Map<String, Value> {
-    if let Some(Value::Object(saved)) = envelope.extra.get(CLAUDE_OAUTH_ACCOUNT_META_KEY) {
+    if let Some(Value::Object(saved)) =
+        envelope
+            .extra
+            .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            .or_else(|| {
+                envelope
+                    .extra
+                    .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            })
+    {
         let mut restored = saved.clone();
         let saved_email = restored
             .get(EMAIL_ADDRESS_KEY)
@@ -503,6 +514,7 @@ fn envelope_to_oauth_object(envelope: &CredentialEnvelope) -> Map<String, Value>
             && k != REFRESH_TOKEN_KEY
             && k != EXPIRES_AT_KEY
             && k != CLAUDE_OAUTH_ACCOUNT_META_KEY
+            && k != LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY
         {
             out.insert(k.clone(), v.clone());
         }

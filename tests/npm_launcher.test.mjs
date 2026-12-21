@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
-const CLI_PATH = path.join(ROOT_DIR, 'npm', 'aisw', 'bin', 'cli.js');
+const CLI_PATH = path.join(ROOT_DIR, 'npm', 'tokshift', 'bin', 'cli.js');
 const PACKAGE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'package-npm.mjs');
 
 const require = createRequire(import.meta.url);
@@ -15,11 +15,11 @@ const { PLATFORM_PACKAGES, resolvePlatformPackage, resolveBinaryPath } = require
 
 test('platform resolution table maps all 5 supported targets', () => {
   const cases = [
-    ['win32', 'x64', 'aisw-win32-x64', 'bin/aisw.exe'],
-    ['darwin', 'arm64', 'aisw-darwin-arm64', 'bin/aisw'],
-    ['darwin', 'x64', 'aisw-darwin-x64', 'bin/aisw'],
-    ['linux', 'x64', 'aisw-linux-x64-gnu', 'bin/aisw'],
-    ['linux', 'arm64', 'aisw-linux-arm64-gnu', 'bin/aisw'],
+    ['win32', 'x64', 'tokshift-win32-x64', 'bin/tokshift.exe'],
+    ['darwin', 'arm64', 'tokshift-darwin-arm64', 'bin/tokshift'],
+    ['darwin', 'x64', 'tokshift-darwin-x64', 'bin/tokshift'],
+    ['linux', 'x64', 'tokshift-linux-x64-gnu', 'bin/tokshift'],
+    ['linux', 'arm64', 'tokshift-linux-arm64-gnu', 'bin/tokshift'],
   ];
 
   assert.equal(Object.keys(PLATFORM_PACKAGES).length, cases.length);
@@ -53,7 +53,7 @@ test('missing optional dependency returns actionable error without throwing', ()
 
   const result = resolveBinaryPath('linux', 'x64', alwaysThrow, neverExists);
   assert.equal(result.path, undefined);
-  assert.match(result.error, /missing optional platform package "aisw-linux-x64-gnu"/i);
+  assert.match(result.error, /missing optional platform package "tokshift-linux-x64-gnu"/i);
   assert.match(result.error, /--no-optional/);
 });
 

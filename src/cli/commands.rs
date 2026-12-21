@@ -168,14 +168,11 @@ pub(super) fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyPr
 }
 
 fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
-    let cache = QuotaCache::new(
+    QuotaCache::new(
         paths.cache.clone(),
         Duration::from_secs(config.quota.cache_ttl_secs),
-    );
-    match &paths.legacy_cache {
-        Some(legacy_path) => cache.with_legacy_fallback(legacy_path.clone()),
-        None => cache,
-    }
+    )
+    .with_legacy_fallbacks(paths.legacy_caches.clone())
 }
 
 pub(super) fn is_isolated_mode() -> bool {
@@ -208,6 +205,11 @@ fn derive_display_name(provider: ProviderKind, envelope: &CredentialEnvelope) ->
         && let Some(oauth_account) = envelope
             .extra
             .get(crate::providers::claude::CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            .or_else(|| {
+                envelope
+                    .extra
+                    .get(crate::providers::claude::LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            })
             .and_then(serde_json::Value::as_object)
     {
         for key in ["displayName", "fullName"] {
@@ -273,7 +275,7 @@ where
 
 /// Imports the currently logged-in native CLI account into `vault` if it is not yet enrolled.
 ///
-/// Strictly no-ops in isolated mode (`AISW_KEY_HEX` set) and swallows transient credential
+/// Strictly no-ops in isolated mode (`TOKSHIFT_KEY_HEX` set) and swallows transient credential
 /// read errors at `debug` level so `status` and TUI startup never fail.
 pub(super) fn auto_capture_active_if_missing(
     provider: ProviderKind,
@@ -333,8 +335,10 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
             .checked_sub(1)
             .and_then(|zero_based| accounts.get(zero_based))
             .ok_or_else(|| {
-                AppError::NotFound(format!("no account #{index} in vault (see `aisw status`)"))
-                    .into()
+                AppError::NotFound(format!(
+                    "no account #{index} in vault (see `tokshift status`)"
+                ))
+                .into()
             });
     }
 
@@ -344,7 +348,7 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
         .find(|acc| acc.id == account_id)
         .ok_or_else(|| {
             AppError::NotFound(format!(
-                "account {account_id} not found in vault (see `aisw status`)"
+                "account {account_id} not found in vault (see `tokshift status`)"
             ))
             .into()
         })
@@ -353,7 +357,7 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
 fn map_switch_error(err: AppError) -> anyhow::Error {
     match err {
         AppError::AuthRequired(reason) => AppError::AuthRequired(format!(
-            "{reason}; run `aisw add` to re-login, or pass `--force`"
+            "{reason}; run `tokshift add` to re-login, or pass `--force`"
         ))
         .into(),
         other => other.into(),
@@ -557,7 +561,7 @@ fn cmd_best(
 
     let best = find_best_account(&candidates, &config.scoring).ok_or_else(|| {
         AppError::NotFound(
-            "no eligible healthy account with cached quota found (run `aisw usage --all`)"
+            "no eligible healthy account with cached quota found (run `tokshift usage --all`)"
                 .to_owned(),
         )
     })?;
@@ -585,7 +589,7 @@ fn select_next_account(
 ) -> Result<NextSelection, AppError> {
     let Some(first) = accounts.first() else {
         return Err(AppError::NotFound(
-            "no accounts in vault (run `aisw add` or `aisw sync`)".to_owned(),
+            "no accounts in vault (run `tokshift add` or `tokshift sync`)".to_owned(),
         ));
     };
 
@@ -612,7 +616,7 @@ fn select_next_account(
     }
 
     Err(AppError::AuthRequired(
-        "all accounts require re-authentication (run `aisw add`)".to_owned(),
+        "all accounts require re-authentication (run `tokshift add`)".to_owned(),
     ))
 }
 
@@ -962,7 +966,7 @@ async fn cmd_add_agy_token(
         .await
         .map_err(|err| match err {
             crate::core::RefreshError::NeedsReauth { reason } => AppError::AuthRequired(format!(
-                "{reason}; verify the token or run `aisw add` to login via browser"
+                "{reason}; verify the token or run `tokshift add` to login via browser"
             )),
             crate::core::RefreshError::Transient { reason } => AppError::Transient(reason),
             crate::core::RefreshError::Unsupported(reason) => AppError::Unsupported(reason),
@@ -1120,7 +1124,7 @@ async fn cmd_add(
         ProviderKind::Claude => {
             if manual_token.is_some() {
                 return Err(AppError::Unsupported(
-                    "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `aisw --provider claude add`".to_owned(),
+                    "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `tokshift --provider claude add`".to_owned(),
                 )
                 .into());
             }

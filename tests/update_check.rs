@@ -4,12 +4,6 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use aisw::core::update::{
-    DEFAULT_GITHUB_RELEASES_PAGE, InstallMethod, NPM_UPGRADE_COMMAND, SemVer,
-    UPDATE_CACHE_TTL_SECS, UpdateCache, UpdateCheckResult, UpdateEndpoints, UpdateSource,
-    check_for_update, detect_install_method, is_update_check_disabled, upgrade_hint,
-};
-use aisw::infra::http::HttpClient;
 use assert_cmd::Command;
 use chrono::{Duration as ChronoDuration, Utc};
 use predicates::str::contains;
@@ -17,6 +11,12 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokshift::core::update::{
+    DEFAULT_GITHUB_RELEASES_PAGE, InstallMethod, NPM_UPGRADE_COMMAND, SemVer,
+    UPDATE_CACHE_TTL_SECS, UpdateCache, UpdateCheckResult, UpdateEndpoints, UpdateSource,
+    check_for_update, detect_install_method, is_update_check_disabled, upgrade_hint,
+};
+use tokshift::infra::http::HttpClient;
 
 const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -48,13 +48,13 @@ fn fast_http_client() -> HttpClient {
 }
 
 fn cli_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("aisw").unwrap();
-    cmd.env("AISW_VAULT_PATH", dir.join("vault.v3.enc"))
-        .env("AISW_CONFIG_PATH", dir.join("config.toml"))
-        .env("AISW_CACHE_PATH", dir.join("quota_cache.json"))
-        .env("AISW_EVENT_PATH", dir.join("active_switch.json"))
-        .env("AISW_UPDATE_CACHE_PATH", dir.join("update_check.json"))
-        .env("AISW_KEY_HEX", TEST_KEY_HEX);
+    let mut cmd = Command::cargo_bin("tokshift").unwrap();
+    cmd.env("TOKSHIFT_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("TOKSHIFT_CONFIG_PATH", dir.join("config.toml"))
+        .env("TOKSHIFT_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("TOKSHIFT_EVENT_PATH", dir.join("active_switch.json"))
+        .env("TOKSHIFT_UPDATE_CACHE_PATH", dir.join("update_check.json"))
+        .env("TOKSHIFT_KEY_HEX", TEST_KEY_HEX);
     cmd
 }
 
@@ -93,25 +93,29 @@ fn install_method_detection_and_hints() {
     assert_eq!(detect_install_method(None, Some("npm")), InstallMethod::Npm);
     assert_eq!(
         detect_install_method(
-            Some(Path::new("/usr/local/lib/node_modules/aisw/bin/aisw")),
+            Some(Path::new(
+                "/usr/local/lib/node_modules/tokshift/bin/tokshift"
+            )),
             None
         ),
         InstallMethod::Npm
     );
     assert_eq!(
         detect_install_method(
-            Some(Path::new("/usr/local/lib/node_modules/aisw/bin/aisw")),
+            Some(Path::new(
+                "/usr/local/lib/node_modules/tokshift/bin/tokshift"
+            )),
             Some("standalone")
         ),
         InstallMethod::Standalone
     );
     assert_eq!(
-        detect_install_method(Some(Path::new("/usr/local/bin/aisw")), None),
+        detect_install_method(Some(Path::new("/usr/local/bin/tokshift")), None),
         InstallMethod::Standalone
     );
 
     assert_eq!(upgrade_hint(InstallMethod::Npm, None), NPM_UPGRADE_COMMAND);
-    let url = "https://github.com/ifnuu01/agy-switch/releases/tag/v3.2.0";
+    let url = "https://github.com/ifnuu01/tokshift/releases/tag/v3.2.0";
     assert!(upgrade_hint(InstallMethod::Standalone, Some(url)).contains(url));
 
     assert!(is_update_check_disabled(Some("1")));
@@ -195,7 +199,7 @@ async fn check_for_update_falls_back_to_github_on_npm_404_and_503() {
         let npm_url = spawn_mock_http(status, r#"{"error":"unavailable"}"#).await;
         let github_url = spawn_mock_http(
             "200 OK",
-            r#"{"tag_name":"v3.4.0","html_url":"https://github.com/ifnuu01/agy-switch/releases/tag/v3.4.0"}"#,
+            r#"{"tag_name":"v3.4.0","html_url":"https://github.com/ifnuu01/tokshift/releases/tag/v3.4.0"}"#,
         )
         .await;
 
@@ -218,11 +222,11 @@ async fn check_for_update_falls_back_to_github_on_npm_404_and_503() {
         assert!(res.update_available);
         assert_eq!(
             res.release_url.as_deref(),
-            Some("https://github.com/ifnuu01/agy-switch/releases/tag/v3.4.0")
+            Some("https://github.com/ifnuu01/tokshift/releases/tag/v3.4.0")
         );
         assert!(
             res.upgrade_hint
-                .contains("https://github.com/ifnuu01/agy-switch/releases/tag/v3.4.0")
+                .contains("https://github.com/ifnuu01/tokshift/releases/tag/v3.4.0")
         );
     }
 }
@@ -260,9 +264,9 @@ async fn cli_update_check_json_writes_cache_and_matches_contract() {
     let dir_path = dir.path().to_path_buf();
     let output = tokio::task::spawn_blocking(move || {
         cli_cmd(&dir_path)
-            .env("AISW_UPDATE_NPM_URL", npm_url)
-            .env("AISW_UPDATE_GITHUB_URL", github_url)
-            .env("AISW_INSTALL_METHOD", "npm")
+            .env("TOKSHIFT_UPDATE_NPM_URL", npm_url)
+            .env("TOKSHIFT_UPDATE_GITHUB_URL", github_url)
+            .env("TOKSHIFT_INSTALL_METHOD", "npm")
             .args(["update", "--check", "--json"])
             .assert()
             .success()
@@ -351,9 +355,9 @@ fn passive_hint_respects_silent_json_and_env_disable() {
             .contains("hint:")
     );
 
-    // AISW_NO_UPDATE_CHECK=1 suppresses hint completely.
+    // TOKSHIFT_NO_UPDATE_CHECK=1 suppresses hint completely.
     let env_out = cli_cmd(dir.path())
-        .env("AISW_NO_UPDATE_CHECK", "1")
+        .env("TOKSHIFT_NO_UPDATE_CHECK", "1")
         .args(["config", "path"])
         .assert()
         .success()
@@ -366,7 +370,7 @@ fn passive_hint_respects_silent_json_and_env_disable() {
 #[tokio::test]
 async fn github_release_url_validation_rejects_non_https_and_control_chars() {
     let invalid_bodies = [
-        r#"{"tag_name":"v3.4.0","html_url":"http://github.com/ifnuu01/agy-switch/releases/tag/v3.4.0"}"#,
+        r#"{"tag_name":"v3.4.0","html_url":"http://github.com/ifnuu01/tokshift/releases/tag/v3.4.0"}"#,
         r#"{"tag_name":"v3.4.0","html_url":"javascript:alert(1)"}"#,
         "{\"tag_name\":\"v3.4.0\",\"html_url\":\"https://github.com/ok\\u001b[31m\"}",
         "{\"tag_name\":\"v3.4.0\",\"html_url\":\"https://github.com/ok\\r\\ninjected\"}",

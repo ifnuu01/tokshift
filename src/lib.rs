@@ -1,4 +1,4 @@
-//! Core library for `aisw` v3.
+//! Core library for `tokshift` v3.
 //!
 //! Holds platform-agnostic domain types, configuration validation, error definitions,
 //! and multi-provider trait boundaries.
