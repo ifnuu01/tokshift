@@ -264,12 +264,8 @@ fn draw_header(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         spans.push(Span::styled(format!("[{}]", tab.as_str()), style));
     }
 
-    let running_badge = (!app.running_agy_pids.is_empty()).then(|| {
-        format!(
-            "  {provider_label} running ({})",
-            app.running_agy_pids.len()
-        )
-    });
+    let running_badge = (!app.running_pids.is_empty())
+        .then(|| format!("  {provider_label} running ({})", app.running_pids.len()));
 
     let prefix_width: usize = spans.iter().map(Span::width).sum();
     let count_segment = format!("  {count} account(s)");

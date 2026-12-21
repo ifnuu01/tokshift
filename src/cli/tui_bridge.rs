@@ -42,7 +42,7 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
     };
 
     let mut app = App::new(accounts, options, config.scoring.clone(), Utc::now());
-    app.running_agy_pids = running_pids;
+    app.running_pids = running_pids;
 
     let (cmd_tx, mut cmd_rx, event_tx, event_rx) = crate::tui::bg_channels();
     let worker_paths = paths.clone();
@@ -251,9 +251,9 @@ async fn handle_refresh_active(
             .await;
 
             match reloaded {
-                Ok(Ok((accounts, running_agy_pids))) => BgEvent::StateReloaded {
+                Ok(Ok((accounts, running_pids))) => BgEvent::StateReloaded {
                     accounts,
-                    running_agy_pids,
+                    running_pids,
                     message: Some((
                         BannerSeverity::Success,
                         format!("Refreshed quota for {account_id}."),
@@ -368,9 +368,9 @@ where
     let cache = Arc::new(open_cache(paths, config));
     match client.refresh_and_cache(&cache, record, Utc::now()).await {
         Ok(Some(report)) => match spawn_blocking(reload).await {
-            Ok(Ok((accounts, running_agy_pids))) => BgEvent::StateReloaded {
+            Ok(Ok((accounts, running_pids))) => BgEvent::StateReloaded {
                 accounts,
-                running_agy_pids,
+                running_pids,
                 message: Some((
                     BannerSeverity::Success,
                     format!("Refreshed quota for {account_id}."),
@@ -856,9 +856,9 @@ async fn finalize_refresh_all(
     };
 
     match reloaded {
-        Ok(Ok((views, running_agy_pids))) => BgEvent::StateReloaded {
+        Ok(Ok((views, running_pids))) => BgEvent::StateReloaded {
             accounts: views,
-            running_agy_pids,
+            running_pids,
             message: Some((severity, message)),
         },
         Ok(Err(err)) => BgEvent::ActionError {
@@ -913,9 +913,9 @@ async fn handle_switch(
     .await;
 
     match res {
-        Ok(Ok((message, Some((accounts, running_agy_pids))))) => BgEvent::StateReloaded {
+        Ok(Ok((message, Some((accounts, running_pids))))) => BgEvent::StateReloaded {
             accounts,
-            running_agy_pids,
+            running_pids,
             message: Some((BannerSeverity::Success, message)),
         },
         Ok(Ok((message, None))) => BgEvent::SwitchCompleted {
@@ -1050,8 +1050,8 @@ async fn handle_sync_ide(
                     ))
                 })?
             };
-            let (accounts, running_agy_pids) = load_snapshot(provider, &paths, &config)?;
-            Ok((report, accounts, running_agy_pids))
+            let (accounts, running_pids) = load_snapshot(provider, &paths, &config)?;
+            Ok((report, accounts, running_pids))
         })
         .await
         .map_err(|err| anyhow::anyhow!("sync task failed: {err}"))?
@@ -1059,9 +1059,9 @@ async fn handle_sync_ide(
     .await;
 
     match sync_result {
-        Ok((report, accounts, running_agy_pids)) => BgEvent::StateReloaded {
+        Ok((report, accounts, running_pids)) => BgEvent::StateReloaded {
             accounts,
-            running_agy_pids,
+            running_pids,
             message: Some((
                 BannerSeverity::Success,
                 format!(

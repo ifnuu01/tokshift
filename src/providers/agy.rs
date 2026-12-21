@@ -1012,24 +1012,37 @@ impl TokenRefresher for AgyOAuthClient {
 
 /// Classifies an OAuth token HTTP failure into `NeedsReauth` vs `Transient`.
 pub fn classify_refresh_error(status: u16, body: &str) -> RefreshError {
+    const PERMANENT_AUTH_CODES: [&str; 3] =
+        ["invalid_grant", "invalid_client", "unauthorized_client"];
+    const PERMANENT_AUTH_KEYWORDS: [&str; 4] = [
+        "invalid_grant",
+        "invalid_client",
+        "unauthorized_client",
+        "revoked",
+    ];
+
     let parsed = serde_json::from_str::<OAuthErrorBody>(body).ok();
     let code = parsed
         .as_ref()
         .and_then(|e| e.error.as_deref())
         .unwrap_or_default()
+        .trim()
         .to_ascii_lowercase();
     let body_lower = body.to_ascii_lowercase();
+    let matched_keyword = PERMANENT_AUTH_KEYWORDS
+        .iter()
+        .copied()
+        .find(|kw| body_lower.contains(kw));
 
-    let is_permanent_auth = code == "invalid_grant"
-        || code == "invalid_client"
-        || code == "unauthorized_client"
-        || body_lower.contains("invalid_grant")
-        || body_lower.contains("invalid_client")
-        || body_lower.contains("unauthorized_client")
-        || body_lower.contains("revoked");
+    let is_permanent_auth =
+        PERMANENT_AUTH_CODES.contains(&code.as_str()) || matched_keyword.is_some();
 
-    if (status == 400 || status == 401 || status == 403) && is_permanent_auth {
-        let label = if code.is_empty() { "revoked" } else { &code };
+    if matches!(status, 400 | 401 | 403) && is_permanent_auth {
+        let label = if code.is_empty() {
+            matched_keyword.unwrap_or("revoked")
+        } else {
+            code.as_str()
+        };
         return RefreshError::NeedsReauth {
             reason: format!("oauth rejected token ({status}: {label})"),
         };
@@ -1895,6 +1908,49 @@ mod tests {
             classify_refresh_error(400, r#"{"error":"temporarily_unavailable"}"#),
             RefreshError::Transient { .. }
         ));
+    }
+
+    #[test]
+    fn classify_refresh_error_reports_matched_label_on_non_json_bodies() {
+        let cases = [
+            (
+                400,
+                "error=unauthorized_client",
+                "400: unauthorized_client",
+                true,
+            ),
+            (
+                400,
+                "invalid_grant: token expired",
+                "400: invalid_grant",
+                true,
+            ),
+            (400, "invalid_client", "400: invalid_client", true),
+            (400, "Token has been revoked", "400: revoked", false),
+            (401, "UNAUTHORIZED_CLIENT", "401: unauthorized_client", true),
+            (403, "INVALID_CLIENT", "403: invalid_client", true),
+        ];
+
+        for (status, body, expected_fragment, forbid_revoked) in cases {
+            let err = classify_refresh_error(status, body);
+            match err {
+                RefreshError::NeedsReauth { reason } => {
+                    assert!(
+                        reason.contains(expected_fragment),
+                        "status={status} body={body:?}: expected {expected_fragment:?} in {reason:?}"
+                    );
+                    if forbid_revoked {
+                        assert!(
+                            !reason.contains("revoked"),
+                            "status={status} body={body:?}: unexpected 'revoked' in {reason:?}"
+                        );
+                    }
+                }
+                other => {
+                    panic!("status={status} body={body:?}: expected NeedsReauth, got {other:?}")
+                }
+            }
+        }
     }
 
     #[test]

@@ -152,7 +152,7 @@ pub enum BgEvent {
     },
     StateReloaded {
         accounts: Vec<AccountView>,
-        running_agy_pids: Vec<u32>,
+        running_pids: Vec<u32>,
         message: Option<(BannerSeverity, String)>,
     },
     OrcaReloadCandidate {
@@ -208,7 +208,7 @@ pub struct App {
     pub list_state: ListState,
     pub mode: InputMode,
     pub banner: Option<Banner>,
-    pub running_agy_pids: Vec<u32>,
+    pub running_pids: Vec<u32>,
     pub last_error: Option<String>,
     pub should_quit: bool,
     pub options: TuiOptions,
@@ -237,7 +237,7 @@ impl App {
             list_state,
             mode: InputMode::Normal,
             banner: None,
-            running_agy_pids: Vec::new(),
+            running_pids: Vec::new(),
             last_error: None,
             should_quit: false,
             options,
@@ -347,14 +347,13 @@ impl App {
                 Some(BgCommand::RefreshActive)
             }
             Action::RefreshAll => {
-                if self.options.active_provider != ProviderKind::Agy
-                    || self.running_agy_pids.is_empty()
+                if self.options.active_provider != ProviderKind::Agy || self.running_pids.is_empty()
                 {
                     self.mark_all_refreshing(true);
                     Some(BgCommand::RefreshAll { force_swap: false })
                 } else {
                     self.mode = InputMode::ConfirmGlobalRefresh {
-                        running_pids: self.running_agy_pids.clone(),
+                        running_pids: self.running_pids.clone(),
                     };
                     None
                 }
@@ -640,7 +639,7 @@ impl App {
         self.pending_provider_switches = self.pending_provider_switches.saturating_add(1);
         self.options.active_provider = provider;
         self.accounts.clear();
-        self.running_agy_pids.clear();
+        self.running_pids.clear();
         self.list_state.select(None);
         self.mode = InputMode::Normal;
         self.last_error = None;
@@ -768,9 +767,9 @@ impl App {
             }
             BgEvent::StateReloaded {
                 accounts,
-                running_agy_pids,
+                running_pids,
                 message,
-            } => self.apply_state_reloaded(accounts, running_agy_pids, message),
+            } => self.apply_state_reloaded(accounts, running_pids, message),
             BgEvent::OrcaReloadCandidate {
                 handle,
                 title,
@@ -801,12 +800,12 @@ impl App {
     fn apply_state_reloaded(
         &mut self,
         accounts: Vec<AccountView>,
-        running_agy_pids: Vec<u32>,
+        running_pids: Vec<u32>,
         message: Option<(BannerSeverity, String)>,
     ) {
         let previously_selected_id = self.selected_account().map(|a| a.id.clone());
         self.accounts = accounts;
-        self.running_agy_pids = running_agy_pids;
+        self.running_pids = running_pids;
         self.mark_all_refreshing(false);
 
         if let Some(prev_id) = previously_selected_id

@@ -353,30 +353,14 @@ where
     let Some(id) = active.account_id else {
         return Ok(None);
     };
-    let existing = if vault.path().exists() {
-        vault.list(provider)?
-    } else {
-        Vec::new()
-    };
     let placeholder_id = if provider == ProviderKind::Claude && id.as_str().contains('@') {
         claude_placeholder_account_id(&active.envelope).filter(|pid| *pid != id)
     } else {
         None
     };
-    let has_placeholder = placeholder_id
-        .as_ref()
-        .is_some_and(|pid| existing.iter().any(|acc| acc.id == *pid));
     let display_name = derive_display_name(provider, &active.envelope);
-    if !has_placeholder && let Some(existing_rec) = existing.iter().find(|acc| acc.id == id) {
-        let mut preview = existing_rec.clone();
-        let envelope_changed = merge_active_envelope(&mut preview, &active.envelope, now);
-        let display_name_changed = preview.display_name.is_none() && display_name.is_some();
-        if !envelope_changed && !display_name_changed {
-            return Ok(None);
-        }
-    }
     let id_for_insert = id.clone();
-    let changed = vault.mutate(|data| {
+    let changed = vault.mutate_if_changed(|data| {
         let removed_placeholder = placeholder_id
             .as_ref()
             .and_then(|pid| data.remove(provider, pid));
@@ -2125,6 +2109,8 @@ mod tests {
             Some(fresher_expiry.timestamp_millis())
         );
 
+        let before_repeat = std::fs::read(vault.path()).expect("read vault");
+        let before_bak = std::fs::read(vault.backup_path()).expect("read bak");
         let repeated = auto_capture_with_store(
             ProviderKind::Claude,
             &store,
@@ -2134,6 +2120,14 @@ mod tests {
         )
         .expect("repeat auto-capture");
         assert!(repeated.is_none());
+        assert_eq!(
+            std::fs::read(vault.path()).expect("read vault"),
+            before_repeat
+        );
+        assert_eq!(
+            std::fs::read(vault.backup_path()).expect("read bak"),
+            before_bak
+        );
     }
 
     struct MockSingleStore {

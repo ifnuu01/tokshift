@@ -1158,3 +1158,76 @@ fn capture_before_switch_reconciles_agy_unified_and_legacy_metadata() {
         Some("rt_legacy_2")
     );
 }
+
+#[test]
+fn mutate_if_changed_skips_rewrite_and_backup_when_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.v3.enc");
+    let vault = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+
+    // 1. Missing vault + Ok(false) must not create primary or .bak.
+    assert!(!vault.mutate_if_changed(|_| Ok(false)).unwrap());
+    assert!(!vault_path.exists());
+    assert!(!vault.backup_path().exists());
+
+    // 2. Seed initial record (creates primary, no .bak yet).
+    vault
+        .upsert(make_record(
+            "alice@example.com",
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_1", "rt_1", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+    let raw_v1 = fs::read(&vault_path).unwrap();
+    assert!(!vault.backup_path().exists());
+
+    // 3. Existing vault + Ok(false) must neither rewrite primary nor create .bak.
+    let changed = vault
+        .mutate_if_changed(|data| {
+            assert_eq!(data.list(ProviderKind::Agy).len(), 1);
+            Ok(false)
+        })
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v1);
+    assert!(!vault.backup_path().exists());
+
+    // 4. Ok(true) persists update and rotates previous primary into .bak.
+    let changed = vault
+        .mutate_if_changed(|data| {
+            data.upsert(make_record(
+                "bob@example.com",
+                ProviderKind::Agy,
+                AccountSource::Cli,
+                make_envelope("at_2", "rt_2", now + Duration::hours(2), vec![]),
+                now,
+            ));
+            Ok(true)
+        })
+        .unwrap();
+    assert!(changed);
+    let raw_v2 = fs::read(&vault_path).unwrap();
+    let bak_v2 = fs::read(vault.backup_path()).unwrap();
+    assert_ne!(raw_v2, raw_v1);
+    assert_eq!(bak_v2, raw_v1);
+    assert_eq!(vault.list(ProviderKind::Agy).unwrap().len(), 2);
+
+    // 5. Ok(false) with existing .bak must not rewrite primary or rotate .bak.
+    assert!(!vault.mutate_if_changed(|_| Ok(false)).unwrap());
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v2);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v2);
+
+    // 6. Err from closure must leave primary and .bak untouched.
+    let err = vault
+        .mutate_if_changed(|_| Err(AppError::InvalidInput("abort".to_owned())))
+        .expect_err("closure error must propagate");
+    assert!(matches!(err, AppError::InvalidInput(_)));
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_v2);
+    assert_eq!(fs::read(vault.backup_path()).unwrap(), bak_v2);
+}

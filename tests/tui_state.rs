@@ -340,7 +340,7 @@ fn global_refresh_requires_confirmation_when_agy_pids_running() {
         ScoringConfig::default(),
         fixed_now(),
     );
-    app.running_agy_pids = vec![1234, 5678];
+    app.running_pids = vec![1234, 5678];
 
     assert_eq!(app.handle_action(Action::RefreshAll), None);
     assert_eq!(
@@ -565,7 +565,7 @@ fn action_error_clears_refreshing_and_state_reloaded_updates_health_and_pids() {
     });
     assert!(app.accounts.iter().all(|a| !a.is_refreshing));
 
-    // StateReloaded updates token_health & running_agy_pids while keeping bob selected.
+    // StateReloaded updates token_health & running_pids while keeping bob selected.
     let updated_views = vec![
         make_account(
             "alice@example.com",
@@ -588,10 +588,10 @@ fn action_error_clears_refreshing_and_state_reloaded_updates_health_and_pids() {
     ];
     app.apply_event(BgEvent::StateReloaded {
         accounts: updated_views,
-        running_agy_pids: vec![4242],
+        running_pids: vec![4242],
         message: Some((BannerSeverity::Success, "Reloaded.".to_owned())),
     });
-    assert_eq!(app.running_agy_pids, vec![4242]);
+    assert_eq!(app.running_pids, vec![4242]);
     assert_eq!(
         app.accounts[0].token_health,
         TokenHealth::ExpiringSoon {
@@ -670,7 +670,7 @@ fn tab_and_backtab_cycle_providers_and_emit_switch_command() {
         );
         assert_eq!(app.options.active_provider, expected);
         assert!(app.accounts.is_empty());
-        assert_eq!(app.running_agy_pids, [] as [u32; 0]);
+        assert_eq!(app.running_pids, [] as [u32; 0]);
     }
     let backward = [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Agy];
     for expected in backward {
@@ -702,11 +702,11 @@ fn provider_switch_ignores_stale_events_and_selects_active_account() {
     )];
     app.apply_event(BgEvent::StateReloaded {
         accounts: stale_views,
-        running_agy_pids: vec![123],
+        running_pids: vec![123],
         message: Some((BannerSeverity::Success, "stale".to_owned())),
     });
     assert!(app.accounts.is_empty());
-    assert_eq!(app.running_agy_pids, [] as [u32; 0]);
+    assert_eq!(app.running_pids, [] as [u32; 0]);
 
     // Final switch event loads Claude accounts and selects the active one.
     let claude_views = vec![
@@ -739,7 +739,7 @@ fn provider_switch_ignores_stale_events_and_selects_active_account() {
         )),
     });
     assert_eq!(app.accounts.len(), 2);
-    assert_eq!(app.running_agy_pids, vec![99]);
+    assert_eq!(app.running_pids, vec![99]);
     assert_eq!(
         app.selected_account().map(|a| a.id.as_str()),
         Some("alice@example.com")
@@ -767,7 +767,7 @@ fn provider_switch_ignores_stale_events_and_selects_active_account() {
         message: None,
     });
     assert!(app.accounts.is_empty());
-    assert_eq!(app.running_agy_pids, [] as [u32; 0]);
+    assert_eq!(app.running_pids, [] as [u32; 0]);
 
     app.apply_event(BgEvent::ProviderSwitched {
         provider: ProviderKind::Agy,
@@ -782,7 +782,7 @@ fn provider_switch_ignores_stale_events_and_selects_active_account() {
         message: None,
     });
     assert_eq!(app.accounts.len(), 1);
-    assert_eq!(app.running_agy_pids, vec![300]);
+    assert_eq!(app.running_pids, vec![300]);
     assert_eq!(
         app.selected_account().map(|a| a.id.as_str()),
         Some("agy@example.com")
@@ -865,7 +865,7 @@ fn header_renders_provider_tabs_in_all_visual_modes() {
 fn header_process_badge_uses_active_provider_label() {
     for provider in [ProviderKind::Agy, ProviderKind::Claude, ProviderKind::Codex] {
         let mut app = provider_app(provider, TuiOptions::default());
-        app.running_agy_pids = vec![42];
+        app.running_pids = vec![42];
         let text = buffer_to_text(&render_buffer_snapshot(&mut app, 120, 12));
         assert!(
             text.contains(&format!("{provider} running (1)")),
@@ -878,7 +878,7 @@ fn header_process_badge_uses_active_provider_label() {
 fn global_refresh_confirmation_only_for_agy() {
     for provider in [ProviderKind::Claude, ProviderKind::Codex] {
         let mut app = provider_app(provider, TuiOptions::default());
-        app.running_agy_pids = vec![7];
+        app.running_pids = vec![7];
         assert_eq!(
             app.handle_action(Action::RefreshAll),
             Some(BgCommand::RefreshAll { force_swap: false })
@@ -886,7 +886,7 @@ fn global_refresh_confirmation_only_for_agy() {
         assert_eq!(app.mode, InputMode::Normal);
     }
     let mut agy = provider_app(ProviderKind::Agy, TuiOptions::default());
-    agy.running_agy_pids = vec![7];
+    agy.running_pids = vec![7];
     assert_eq!(agy.handle_action(Action::RefreshAll), None);
     assert!(matches!(agy.mode, InputMode::ConfirmGlobalRefresh { .. }));
 }
@@ -979,7 +979,7 @@ fn render_header_row(provider: ProviderKind, email: &str, pids: Vec<u32>, width:
         ..TuiOptions::default()
     };
     let mut app = App::new(accounts, options, ScoringConfig::default(), fixed_now());
-    app.running_agy_pids = pids;
+    app.running_pids = pids;
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, width, 24));
     text.lines().next().unwrap_or("").to_owned()
 }

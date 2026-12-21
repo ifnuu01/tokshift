@@ -261,15 +261,11 @@ pub(crate) fn capture_active_if_fresher<K: KeyProvider, C: CredentialStore>(
         return Ok(None);
     };
 
-    let captured = vault.mutate(|data| {
+    let captured = vault.mutate_if_changed(|data| {
         let Some(existing) = data.find_mut(provider, &active_id) else {
             return Ok(false);
         };
-        if merge_active_envelope(existing, &active.envelope, now) {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(merge_active_envelope(existing, &active.envelope, now))
     })?;
 
     Ok(captured.then_some(active_id))
