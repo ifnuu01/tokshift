@@ -3,6 +3,7 @@
 //! Every test runs inside a dedicated `tempfile::tempdir()` and never touches the
 //! user's real `~/.claude` or `~/.claude.json` files.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +19,7 @@ use tokshift::core::{
 use tokshift::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
 use tokshift::providers::claude::{
     CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider,
-    NoopClaudeRefresher,
+    NoopClaudeRefresher, resolve_claude_paths,
 };
 use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
@@ -769,4 +770,93 @@ fn concurrent_claude_writes_preserve_mcp_oauth_with_file_lock() {
     let final_cj = TestEnv::read_json(&env.claude_json_path);
     assert!(final_cj["oauthAccount"].get("accountUuid").is_none());
     assert_eq!(final_cj["projects"], json!({ "/app": { "ok": true } }));
+}
+
+#[test]
+fn resolve_claude_paths_uses_config_dir_when_set() {
+    let config_dir = OsStr::new("/custom/claude-profile");
+    let expected_creds = PathBuf::from(config_dir).join(".credentials.json");
+    let expected_cj = PathBuf::from(config_dir).join(".claude.json");
+
+    let with_home = resolve_claude_paths(Some(config_dir), Some(PathBuf::from("/home/user")))
+        .expect("should resolve with home present");
+    assert_eq!(with_home, (expected_creds.clone(), expected_cj.clone()));
+
+    let without_home = resolve_claude_paths(Some(config_dir), None)
+        .expect("should resolve even when home is unavailable");
+    assert_eq!(without_home, (expected_creds, expected_cj));
+}
+
+#[test]
+fn resolve_claude_paths_falls_back_to_home_when_config_dir_is_blank_or_whitespace() {
+    let home = PathBuf::from("/home/alice");
+    let expected = (
+        home.join(".claude").join(".credentials.json"),
+        home.join(".claude.json"),
+    );
+
+    for raw in ["", "   ", "\t\n "] {
+        let resolved = resolve_claude_paths(Some(OsStr::new(raw)), Some(home.clone()))
+            .expect("blank CLAUDE_CONFIG_DIR should fall back to home");
+        assert_eq!(resolved, expected, "raw value: {raw:?}");
+    }
+}
+
+#[test]
+fn resolve_claude_paths_falls_back_to_home_when_config_dir_is_none() {
+    let home = PathBuf::from("/home/bob");
+    let resolved =
+        resolve_claude_paths(None, Some(home.clone())).expect("should fall back to home");
+    assert_eq!(
+        resolved,
+        (
+            home.join(".claude").join(".credentials.json"),
+            home.join(".claude.json"),
+        )
+    );
+}
+
+#[test]
+fn resolve_claude_paths_returns_not_found_when_config_dir_and_home_missing() {
+    let err_none =
+        resolve_claude_paths(None, None).expect_err("missing config_dir and home must fail");
+    assert!(matches!(err_none, AppError::NotFound(_)));
+
+    let err_blank = resolve_claude_paths(Some(OsStr::new("   ")), None)
+        .expect_err("blank config_dir with missing home must fail");
+    assert!(matches!(err_blank, AppError::NotFound(_)));
+}
+
+#[cfg(windows)]
+#[test]
+fn resolve_claude_paths_preserves_non_utf8_config_dir() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let raw = std::ffi::OsString::from_wide(&[0x0043, 0x003A, 0x005C, 0xD800]);
+    assert!(raw.to_str().is_none(), "test fixture must be non-UTF-8");
+
+    let resolved = resolve_claude_paths(Some(raw.as_os_str()), None)
+        .expect("non-UTF-8 CLAUDE_CONFIG_DIR should be preserved");
+    let base = PathBuf::from(&raw);
+    assert_eq!(
+        resolved,
+        (base.join(".credentials.json"), base.join(".claude.json"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_claude_paths_preserves_non_utf8_config_dir() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = OsStr::from_bytes(b"/tmp/claude-\xff");
+    assert!(raw.to_str().is_none(), "test fixture must be non-UTF-8");
+
+    let resolved = resolve_claude_paths(Some(raw), None)
+        .expect("non-UTF-8 CLAUDE_CONFIG_DIR should be preserved");
+    let base = PathBuf::from(raw);
+    assert_eq!(
+        resolved,
+        (base.join(".credentials.json"), base.join(".claude.json"))
+    );
 }
