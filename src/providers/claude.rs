@@ -565,3 +565,32 @@ fn extract_secret(obj: &Map<String, Value>, key: &str) -> Option<SecretString> {
         .filter(|s| !s.is_empty())
         .map(SecretString::from)
 }
+
+/// Returns the `claude-<accountUuid>` placeholder [`AccountId`] for a Claude
+/// credential envelope, checking both `claudeAiOauth.accountUuid` and the saved
+/// `oauthAccount` metadata snapshot.
+pub fn claude_placeholder_account_id(envelope: &CredentialEnvelope) -> Option<AccountId> {
+    let from_oauth = envelope
+        .extra
+        .get(ACCOUNT_UUID_KEY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let from_meta = envelope
+        .extra
+        .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
+        .or_else(|| {
+            envelope
+                .extra
+                .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+        })
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get(ACCOUNT_UUID_KEY))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let uuid = from_oauth.or(from_meta)?;
+    AccountId::parse(&format!("claude-{uuid}")).ok()
+}

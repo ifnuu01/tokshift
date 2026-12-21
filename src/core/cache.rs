@@ -232,9 +232,8 @@ impl QuotaCache {
                             tracing::warn!(
                                 path = %legacy_path.display(),
                                 error = %legacy_err,
-                                "failed to read legacy quota cache; falling back to empty cache"
+                                "failed to read legacy quota cache; continuing to next fallback"
                             );
-                            return CacheFile::default();
                         }
                     }
                 }
@@ -355,14 +354,19 @@ fn parse_cache_bytes(bytes: &[u8], path: &Path) -> CacheFile {
             );
             return CacheFile::default();
         }
-        return serde_json::from_value::<CacheFile>(value).unwrap_or_else(|err| {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "corrupt quota cache file; falling back to empty cache"
-            );
-            CacheFile::default()
-        });
+        let mut cache = match serde_json::from_value::<CacheFile>(value) {
+            Ok(cache) => cache,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "corrupt quota cache file; falling back to empty cache"
+                );
+                return CacheFile::default();
+            }
+        };
+        sanitize_cache_file(&mut cache);
+        return cache;
     }
 
     // 2. Legacy wrapper: { "entries": { "<email>": ... } } without version
@@ -399,9 +403,23 @@ fn parse_entries_map(map: &serde_json::Map<String, Value>, path: &Path) -> Cache
         );
     }
 
-    CacheFile {
+    let mut cache = CacheFile {
         version: CACHE_VERSION,
         entries,
+    };
+    sanitize_cache_file(&mut cache);
+    cache
+}
+
+fn sanitize_cache_file(cache: &mut CacheFile) {
+    for entry in cache.entries.values_mut() {
+        for group in &mut entry.report.groups {
+            for bucket in &mut group.buckets {
+                if bucket.reset_at.is_some_and(|dt| dt.timestamp() <= 0) {
+                    bucket.reset_at = None;
+                }
+            }
+        }
     }
 }
 
@@ -485,4 +503,123 @@ fn convert_legacy_entry(raw_key: &str, raw_entry: &Value) -> Option<(String, Cac
             report,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::core::QuotaWindow;
+
+    #[test]
+    fn read_file_continues_past_unreadable_legacy_fallback() {
+        let dir = TempDir::new().expect("tempdir");
+        let active_path = dir.path().join("quota_cache.json");
+        let bad_fallback = dir.path().join("unreadable_dir");
+        fs::create_dir(&bad_fallback).expect("create dir as unreadable fallback");
+        let good_fallback = dir.path().join("good_legacy_cache.json");
+
+        let account_id = AccountId::parse("fallback@example.com").expect("valid account id");
+        let now = Utc::now();
+        let good_cache = CacheFile {
+            version: CACHE_VERSION,
+            entries: BTreeMap::from([(
+                cache_key(ProviderKind::Agy, &account_id),
+                CacheEntry {
+                    cached_at: now,
+                    report: QuotaReport {
+                        provider: ProviderKind::Agy,
+                        account_id: account_id.clone(),
+                        groups: vec![QuotaGroup {
+                            id: "g1".to_owned(),
+                            name: "Group 1".to_owned(),
+                            description: None,
+                            buckets: vec![QuotaBucket::new(
+                                "b1".to_owned(),
+                                "5h".to_owned(),
+                                QuotaWindow::FiveHour,
+                                0.75,
+                                None,
+                                None,
+                            )],
+                        }],
+                        fetched_at: now,
+                    },
+                },
+            )]),
+        };
+        fs::write(
+            &good_fallback,
+            serde_json::to_vec(&good_cache).expect("serialize good cache"),
+        )
+        .expect("write good fallback");
+
+        let cache = QuotaCache::new(active_path, Duration::from_secs(300))
+            .with_legacy_fallbacks(vec![bad_fallback, good_fallback]);
+        let entry = cache
+            .get_entry(ProviderKind::Agy, &account_id)
+            .expect("should fall through to second valid fallback");
+        assert_eq!(entry.report.account_id, account_id);
+        assert_eq!(entry.report.groups[0].buckets[0].remaining_fraction, 0.75);
+    }
+
+    #[test]
+    fn parse_cache_bytes_sanitizes_zero_time_reset_at_in_v3_cache() {
+        let raw = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "agy:user@example.com": {
+                    "cached_at": "2026-01-01T00:00:00Z",
+                    "report": {
+                        "provider": "agy",
+                        "account_id": "user@example.com",
+                        "fetched_at": "2026-01-01T00:00:00Z",
+                        "groups": [
+                            {
+                                "id": "default",
+                                "name": "Default",
+                                "buckets": [
+                                    {
+                                        "id": "zero",
+                                        "label": "Zero",
+                                        "window": "five_hour",
+                                        "remaining_fraction": 1.0,
+                                        "remaining_pct": 100.0,
+                                        "reset_at": "0001-01-01T00:00:00Z"
+                                    },
+                                    {
+                                        "id": "epoch",
+                                        "label": "Epoch",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.5,
+                                        "remaining_pct": 50.0,
+                                        "reset_at": "1970-01-01T00:00:00Z"
+                                    },
+                                    {
+                                        "id": "valid",
+                                        "label": "Valid",
+                                        "window": "five_hour",
+                                        "remaining_fraction": 0.8,
+                                        "remaining_pct": 80.0,
+                                        "reset_at": "2026-01-02T00:00:00Z"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&raw).expect("serialize");
+        let parsed = parse_cache_bytes(&bytes, Path::new("quota_cache.json"));
+        let entry = parsed
+            .entries
+            .get("agy:user@example.com")
+            .expect("entry present");
+        let buckets = &entry.report.groups[0].buckets;
+        assert_eq!(buckets[0].reset_at, None);
+        assert_eq!(buckets[1].reset_at, None);
+        assert!(buckets[2].reset_at.is_some());
+    }
 }

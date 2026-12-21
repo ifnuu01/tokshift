@@ -52,7 +52,9 @@ use crate::providers::agy::{
     AgyKeyringStore, AgyOAuthClient, BrowserOpenMode, OAuthCredentials, OAuthEndpoints,
     ensure_default_auth_method,
 };
-use crate::providers::claude::{ClaudeCredentialStore, NoopClaudeRefresher};
+use crate::providers::claude::{
+    ClaudeCredentialStore, NoopClaudeRefresher, claude_placeholder_account_id,
+};
 use crate::providers::codex::{CodexCredentialStore, api_key_account_id, envelope_from_api_key};
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
@@ -251,20 +253,37 @@ where
     } else {
         Vec::new()
     };
-    if existing.iter().any(|acc| acc.id == id) {
+    let placeholder_id = if provider == ProviderKind::Claude && id.as_str().contains('@') {
+        claude_placeholder_account_id(&active.envelope).filter(|pid| *pid != id)
+    } else {
+        None
+    };
+    let has_email = existing.iter().any(|acc| acc.id == id);
+    let has_placeholder = placeholder_id
+        .as_ref()
+        .is_some_and(|pid| existing.iter().any(|acc| acc.id == *pid));
+    if has_email && !has_placeholder {
         return Ok(None);
     }
     let display_name = derive_display_name(provider, &active.envelope);
     let id_for_insert = id.clone();
     let inserted = vault.mutate(|data| {
+        let removed_placeholder = placeholder_id
+            .as_ref()
+            .and_then(|pid| data.remove(provider, pid));
         if data.find(provider, &id_for_insert).is_some() {
-            return Ok(false);
+            return Ok(removed_placeholder.is_some());
         }
+        let source = removed_placeholder
+            .as_ref()
+            .map_or(AccountSource::Cli, |old| old.source.clone());
+        let resolved_display_name =
+            display_name.or_else(|| removed_placeholder.and_then(|old| old.display_name));
         data.upsert(AccountRecord {
             id: id_for_insert.clone(),
             provider,
-            display_name,
-            source: AccountSource::Cli,
+            display_name: resolved_display_name,
+            source,
             envelope: active.envelope,
             last_updated: now,
         });
@@ -1872,5 +1891,168 @@ mod tests {
             .expect("auto-capture isolated");
         assert!(captured.is_none());
         assert!(!vault.path().exists());
+    }
+
+    #[test]
+    fn auto_capture_with_store_migrates_claude_uuid_placeholder_to_email() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+        let later = now + Duration::minutes(5);
+        let uuid = "12345678-abcd-ef01-2345-6789abcdef01";
+
+        // Seed an unrelated Claude UUID account that must remain untouched.
+        let other_uuid = "00000000-0000-0000-0000-000000000000";
+        vault
+            .upsert(make_record(
+                ProviderKind::Claude,
+                &format!("claude-{other_uuid}"),
+                Some("other-at"),
+                Some("other-rt"),
+                Some(now + Duration::hours(1)),
+            ))
+            .expect("upsert unrelated uuid");
+
+        // Initial capture before `.claude.json` has `emailAddress`.
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-old",
+                    "refreshToken": "sk-ant-old-rt",
+                    "expiresAt": (now + Duration::hours(1)).timestamp_millis(),
+                    "accountUuid": uuid
+                }
+            })
+            .to_string(),
+        )
+        .expect("write initial creds");
+
+        let first = auto_capture_with_store(ProviderKind::Claude, &store, &vault, false, now)
+            .expect("first capture")
+            .expect("should capture placeholder");
+        assert_eq!(first.as_str(), format!("claude-{uuid}"));
+
+        // Later `.claude.json` gains `emailAddress` for the same `accountUuid`.
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-fresh",
+                    "refreshToken": "sk-ant-fresh-rt",
+                    "expiresAt": (later + Duration::hours(2)).timestamp_millis(),
+                    "accountUuid": uuid
+                }
+            })
+            .to_string(),
+        )
+        .expect("write refreshed creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": {
+                    "emailAddress": "migrated@example.com",
+                    "displayName": "Migrated User",
+                    "accountUuid": uuid
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let second = auto_capture_with_store(ProviderKind::Claude, &store, &vault, false, later)
+            .expect("second capture")
+            .expect("should migrate placeholder to email");
+        assert_eq!(second.as_str(), "migrated@example.com");
+
+        let records = vault.list(ProviderKind::Claude).expect("list");
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.id.as_str() != format!("claude-{uuid}"))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.id.as_str() == format!("claude-{other_uuid}"))
+        );
+        let migrated = records
+            .iter()
+            .find(|r| r.id.as_str() == "migrated@example.com")
+            .expect("migrated email record present");
+        assert_eq!(migrated.display_name.as_deref(), Some("Migrated User"));
+        assert_eq!(migrated.last_updated, later);
+        assert_eq!(
+            migrated
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("sk-ant-fresh")
+        );
+    }
+
+    #[test]
+    fn auto_capture_with_store_deduplicates_when_uuid_lives_only_in_oauth_account() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = ClaudeCredentialStore::with_paths(creds_path.clone(), claude_json_path.clone());
+        let now = Utc::now();
+        let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        vault
+            .upsert(make_record(
+                ProviderKind::Claude,
+                &format!("claude-{uuid}"),
+                Some("placeholder-at"),
+                Some("placeholder-rt"),
+                Some(now + Duration::hours(1)),
+            ))
+            .expect("upsert placeholder");
+
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-meta",
+                    "refreshToken": "sk-ant-meta-rt",
+                    "expiresAt": (now + Duration::hours(2)).timestamp_millis()
+                }
+            })
+            .to_string(),
+        )
+        .expect("write creds");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({
+                "oauthAccount": {
+                    "emailAddress": "meta@example.com",
+                    "accountUuid": uuid
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let captured = auto_capture_with_store(ProviderKind::Claude, &store, &vault, false, now)
+            .expect("auto-capture")
+            .expect("should migrate");
+        assert_eq!(captured.as_str(), "meta@example.com");
+
+        let records = vault.list(ProviderKind::Claude).expect("list");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id.as_str(), "meta@example.com");
     }
 }
