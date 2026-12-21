@@ -1,7 +1,7 @@
 {
-  "name": "aisw-linux-x64-gnu",
-  "version": "3.1.0",
-  "description": "Prebuilt Linux x64 (glibc) binary for aisw",
+  "name": "tokshift-linux-x64-gnu",
+  "version": "3.2.0",
+  "description": "Prebuilt Linux x64 (glibc) binary for tokshift",
   "license": "MIT",
   "os": [
     "linux"

@@ -8,14 +8,14 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const CARGO_TOML = path.join(ROOT_DIR, 'Cargo.toml');
 const NPM_DIR = path.join(ROOT_DIR, 'npm');
 
-const ROOT_PKG = 'aisw';
+const ROOT_PKG = 'tokshift';
 
 const TARGET_MAP = {
-  'x86_64-pc-windows-msvc': { pkg: 'aisw-win32-x64', bin: 'aisw.exe', posixExec: false },
-  'aarch64-apple-darwin': { pkg: 'aisw-darwin-arm64', bin: 'aisw', posixExec: true },
-  'x86_64-apple-darwin': { pkg: 'aisw-darwin-x64', bin: 'aisw', posixExec: true },
-  'x86_64-unknown-linux-gnu': { pkg: 'aisw-linux-x64-gnu', bin: 'aisw', posixExec: true },
-  'aarch64-unknown-linux-gnu': { pkg: 'aisw-linux-arm64-gnu', bin: 'aisw', posixExec: true },
+  'x86_64-pc-windows-msvc': { pkg: 'tokshift-win32-x64', bin: 'tokshift.exe', posixExec: false },
+  'aarch64-apple-darwin': { pkg: 'tokshift-darwin-arm64', bin: 'tokshift', posixExec: true },
+  'x86_64-apple-darwin': { pkg: 'tokshift-darwin-x64', bin: 'tokshift', posixExec: true },
+  'x86_64-unknown-linux-gnu': { pkg: 'tokshift-linux-x64-gnu', bin: 'tokshift', posixExec: true },
+  'aarch64-unknown-linux-gnu': { pkg: 'tokshift-linux-arm64-gnu', bin: 'tokshift', posixExec: true },
 };
 
 function readCargoVersion() {

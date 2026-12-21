@@ -10,17 +10,17 @@ use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
-use aisw::core::vault::{AccountRecord, AccountSource, VaultStore};
-use aisw::core::{
+use tokshift::core::vault::{AccountRecord, AccountSource, VaultStore};
+use tokshift::core::{
     AccountId, AppError, CredentialEnvelope, CredentialStore, ProviderKind, RefreshError,
     SessionManager, SwitchOptions,
 };
-use aisw::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
-use aisw::providers::claude::{
+use tokshift::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
+use tokshift::providers::claude::{
     CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider,
     NoopClaudeRefresher,
 };
-use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
 struct TestEnv {
     _dir: tempfile::TempDir,
@@ -514,11 +514,11 @@ fn store_and_refresher_reject_other_providers() {
 
     let refresher = NoopClaudeRefresher;
     assert!(matches!(
-        aisw::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
+        tokshift::core::TokenRefresher::refresh(&refresher, ProviderKind::Agy, &id, &envelope),
         Err(RefreshError::Unsupported(_))
     ));
     assert!(matches!(
-        aisw::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
+        tokshift::core::TokenRefresher::refresh(&refresher, ProviderKind::Claude, &id, &envelope),
         Err(RefreshError::Unsupported(_))
     ));
 }

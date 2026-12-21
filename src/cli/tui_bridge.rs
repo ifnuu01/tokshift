@@ -76,14 +76,11 @@ fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<super::RuntimeKeyProvid
 }
 
 fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
-    let cache = QuotaCache::new(
+    QuotaCache::new(
         paths.cache.clone(),
         Duration::from_secs(config.quota.cache_ttl_secs),
-    );
-    match &paths.legacy_cache {
-        Some(legacy_path) => cache.with_legacy_fallback(legacy_path.clone()),
-        None => cache,
-    }
+    )
+    .with_legacy_fallbacks(paths.legacy_caches.clone())
 }
 
 fn read_active_email(provider: ProviderKind) -> Option<AccountId> {

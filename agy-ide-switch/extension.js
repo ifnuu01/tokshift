@@ -25,7 +25,7 @@ let switchFileWatcher = null;
 let lastSwitchTimestamp = 0;
 let switchDebounceTimer = null;
 let customActiveSwitchPath = null;
-// Tests replace the agy-switch runner so they never touch the real binary, vault or credentials
+// Tests replace the tokshift runner so they never touch the real binary, vault or credentials
 let runAgySwitchOverride = null;
 
 function _setRunAgySwitchForTest(fn) {
@@ -39,7 +39,7 @@ function _setActiveSwitchPathForTest(p) {
 function getActiveSwitchPath() {
   if (customActiveSwitchPath) return customActiveSwitchPath;
   const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
-  return path.join(home, '.aisw', 'active_switch.json');
+  return path.join(home, '.tokshift', 'active_switch.json');
 }
 
 function getSwitchDir() {
@@ -47,7 +47,7 @@ function getSwitchDir() {
 }
 
 /**
- * Execute aisw with given arguments and return parsed JSON
+ * Execute tokshift with given arguments and return parsed JSON
  * @param {string[]} args
  * @returns {Promise<any>}
  */
@@ -63,7 +63,7 @@ function runAgySwitch(args) {
         const parsed = JSON.parse(stdout.trim());
         resolve(parsed);
       } catch (parseErr) {
-        reject(new Error(`Failed to parse aisw output: ${stdout}`));
+        reject(new Error(`Failed to parse tokshift output: ${stdout}`));
       }
     });
   });
@@ -118,7 +118,7 @@ async function applyToIDERuntime(data) {
 }
 
 /**
- * Make the IDE use agy-switch's active account. The IDE persists its own OAuth session, so after a
+ * Make the IDE use tokshift's active account. The IDE persists its own OAuth session, so after a
  * restart (or a sign-in from the IDE's account menu) it can run on a different account than the
  * CLI while the status bar shows the CLI one. Compares the IDE's current refresh token with the
  * active account's and applies the account only when they differ.
@@ -170,7 +170,7 @@ async function fetchQuotas(statusData) {
     }
   }
 
-  // 2. Try querying agy-switch usage --json if available
+  // 2. Try querying tokshift usage --json if available
   try {
     const usageRes = await runAgySwitch(['usage', '--json']);
     if (usageRes && usageRes.status === 'ok') {
@@ -323,7 +323,7 @@ async function handleSwitchAccount() {
   try {
     statusData = await runAgySwitch(['status', '--json']);
   } catch (err) {
-    vscode.window.showErrorMessage(`Failed to load accounts from aisw: ${err.message}`);
+    vscode.window.showErrorMessage(`Failed to load accounts from tokshift: ${err.message}`);
     return;
   }
 
@@ -527,7 +527,7 @@ async function handleExternalSwitchEvent(event) {
 }
 
 /**
- * Set up real-time file watcher on ~/.aisw/active_switch.json
+ * Set up real-time file watcher on ~/.tokshift/active_switch.json
  * @param {vscode.ExtensionContext} [context]
  */
 function setupSwitchWatcher(context) {
@@ -618,10 +618,10 @@ async function handleRefreshQuota() {
  */
 function handleAddAccount() {
   const terminal = vscode.window.createTerminal({
-    name: 'aisw: Add Account'
+    name: 'tokshift: Add Account'
   });
   terminal.show();
-  terminal.sendText('aisw add');
+  terminal.sendText('tokshift add');
 }
 
 // ==================== Lifecycle Hooks ====================
@@ -654,7 +654,7 @@ async function activate(context) {
   // Initial status bar update
   await updateStatusBar(false);
 
-  // Bring the IDE session in line with agy-switch's active account. Previously this only assumed
+  // Bring the IDE session in line with tokshift's active account. Previously this only assumed
   // the IDE already used it, so after a restart the IDE kept its own account while the status bar
   // showed another one.
   try {
@@ -663,7 +663,7 @@ async function activate(context) {
       const changed = await reconcileIDEWithActiveAccount(data.active);
       currentAppliedEmail = data.active.toLowerCase();
       if (changed) {
-        vscode.window.showInformationMessage(`Antigravity IDE session synced to ${data.active} (aisw active account).`);
+        vscode.window.showInformationMessage(`Antigravity IDE session synced to ${data.active} (tokshift active account).`);
         await updateStatusBar(false);
       }
     }

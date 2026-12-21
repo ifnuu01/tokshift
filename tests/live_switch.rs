@@ -4,18 +4,6 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use aisw::core::live_switch::{
-    LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome, ServerReloadOutcome, ServerReloader,
-    ServerRestartMode, ServerStatus, build_resume_command, coordinate_live_switch,
-    format_provider_resume_shell_command, is_safe_interactive_target, parse_server_status,
-    reload_orca_pane, select_orca_target, validate_conversation_id,
-};
-use aisw::core::{AppError, ProviderKind, ScoringConfig};
-use aisw::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
-use aisw::tui::App;
-use aisw::tui::app::{Action, BgCommand, BgEvent, InputMode, TuiOptions};
-use aisw::tui::events::map_key_event;
-use aisw::tui::ui::render_buffer_snapshot;
 use assert_cmd::Command;
 use chrono::{TimeZone, Utc};
 use predicates::str::contains;
@@ -23,6 +11,18 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::json;
 use tempfile::TempDir;
+use tokshift::core::live_switch::{
+    LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome, ServerReloadOutcome, ServerReloader,
+    ServerRestartMode, ServerStatus, build_resume_command, coordinate_live_switch,
+    format_provider_resume_shell_command, is_safe_interactive_target, parse_server_status,
+    reload_orca_pane, select_orca_target, validate_conversation_id,
+};
+use tokshift::core::{AppError, ProviderKind, ScoringConfig};
+use tokshift::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
+use tokshift::tui::App;
+use tokshift::tui::app::{Action, BgCommand, BgEvent, InputMode, TuiOptions};
+use tokshift::tui::events::map_key_event;
+use tokshift::tui::ui::render_buffer_snapshot;
 
 const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -137,12 +137,12 @@ fn interactive_terminal(handle: &str, title: &str, workspace: &str) -> OrcaTermi
 }
 
 fn cli_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("aisw").unwrap();
-    cmd.env("AISW_VAULT_PATH", dir.join("vault.v3.enc"))
-        .env("AISW_CONFIG_PATH", dir.join("config.toml"))
-        .env("AISW_CACHE_PATH", dir.join("quota_cache.json"))
-        .env("AISW_EVENT_PATH", dir.join("active_switch.json"))
-        .env("AISW_KEY_HEX", TEST_KEY_HEX);
+    let mut cmd = Command::cargo_bin("tokshift").unwrap();
+    cmd.env("TOKSHIFT_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("TOKSHIFT_CONFIG_PATH", dir.join("config.toml"))
+        .env("TOKSHIFT_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("TOKSHIFT_EVENT_PATH", dir.join("active_switch.json"))
+        .env("TOKSHIFT_KEY_HEX", TEST_KEY_HEX);
     cmd
 }
 

@@ -1,0 +1,31 @@
+{
+  "name": "tokshift",
+  "version": "3.2.0",
+  "description": "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ifnuu01/tokshift.git",
+    "directory": "npm/tokshift"
+  },
+  "homepage": "https://github.com/ifnuu01/tokshift#readme",
+  "bugs": {
+    "url": "https://github.com/ifnuu01/tokshift/issues"
+  },
+  "bin": {
+    "tokshift": "bin/cli.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "tokshift-win32-x64": "3.2.0",
+    "tokshift-darwin-arm64": "3.2.0",
+    "tokshift-darwin-x64": "3.2.0",
+    "tokshift-linux-x64-gnu": "3.2.0",
+    "tokshift-linux-arm64-gnu": "3.2.0"
+  }
+}

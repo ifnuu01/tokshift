@@ -47,42 +47,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aisw"
-version = "3.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "assert_cmd",
- "base64 0.22.1",
- "chrono",
- "clap",
- "dirs",
- "hex",
- "keyring",
- "notify-rust",
- "open",
- "predicates",
- "ratatui",
- "reqwest",
- "rusqlite",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "sysinfo",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "url",
- "windows-sys 0.59.0",
- "zeroize",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3378,6 +3342,42 @@ checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "tokshift"
+version = "3.2.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "assert_cmd",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs",
+ "hex",
+ "keyring",
+ "notify-rust",
+ "open",
+ "predicates",
+ "ratatui",
+ "reqwest",
+ "rusqlite",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
