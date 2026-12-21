@@ -54,6 +54,10 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install Linux D-Bus dev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
