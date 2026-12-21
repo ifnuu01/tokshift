@@ -5,16 +5,16 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use aisw::core::session::SwitchSource;
-use aisw::core::{
+use chrono::{DateTime, Duration, Utc};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Map, Value, json};
+use tokshift::core::session::SwitchSource;
+use tokshift::core::{
     AccountId, AccountRecord, AccountSource, ActiveCredential, AppError, CredentialEnvelope,
     CredentialStore, ProviderKind, RefreshError, SessionManager, SwitchEvent, SwitchOptions,
     TokenHealth, TokenRefresher, VaultIntegrity, VaultStore,
 };
-use aisw::infra::crypto::{self, InMemoryKeyProvider, MasterKey};
-use chrono::{DateTime, Duration, Utc};
-use secrecy::{ExposeSecret, SecretString};
-use serde_json::{Map, Value, json};
+use tokshift::infra::crypto::{self, InMemoryKeyProvider, MasterKey};
 
 #[derive(Default)]
 struct MockCredentialStore {

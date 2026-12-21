@@ -1118,7 +1118,7 @@ async fn handle_callback_connection(
     if !constant_time_eq(expected_state, provided_state) {
         let html = render_callback_html(
             "Authentication Rejected",
-            "CSRF state validation failed. Please retry login from aisw.",
+            "CSRF state validation failed. Please retry login from tokshift.",
         );
         try_send_html(stream, "403 Forbidden", &html).await;
         return CallbackOutcome::RejectedContinue;
@@ -1149,7 +1149,7 @@ async fn handle_callback_connection(
 
     let html = render_callback_html(
         "Login Successful",
-        "You may close this browser window and return to aisw.",
+        "You may close this browser window and return to tokshift.",
     );
     try_send_html(stream, "200 OK", &html).await;
     CallbackOutcome::Accepted(auth_code)

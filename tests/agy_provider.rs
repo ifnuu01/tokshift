@@ -19,21 +19,21 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use aisw::core::{
+use tokshift::core::{
     AccountId, AccountRecord, AccountSource, CredentialEnvelope, ProviderKind, RefreshError,
     VaultData,
 };
-use aisw::infra::http::HttpClient;
-use aisw::infra::ide_sqlite::{
+use tokshift::infra::http::HttpClient;
+use tokshift::infra::ide_sqlite::{
     MergeOutcome, decrypt_ide_secret_blob, extract_email_from_ide_key, merge_ide_account,
     parse_ide_secret_payload, read_encrypted_ide_items_sync,
 };
-use aisw::providers::agy::{
+use tokshift::providers::agy::{
     AgyOAuthClient, AgyProvider, OAuthCredentials, OAuthEndpoints, await_oauth_callback,
     await_oauth_callback_with_read_timeout, decode_jwt_email, ensure_default_auth_method,
     escape_html,
 };
-use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
+use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
 fn test_oauth_client(token_url: String) -> AgyOAuthClient {
     let http = HttpClient::new()
@@ -583,7 +583,7 @@ fn ide_sqlite_handles_blob_values_rejects_bad_types_and_redacts_json_errors() {
 
 #[test]
 fn constant_time_eq_handles_equal_and_unequal_strings() {
-    use aisw::providers::agy::constant_time_eq;
+    use tokshift::providers::agy::constant_time_eq;
     assert!(constant_time_eq("abc-123", "abc-123"));
     assert!(!constant_time_eq("abc-123", "abc-124"));
     assert!(!constant_time_eq("abc-123", "abc-1234"));

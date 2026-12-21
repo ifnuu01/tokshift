@@ -6,11 +6,11 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const PLATFORM_PACKAGES = {
-  'win32-x64': { pkg: 'aisw-win32-x64', bin: 'bin/aisw.exe' },
-  'darwin-arm64': { pkg: 'aisw-darwin-arm64', bin: 'bin/aisw' },
-  'darwin-x64': { pkg: 'aisw-darwin-x64', bin: 'bin/aisw' },
-  'linux-x64': { pkg: 'aisw-linux-x64-gnu', bin: 'bin/aisw' },
-  'linux-arm64': { pkg: 'aisw-linux-arm64-gnu', bin: 'bin/aisw' },
+  'win32-x64': { pkg: 'tokshift-win32-x64', bin: 'bin/tokshift.exe' },
+  'darwin-arm64': { pkg: 'tokshift-darwin-arm64', bin: 'bin/tokshift' },
+  'darwin-x64': { pkg: 'tokshift-darwin-x64', bin: 'bin/tokshift' },
+  'linux-x64': { pkg: 'tokshift-linux-x64-gnu', bin: 'bin/tokshift' },
+  'linux-arm64': { pkg: 'tokshift-linux-arm64-gnu', bin: 'bin/tokshift' },
 };
 
 function resolvePlatformPackage(platform = process.platform, arch = process.arch) {
@@ -29,7 +29,7 @@ function resolveBinaryPath(
     const supported = Object.keys(PLATFORM_PACKAGES).join(', ');
     return {
       error:
-        `aisw: unsupported platform "${platform}-${arch}".\n` +
+        `tokshift: unsupported platform "${platform}-${arch}".\n` +
         `Supported targets: ${supported}.\n` +
         'You can still build from source with Rust: cargo install --path .',
     };
@@ -45,9 +45,9 @@ function resolveBinaryPath(
     }
     return {
       error:
-        `aisw: missing optional platform package "${entry.pkg}" for ${platform}-${arch}.\n` +
+        `tokshift: missing optional platform package "${entry.pkg}" for ${platform}-${arch}.\n` +
         'If you installed with --no-optional or --omit=optional, reinstall without those flags:\n' +
-        '  npm install -g aisw',
+        '  npm install -g tokshift',
     };
   }
 }
@@ -61,7 +61,7 @@ function main() {
 
   const result = spawnSync(resolved.path, process.argv.slice(2), { stdio: 'inherit' });
   if (result.error) {
-    process.stderr.write(`aisw: failed to launch binary (${resolved.path}): ${result.error.message}\n`);
+    process.stderr.write(`tokshift: failed to launch binary (${resolved.path}): ${result.error.message}\n`);
     process.exit(1);
   }
 

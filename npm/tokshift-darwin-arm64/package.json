@@ -1,0 +1,15 @@
+{
+  "name": "tokshift-darwin-arm64",
+  "version": "3.2.0",
+  "description": "Prebuilt macOS arm64 (Apple Silicon) binary for tokshift",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

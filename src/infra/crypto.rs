@@ -16,12 +16,14 @@ use crate::core::AppError;
 
 pub const VAULT_FORMAT_VERSION: u32 = 3;
 pub const VAULT_ALG_AES_256_GCM: &str = "aes-256-gcm";
-pub const VAULT_V3_AAD: &[u8] = b"aisw:vault:v3:aes-256-gcm";
+pub const VAULT_V3_AAD: &[u8] = b"tokshift:vault:v3:aes-256-gcm";
+pub const LEGACY_AISW_VAULT_V3_AAD: &[u8] = b"aisw:vault:v3:aes-256-gcm";
 pub const LEGACY_VAULT_V3_AAD: &[u8] = b"agy-switch:vault:v3:aes-256-gcm";
 pub const MASTER_KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 
-pub const KEYRING_SERVICE: &str = "aisw";
+pub const KEYRING_SERVICE: &str = "tokshift";
+pub const LEGACY_AISW_KEYRING_SERVICE: &str = "aisw";
 pub const LEGACY_KEYRING_SERVICE: &str = "agy-switch";
 pub const KEYRING_USER: &str = "vault-master-key-v3";
 
@@ -227,7 +229,8 @@ pub fn encrypt(key: &MasterKey, plaintext: &[u8]) -> Result<EncryptedVaultV3, Ap
 /// Decrypts a Vault v3 envelope using AES-256-GCM.
 ///
 /// Verifies canonical [`VAULT_V3_AAD`] first, then falls back to
-/// [`LEGACY_VAULT_V3_AAD`] for seamless migration from `agy-switch` v3.0.0.
+/// [`LEGACY_AISW_VAULT_V3_AAD`] and [`LEGACY_VAULT_V3_AAD`] for seamless
+/// migration from `aisw` and `agy-switch` v3.0.0.
 pub fn decrypt(key: &MasterKey, envelope: &EncryptedVaultV3) -> Result<Vec<u8>, AppError> {
     if envelope.version != VAULT_FORMAT_VERSION {
         return Err(AppError::VaultCorrupt(format!(
@@ -259,6 +262,14 @@ pub fn decrypt(key: &MasterKey, envelope: &EncryptedVaultV3) -> Result<Vec<u8>, 
         aad: VAULT_V3_AAD,
     };
     if let Ok(plaintext) = cipher.decrypt(nonce, canonical) {
+        return Ok(plaintext);
+    }
+
+    let legacy_aisw = Payload {
+        msg: ciphertext.as_slice(),
+        aad: LEGACY_AISW_VAULT_V3_AAD,
+    };
+    if let Ok(plaintext) = cipher.decrypt(nonce, legacy_aisw) {
         return Ok(plaintext);
     }
 
@@ -511,29 +522,35 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_accepts_legacy_agy_switch_aad_and_rejects_wrong_key() {
+    fn decrypt_accepts_canonical_and_legacy_aads_and_rejects_wrong_key() {
         let key = MasterKey::generate();
         let wrong_key = MasterKey::generate();
         let cipher = Aes256Gcm::new(key.expose_bytes().into());
-        let nonce_bytes = [9_u8; NONCE_LEN];
         let plaintext = br#"{"version":3,"providers":{}}"#;
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: plaintext.as_ref(),
-                    aad: LEGACY_VAULT_V3_AAD,
-                },
-            )
-            .expect("legacy encrypt");
-        let env = EncryptedVaultV3 {
-            version: VAULT_FORMAT_VERSION,
-            alg: VAULT_ALG_AES_256_GCM.to_owned(),
-            nonce: BASE64.encode(nonce_bytes),
-            ciphertext: BASE64.encode(ct),
-        };
-        assert_eq!(decrypt(&key, &env).expect("legacy aad decrypts"), plaintext);
-        assert!(decrypt(&wrong_key, &env).is_err());
+
+        for (idx, aad) in [VAULT_V3_AAD, LEGACY_AISW_VAULT_V3_AAD, LEGACY_VAULT_V3_AAD]
+            .into_iter()
+            .enumerate()
+        {
+            let nonce_bytes = [u8::try_from(idx + 9).expect("nonce byte"); NONCE_LEN];
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: plaintext.as_ref(),
+                        aad,
+                    },
+                )
+                .expect("encrypt with aad");
+            let env = EncryptedVaultV3 {
+                version: VAULT_FORMAT_VERSION,
+                alg: VAULT_ALG_AES_256_GCM.to_owned(),
+                nonce: BASE64.encode(nonce_bytes),
+                ciphertext: BASE64.encode(ct),
+            };
+            assert_eq!(decrypt(&key, &env).expect("aad decrypts"), plaintext);
+            assert!(decrypt(&wrong_key, &env).is_err());
+        }
     }
 
     #[test]

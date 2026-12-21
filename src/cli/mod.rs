@@ -24,23 +24,23 @@ use crate::infra::crypto::{self, KeyProvider, KeyringKeyProvider, MASTER_KEY_LEN
 use crate::infra::fs as infra_fs;
 
 /// Environment variable overriding the vault file path.
-pub const ENV_VAULT_PATH: &str = "AISW_VAULT_PATH";
+pub const ENV_VAULT_PATH: &str = "TOKSHIFT_VAULT_PATH";
 /// Environment variable overriding the config TOML file path.
-pub const ENV_CONFIG_PATH: &str = "AISW_CONFIG_PATH";
+pub const ENV_CONFIG_PATH: &str = "TOKSHIFT_CONFIG_PATH";
 /// Environment variable overriding the quota cache JSON file path.
-pub const ENV_CACHE_PATH: &str = "AISW_CACHE_PATH";
+pub const ENV_CACHE_PATH: &str = "TOKSHIFT_CACHE_PATH";
 /// Environment variable overriding the active switch event JSON file path.
-pub const ENV_EVENT_PATH: &str = "AISW_EVENT_PATH";
+pub const ENV_EVENT_PATH: &str = "TOKSHIFT_EVENT_PATH";
 /// Environment variable supplying a 32-byte hex master key (isolated tests).
-pub const ENV_KEY_HEX: &str = "AISW_KEY_HEX";
+pub const ENV_KEY_HEX: &str = "TOKSHIFT_KEY_HEX";
 /// Environment variable overriding the update check cache JSON file path.
-pub const ENV_UPDATE_CACHE_PATH: &str = "AISW_UPDATE_CACHE_PATH";
+pub const ENV_UPDATE_CACHE_PATH: &str = "TOKSHIFT_UPDATE_CACHE_PATH";
 /// Environment variable disabling passive update hints when set to `1` or `true`.
-pub const ENV_NO_UPDATE_CHECK: &str = "AISW_NO_UPDATE_CHECK";
+pub const ENV_NO_UPDATE_CHECK: &str = "TOKSHIFT_NO_UPDATE_CHECK";
 
 /// Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex.
 #[derive(Debug, Parser)]
-#[command(name = "aisw", version, about, long_about = None)]
+#[command(name = "tokshift", version, about, long_about = None)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "clap CLI global boolean flags (--json, --silent, --verbose, --force, --ascii, --no-color)"
@@ -52,7 +52,7 @@ pub struct Cli {
         global = true,
         value_enum,
         default_value_t = ProviderArg::Agy,
-        env = "AISW_PROVIDER"
+        env = "TOKSHIFT_PROVIDER"
     )]
     pub provider: ProviderArg,
 
@@ -146,7 +146,7 @@ pub enum OutputFormat {
     Json,
 }
 
-/// Browser preference passed to `aisw add --browser`.
+/// Browser preference passed to `tokshift add --browser`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BrowserChoice {
     /// Open the system default browser.
@@ -155,7 +155,7 @@ pub enum BrowserChoice {
     None,
 }
 
-/// Trigger source argument passed to `aisw switch --source`.
+/// Trigger source argument passed to `tokshift switch --source`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SwitchSourceArg {
     /// Initiated by the CLI or terminal user (default).
@@ -308,7 +308,7 @@ pub enum Command {
         command: ConfigCommand,
     },
 
-    /// Check for a newer aisw release without overwriting binaries.
+    /// Check for a newer tokshift release without overwriting binaries.
     Update {
         /// Check for updates without modifying any files or binaries.
         #[arg(long)]
@@ -316,14 +316,14 @@ pub enum Command {
     },
 }
 
-/// Subcommands under `aisw vault`.
+/// Subcommands under `tokshift vault`.
 #[derive(Debug, Subcommand)]
 pub enum VaultCommand {
     /// Verify vault file existence, decryption, and backup health.
     Check,
 }
 
-/// Subcommands under `aisw config`.
+/// Subcommands under `tokshift config`.
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Display the effective validated configuration.
@@ -346,11 +346,12 @@ pub struct PathOverrides {
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
     pub vault: PathBuf,
+    pub legacy_aisw_v3_vault: Option<PathBuf>,
     pub legacy_v3_vault: Option<PathBuf>,
     pub legacy_vault: Option<PathBuf>,
     pub config: PathBuf,
     pub cache: PathBuf,
-    pub legacy_cache: Option<PathBuf>,
+    pub legacy_caches: Vec<PathBuf>,
     pub event: PathBuf,
     pub update_cache: PathBuf,
 }
@@ -382,53 +383,67 @@ impl RuntimePaths {
         home_dir: &Path,
         overrides: PathOverrides,
     ) -> Self {
-        let default_v3_vault = data_dir.join("aisw").join("vault.v3.enc");
+        let default_v3_vault = data_dir.join("tokshift").join("vault.v3.enc");
+        let prev_aisw_v3_vault = data_dir.join("aisw").join("vault.v3.enc");
         let prev_v3_vault = data_dir.join("agy-switch").join("vault.v3.enc");
         let legacy_v2_vault = home_dir
             .join(".gemini")
             .join("antigravity-cli")
             .join("accounts.json");
 
-        let (vault, legacy_v3_vault, legacy_vault) = if let Some(explicit) = overrides.vault {
-            (explicit, None, None)
-        } else {
-            let discovered_v3 =
-                (!default_v3_vault.exists() && prev_v3_vault.is_file()).then_some(prev_v3_vault);
-            let discovered_v2 = (!default_v3_vault.exists()
-                && discovered_v3.is_none()
-                && legacy_v2_vault.is_file())
-            .then_some(legacy_v2_vault);
-            (default_v3_vault, discovered_v3, discovered_v2)
-        };
+        let (vault, legacy_aisw_v3_vault, legacy_v3_vault, legacy_vault) =
+            if let Some(explicit) = overrides.vault {
+                (explicit, None, None, None)
+            } else {
+                let discovered_aisw = (!default_v3_vault.exists() && prev_aisw_v3_vault.is_file())
+                    .then_some(prev_aisw_v3_vault);
+                let discovered_v3 = (!default_v3_vault.exists()
+                    && discovered_aisw.is_none()
+                    && prev_v3_vault.is_file())
+                .then_some(prev_v3_vault);
+                let discovered_v2 = (!default_v3_vault.exists()
+                    && discovered_aisw.is_none()
+                    && discovered_v3.is_none()
+                    && legacy_v2_vault.is_file())
+                .then_some(legacy_v2_vault);
+                (
+                    default_v3_vault,
+                    discovered_aisw,
+                    discovered_v3,
+                    discovered_v2,
+                )
+            };
 
+        let legacy_aisw_cache = data_dir.join("aisw").join("quota_cache.json");
         let legacy_v2_cache = home_dir
             .join(".gemini")
             .join("antigravity-cli")
             .join("quota_cache.json");
-        let (cache, legacy_cache) = if let Some(explicit) = overrides.cache {
-            (explicit, None)
+        let (cache, legacy_caches) = if let Some(explicit) = overrides.cache {
+            (explicit, Vec::new())
         } else {
             (
-                data_dir.join("aisw").join("quota_cache.json"),
-                Some(legacy_v2_cache),
+                data_dir.join("tokshift").join("quota_cache.json"),
+                vec![legacy_aisw_cache, legacy_v2_cache],
             )
         };
 
         Self {
             vault,
+            legacy_aisw_v3_vault,
             legacy_v3_vault,
             legacy_vault,
             config: overrides
                 .config
-                .unwrap_or_else(|| config_dir.join("aisw").join("config.toml")),
+                .unwrap_or_else(|| config_dir.join("tokshift").join("config.toml")),
             cache,
-            legacy_cache,
+            legacy_caches,
             event: overrides
                 .event
-                .unwrap_or_else(|| home_dir.join(".aisw").join("active_switch.json")),
+                .unwrap_or_else(|| home_dir.join(".tokshift").join("active_switch.json")),
             update_cache: overrides
                 .update_cache
-                .unwrap_or_else(|| data_dir.join("aisw").join("update_check.json")),
+                .unwrap_or_else(|| data_dir.join("tokshift").join("update_check.json")),
         }
     }
 
@@ -443,8 +458,8 @@ impl RuntimePaths {
             .join(format!("switch-{}.lock", provider.as_str()))
     }
 
-    /// Auto-migrates an existing `agy-switch` v3.0.0 vault or a legacy v2.1 vault
-    /// into `self.vault` when `aisw/vault.v3.enc` does not yet exist.
+    /// Auto-migrates an existing `aisw` v3.1 vault, `agy-switch` v3.0.0 vault,
+    /// or legacy v2.1 vault into `self.vault` when `tokshift/vault.v3.enc` does not yet exist.
     ///
     /// Never deletes the source legacy vault file. Safe and idempotent under the
     /// vault sidecar lock.
@@ -452,22 +467,36 @@ impl RuntimePaths {
         &self,
         key_provider: &K,
     ) -> Result<bool, AppError> {
+        let aisw_key_provider =
+            KeyringKeyProvider::new(crypto::LEGACY_AISW_KEYRING_SERVICE, crypto::KEYRING_USER);
         let legacy_key_provider =
             KeyringKeyProvider::new(crypto::LEGACY_KEYRING_SERVICE, crypto::KEYRING_USER);
-        self.migrate_legacy_vault_with_key_provider(key_provider, &legacy_key_provider)
+        self.migrate_legacy_vault_with_key_providers(
+            key_provider,
+            &aisw_key_provider,
+            &legacy_key_provider,
+        )
     }
 
-    /// Variant of [`Self::migrate_legacy_vault_if_needed`] accepting an explicit
-    /// legacy key provider so tests can verify `agy-switch` → `aisw` migration
-    /// without touching the OS keychain.
-    pub fn migrate_legacy_vault_with_key_provider<K: KeyProvider, L: KeyProvider>(
+    /// Variant of [`Self::migrate_legacy_vault_if_needed`] accepting explicit
+    /// legacy key providers so tests can verify `aisw` / `agy-switch` → `tokshift`
+    /// migration without touching the OS keychain.
+    pub fn migrate_legacy_vault_with_key_providers<
+        K: KeyProvider,
+        A: KeyProvider,
+        L: KeyProvider,
+    >(
         &self,
         key_provider: &K,
+        aisw_key_provider: &A,
         legacy_key_provider: &L,
     ) -> Result<bool, AppError> {
         const MAX_LEGACY_VAULT_BYTES: u64 = 16 * 1024 * 1024;
 
-        if self.legacy_v3_vault.is_none() && self.legacy_vault.is_none() {
+        if self.legacy_aisw_v3_vault.is_none()
+            && self.legacy_v3_vault.is_none()
+            && self.legacy_vault.is_none()
+        {
             return Ok(false);
         }
 
@@ -478,44 +507,35 @@ impl RuntimePaths {
             return Ok(false);
         }
 
-        // 1. Prefer migrating an existing `agy-switch` v3.0.0 vault.
-        if let Some(prev_v3_path) = &self.legacy_v3_vault
-            && prev_v3_path.is_file()
+        // 1. Prefer migrating an existing `aisw` v3.1 vault.
+        if let Some(prev_aisw_path) = &self.legacy_aisw_v3_vault
+            && try_migrate_v3_vault(
+                prev_aisw_path,
+                &self.vault,
+                aisw_key_provider,
+                key_provider,
+                "aisw",
+                MAX_LEGACY_VAULT_BYTES,
+            )?
         {
-            let raw = infra_fs::read_bounded(prev_v3_path, MAX_LEGACY_VAULT_BYTES)?;
-            if let crypto::DetectedVaultFormat::V3(envelope) = crypto::detect_vault_format(&raw)? {
-                let prev_key = legacy_key_provider.load_key()?.ok_or_else(|| {
-                    AppError::Keyring(
-                        "legacy agy-switch vault exists on disk but master key is missing from keyring".to_owned(),
-                    )
-                })?;
-                let plaintext = Zeroizing::new(crypto::decrypt(&prev_key, &envelope)?);
-                let mut migrated_data: VaultData =
-                    serde_json::from_slice(&plaintext).map_err(|err| {
-                        AppError::VaultCorrupt(format!(
-                            "invalid legacy agy-switch v3 vault payload (line {}, column {})",
-                            err.line(),
-                            err.column()
-                        ))
-                    })?;
-                ensure_agy_auth_method_default(&mut migrated_data);
-
-                let new_key = key_provider.get_or_create_key()?;
-                let reencoded = Zeroizing::new(serde_json::to_vec(&migrated_data)?);
-                let new_env = crypto::encrypt(&new_key, &reencoded)?;
-                let encoded = serde_json::to_vec_pretty(&new_env)?;
-                infra_fs::write_atomic(&self.vault, &encoded)?;
-
-                tracing::info!(
-                    legacy_path = %prev_v3_path.display(),
-                    vault_path = %self.vault.display(),
-                    "auto-migrated agy-switch v3 vault into aisw encrypted vault"
-                );
-                return Ok(true);
-            }
+            return Ok(true);
         }
 
-        // 2. Otherwise migrate legacy v2.1 `~/.gemini/antigravity-cli/accounts.json`.
+        // 2. Next migrate an existing `agy-switch` v3.0.0 vault.
+        if let Some(prev_v3_path) = &self.legacy_v3_vault
+            && try_migrate_v3_vault(
+                prev_v3_path,
+                &self.vault,
+                legacy_key_provider,
+                key_provider,
+                "agy-switch",
+                MAX_LEGACY_VAULT_BYTES,
+            )?
+        {
+            return Ok(true);
+        }
+
+        // 3. Otherwise migrate legacy v2.1 `~/.gemini/antigravity-cli/accounts.json`.
         let Some(legacy_path) = &self.legacy_vault else {
             return Ok(false);
         };
@@ -573,6 +593,51 @@ impl RuntimePaths {
     }
 }
 
+fn try_migrate_v3_vault<L: KeyProvider, K: KeyProvider>(
+    source_path: &Path,
+    dest_path: &Path,
+    source_key_provider: &L,
+    dest_key_provider: &K,
+    label: &str,
+    max_bytes: u64,
+) -> Result<bool, AppError> {
+    if !source_path.is_file() {
+        return Ok(false);
+    }
+    let raw = infra_fs::read_bounded(source_path, max_bytes)?;
+    let crypto::DetectedVaultFormat::V3(envelope) = crypto::detect_vault_format(&raw)? else {
+        return Ok(false);
+    };
+    let prev_key = source_key_provider.load_key()?.ok_or_else(|| {
+        AppError::Keyring(format!(
+            "legacy {label} vault exists on disk but master key is missing from keyring"
+        ))
+    })?;
+    let plaintext = Zeroizing::new(crypto::decrypt(&prev_key, &envelope)?);
+    let mut migrated_data: VaultData = serde_json::from_slice(&plaintext).map_err(|err| {
+        AppError::VaultCorrupt(format!(
+            "invalid legacy {label} v3 vault payload (line {}, column {})",
+            err.line(),
+            err.column()
+        ))
+    })?;
+    ensure_agy_auth_method_default(&mut migrated_data);
+
+    let new_key = dest_key_provider.get_or_create_key()?;
+    let reencoded = Zeroizing::new(serde_json::to_vec(&migrated_data)?);
+    let new_env = crypto::encrypt(&new_key, &reencoded)?;
+    let encoded = serde_json::to_vec_pretty(&new_env)?;
+    infra_fs::write_atomic(dest_path, &encoded)?;
+
+    tracing::info!(
+        legacy_path = %source_path.display(),
+        vault_path = %dest_path.display(),
+        source = label,
+        "auto-migrated legacy v3 vault into tokshift encrypted vault"
+    );
+    Ok(true)
+}
+
 fn ensure_agy_auth_method_default(data: &mut VaultData) {
     if let Some(records) = data.providers.get_mut(&ProviderKind::Agy) {
         for rec in records {
@@ -627,7 +692,7 @@ fn env_path(var_name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// [`KeyProvider`] supporting `AISW_KEY_HEX` for isolated tests while
+/// [`KeyProvider`] supporting `TOKSHIFT_KEY_HEX` for isolated tests while
 /// defaulting to the OS keychain via [`KeyringKeyProvider`].
 #[derive(Debug, Clone)]
 pub enum RuntimeKeyProvider {
@@ -636,7 +701,7 @@ pub enum RuntimeKeyProvider {
 }
 
 impl RuntimeKeyProvider {
-    /// Constructs a key provider from `AISW_KEY_HEX` when set, else the OS keyring.
+    /// Constructs a key provider from `TOKSHIFT_KEY_HEX` when set, else the OS keyring.
     pub fn from_env() -> Result<Self, AppError> {
         let Some(raw) = std::env::var_os(ENV_KEY_HEX).filter(|v| !v.is_empty()) else {
             return Ok(Self::Keyring(KeyringKeyProvider::default()));
@@ -685,7 +750,7 @@ impl KeyProvider for RuntimeKeyProvider {
     }
 }
 
-/// Rewrites numeric shorthand (`aisw 1`) into `aisw switch 1` so
+/// Rewrites numeric shorthand (`tokshift 1`) into `tokshift switch 1` so
 /// global flags work both before and after the index.
 pub fn normalize_args<I>(args: I) -> Vec<OsString>
 where
@@ -875,11 +940,11 @@ mod tests {
 
     #[test]
     fn normalize_args_rewrites_numeric_shorthand() {
-        let out = normalize_args(["aisw", "2", "--json"].into_iter().map(OsString::from));
-        assert_eq!(out, vec!["aisw", "switch", "2", "--json"]);
+        let out = normalize_args(["tokshift", "2", "--json"].into_iter().map(OsString::from));
+        assert_eq!(out, vec!["tokshift", "switch", "2", "--json"]);
 
-        let unchanged = normalize_args(["aisw", "status"].into_iter().map(OsString::from));
-        assert_eq!(unchanged, vec!["aisw", "status"]);
+        let unchanged = normalize_args(["tokshift", "status"].into_iter().map(OsString::from));
+        assert_eq!(unchanged, vec!["tokshift", "status"]);
     }
 
     #[test]
@@ -938,7 +1003,10 @@ mod tests {
         // Absent v3 default + present legacy file discovers legacy path.
         let resolved =
             RuntimePaths::resolve_from(&data_dir, &config_dir, &home_dir, PathOverrides::default());
-        assert_eq!(resolved.vault, data_dir.join("aisw").join("vault.v3.enc"));
+        assert_eq!(
+            resolved.vault,
+            data_dir.join("tokshift").join("vault.v3.enc")
+        );
         assert_eq!(
             resolved.legacy_vault.as_deref(),
             Some(legacy_path.as_path())
@@ -1033,17 +1101,21 @@ mod tests {
 
         let resolved =
             RuntimePaths::resolve_from(&data_dir, &config_dir, &home_dir, PathOverrides::default());
-        assert_eq!(resolved.vault, data_dir.join("aisw").join("vault.v3.enc"));
+        assert_eq!(
+            resolved.vault,
+            data_dir.join("tokshift").join("vault.v3.enc")
+        );
         assert_eq!(
             resolved.legacy_v3_vault.as_deref(),
             Some(prev_vault_path.as_path())
         );
 
         let new_kp = crypto::InMemoryKeyProvider::new(new_key.clone());
+        let empty_aisw_kp = crypto::InMemoryKeyProvider::empty();
         let legacy_kp = crypto::InMemoryKeyProvider::new(prev_key);
         assert!(
             resolved
-                .migrate_legacy_vault_with_key_provider(&new_kp, &legacy_kp)
+                .migrate_legacy_vault_with_key_providers(&new_kp, &empty_aisw_kp, &legacy_kp)
                 .expect("migrate v3")
         );
         // Source vault MUST remain intact on disk.

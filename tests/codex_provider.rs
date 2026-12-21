@@ -2,21 +2,21 @@
 
 use std::fs;
 
-use aisw::core::{
-    AccountId, AccountRecord, AccountSource, CredentialEnvelope, CredentialStore, ProviderKind,
-    RefreshError, SessionManager, SwitchOptions, TokenRefresher, VaultStore,
-};
-use aisw::infra::crypto::{InMemoryKeyProvider, MasterKey};
-use aisw::providers::codex::{
-    CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
-    auth_mode_of, envelope_from_api_key, parse_codex_auth_json,
-};
-use aisw::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
+use tokshift::core::{
+    AccountId, AccountRecord, AccountSource, CredentialEnvelope, CredentialStore, ProviderKind,
+    RefreshError, SessionManager, SwitchOptions, TokenRefresher, VaultStore,
+};
+use tokshift::infra::crypto::{InMemoryKeyProvider, MasterKey};
+use tokshift::providers::codex::{
+    CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
+    auth_mode_of, envelope_from_api_key, parse_codex_auth_json,
+};
+use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
 struct FailingRefresher;
 

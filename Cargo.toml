@@ -1,6 +1,6 @@
 [package]
-name = "aisw"
-version = "3.1.0"
+name = "tokshift"
+version = "3.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex"

@@ -22,6 +22,7 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Sensitive environment variables stripped from spawned child processes.
 pub const SENSITIVE_ENV_VARS: &[&str] = &[
+    "TOKSHIFT_KEY_HEX",
     "AISW_KEY_HEX",
     "AGY_SWITCH_KEY_HEX",
     "AGY_CLIENT_SECRET",

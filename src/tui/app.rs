@@ -338,7 +338,7 @@ impl App {
             Action::AddInfo => {
                 self.set_banner(
                     BannerSeverity::Info,
-                    "Add an account from your shell: aisw add",
+                    "Add an account from your shell: tokshift add",
                 );
                 None
             }
@@ -557,7 +557,7 @@ impl App {
         let id = selected.id.clone();
 
         if selected.token_health.needs_reauth() {
-            let msg = format!("{id}: re-login required: run 'aisw add' before switching.");
+            let msg = format!("{id}: re-login required: run 'tokshift add' before switching.");
             self.last_error = Some(msg.clone());
             self.set_banner(BannerSeverity::Error, msg);
             return None;
