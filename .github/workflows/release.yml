@@ -22,24 +22,24 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            pkg: agy-switch-win32-x64
-            bin: agy-switch.exe
+            pkg: aisw-win32-x64
+            bin: aisw.exe
           - target: aarch64-apple-darwin
             os: macos-latest
-            pkg: agy-switch-darwin-arm64
-            bin: agy-switch
+            pkg: aisw-darwin-arm64
+            bin: aisw
           - target: x86_64-apple-darwin
             os: macos-latest
-            pkg: agy-switch-darwin-x64
-            bin: agy-switch
+            pkg: aisw-darwin-x64
+            bin: aisw
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            pkg: agy-switch-linux-x64-gnu
-            bin: agy-switch
+            pkg: aisw-linux-x64-gnu
+            bin: aisw
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            pkg: agy-switch-linux-arm64-gnu
-            bin: agy-switch
+            pkg: aisw-linux-arm64-gnu
+            bin: aisw
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -127,11 +127,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in agy-switch-win32-x64 agy-switch-darwin-arm64 agy-switch-darwin-x64 agy-switch-linux-x64-gnu agy-switch-linux-arm64-gnu; do
+          for pkg in aisw-win32-x64 aisw-darwin-arm64 aisw-darwin-x64 aisw-linux-x64-gnu aisw-linux-arm64-gnu; do
             mkdir -p "npm/${pkg}/bin"
             cp -R "_artifacts/npm-${pkg}/." "npm/${pkg}/bin/"
-            if [ -f "npm/${pkg}/bin/agy-switch" ]; then
-              chmod 755 "npm/${pkg}/bin/agy-switch"
+            if [ -f "npm/${pkg}/bin/aisw" ]; then
+              chmod 755 "npm/${pkg}/bin/aisw"
             fi
           done
 
@@ -145,7 +145,7 @@ jobs:
             echo "NPM_TOKEN secret is not configured; skipping npm publish."
             exit 0
           fi
-          for pkg in agy-switch-win32-x64 agy-switch-darwin-arm64 agy-switch-darwin-x64 agy-switch-linux-x64-gnu agy-switch-linux-arm64-gnu agy-switch; do
+          for pkg in aisw-win32-x64 aisw-darwin-arm64 aisw-darwin-x64 aisw-linux-x64-gnu aisw-linux-arm64-gnu aisw; do
             echo "Publishing ${pkg}..."
             (cd "npm/${pkg}" && npm publish --provenance --access public)
           done

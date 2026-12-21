@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use agy_switch::core::cache::QuotaCache;
-use agy_switch::core::vault::{AccountRecord, AccountSource, VaultData, VaultStore};
-use agy_switch::core::{
+use aisw::core::cache::QuotaCache;
+use aisw::core::vault::{AccountRecord, AccountSource, VaultData, VaultStore};
+use aisw::core::{
     AccountId, CredentialEnvelope, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow,
 };
-use agy_switch::infra::crypto::{InMemoryKeyProvider, MasterKey};
+use aisw::infra::crypto::{InMemoryKeyProvider, MasterKey};
 use assert_cmd::Command;
 use chrono::{Duration as ChronoDuration, Utc};
 use predicates::str::{contains, is_empty};
@@ -18,12 +18,12 @@ use tempfile::TempDir;
 const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn cli_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("agy-switch").unwrap();
-    cmd.env("AGY_SWITCH_VAULT_PATH", dir.join("vault.v3.enc"))
-        .env("AGY_SWITCH_CONFIG_PATH", dir.join("config.toml"))
-        .env("AGY_SWITCH_CACHE_PATH", dir.join("quota_cache.json"))
-        .env("AGY_SWITCH_EVENT_PATH", dir.join("active_switch.json"))
-        .env("AGY_SWITCH_KEY_HEX", TEST_KEY_HEX);
+    let mut cmd = Command::cargo_bin("aisw").unwrap();
+    cmd.env("AISW_VAULT_PATH", dir.join("vault.v3.enc"))
+        .env("AISW_CONFIG_PATH", dir.join("config.toml"))
+        .env("AISW_CACHE_PATH", dir.join("quota_cache.json"))
+        .env("AISW_EVENT_PATH", dir.join("active_switch.json"))
+        .env("AISW_KEY_HEX", TEST_KEY_HEX);
     cmd
 }
 

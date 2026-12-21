@@ -76,10 +76,14 @@ fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<super::RuntimeKeyProvid
 }
 
 fn open_cache(paths: &RuntimePaths, config: &AppConfig) -> QuotaCache {
-    QuotaCache::new(
+    let cache = QuotaCache::new(
         paths.cache.clone(),
         Duration::from_secs(config.quota.cache_ttl_secs),
-    )
+    );
+    match &paths.legacy_cache {
+        Some(legacy_path) => cache.with_legacy_fallback(legacy_path.clone()),
+        None => cache,
+    }
 }
 
 fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
@@ -108,6 +112,7 @@ fn load_account_views(
         Vec::new()
     };
     let cache = open_cache(paths, config);
+    let cache_snapshot = cache.snapshot();
     let active_id = read_active_email(provider);
     let now = Utc::now();
     let threshold = SwitchOptions::default().expiring_soon_threshold_secs;
@@ -117,10 +122,10 @@ fn load_account_views(
         .map(|rec| {
             let is_active = active_id.as_ref() == Some(&rec.id);
             let token_health = classify_token_health(&rec.envelope, now, threshold);
-            let fresh = cache.get_fresh(provider, &rec.id, now);
+            let fresh = cache_snapshot.get_fresh(provider, &rec.id, now);
             let (quota, is_stale) = match fresh {
                 Some(report) => (Some(report), false),
-                None => (cache.get_stale(provider, &rec.id), true),
+                None => (cache_snapshot.get_stale(provider, &rec.id), true),
             };
             let score = quota.as_ref().map(|r| score_report(r, &config.scoring));
 

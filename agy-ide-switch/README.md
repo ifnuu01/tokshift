@@ -22,8 +22,8 @@ An official extension for switching Google accounts on Antigravity IDE and Antig
   - Action to trigger on-demand quota refresh (`Refresh Quota Metrics`).
 - 🔒 **100% Private & Zero Telemetry**:
   - No tracking, no external network requests.
-  - All token management is handled locally via the native Go engine `agy-switch` and Windows DPAPI encryption.
-- 🔄 **Auto-Sync**: Automatically picks up changes made via CLI terminal (`agy-switch 1` or background auto-switch guard).
+  - All token management is handled locally via the native Rust engine `aisw` and OS keychain encryption (AES-256-GCM).
+- 🔄 **Auto-Sync**: Automatically picks up changes made via CLI terminal (`aisw 1` or background auto-switch guard).
 
 ---
 
@@ -33,7 +33,7 @@ An official extension for switching Google accounts on Antigravity IDE and Antig
 [ IDE Status Bar / QuickPick ]
               │
               ▼
-   agy-switch.exe / quota_cache.json
+   aisw.exe / quota_cache.json
               │
    ┌──────────┴──────────┐
    ▼                     ▼
@@ -41,10 +41,10 @@ Windows Credential    Antigravity IDE
 Manager (CLI / Orca)  Runtime (USS & LS)
 ```
 
-1. Status bar reads cached quota metrics from `%USERPROFILE%\.gemini\antigravity-cli\quota_cache.json` or native `agy-switch` CLI.
+1. Status bar reads cached quota metrics from `%LOCALAPPDATA%\aisw\quota_cache.json` (or legacy `~/.gemini/antigravity-cli/quota_cache.json`) or native `aisw` CLI.
 2. Updates status bar text, color, and tooltip every polling interval (default 10s).
 3. Alerts the user if quota drops below warning ($\le 30\%$) or critical ($\le 10\%$) threshold.
-4. When selecting an account, calls native `agy-switch.exe` to update Windows Credential Manager and applies fresh tokens to Antigravity IDE internal runtime (USS & Language Server) without restarting.
+4. When selecting an account, calls native `aisw.exe` to update Windows Credential Manager and applies fresh tokens to Antigravity IDE internal runtime (USS & Language Server) without restarting.
 
 ---
 

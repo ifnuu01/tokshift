@@ -6,11 +6,11 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const PLATFORM_PACKAGES = {
-  'win32-x64': { pkg: 'agy-switch-win32-x64', bin: 'bin/agy-switch.exe' },
-  'darwin-arm64': { pkg: 'agy-switch-darwin-arm64', bin: 'bin/agy-switch' },
-  'darwin-x64': { pkg: 'agy-switch-darwin-x64', bin: 'bin/agy-switch' },
-  'linux-x64': { pkg: 'agy-switch-linux-x64-gnu', bin: 'bin/agy-switch' },
-  'linux-arm64': { pkg: 'agy-switch-linux-arm64-gnu', bin: 'bin/agy-switch' },
+  'win32-x64': { pkg: 'aisw-win32-x64', bin: 'bin/aisw.exe' },
+  'darwin-arm64': { pkg: 'aisw-darwin-arm64', bin: 'bin/aisw' },
+  'darwin-x64': { pkg: 'aisw-darwin-x64', bin: 'bin/aisw' },
+  'linux-x64': { pkg: 'aisw-linux-x64-gnu', bin: 'bin/aisw' },
+  'linux-arm64': { pkg: 'aisw-linux-arm64-gnu', bin: 'bin/aisw' },
 };
 
 function resolvePlatformPackage(platform = process.platform, arch = process.arch) {
@@ -29,7 +29,7 @@ function resolveBinaryPath(
     const supported = Object.keys(PLATFORM_PACKAGES).join(', ');
     return {
       error:
-        `agy-switch: unsupported platform "${platform}-${arch}".\n` +
+        `aisw: unsupported platform "${platform}-${arch}".\n` +
         `Supported targets: ${supported}.\n` +
         'You can still build from source with Rust: cargo install --path .',
     };
@@ -45,9 +45,9 @@ function resolveBinaryPath(
     }
     return {
       error:
-        `agy-switch: missing optional platform package "${entry.pkg}" for ${platform}-${arch}.\n` +
+        `aisw: missing optional platform package "${entry.pkg}" for ${platform}-${arch}.\n` +
         'If you installed with --no-optional or --omit=optional, reinstall without those flags:\n' +
-        '  npm install -g agy-switch',
+        '  npm install -g aisw',
     };
   }
 }
@@ -61,7 +61,7 @@ function main() {
 
   const result = spawnSync(resolved.path, process.argv.slice(2), { stdio: 'inherit' });
   if (result.error) {
-    process.stderr.write(`agy-switch: failed to launch binary (${resolved.path}): ${result.error.message}\n`);
+    process.stderr.write(`aisw: failed to launch binary (${resolved.path}): ${result.error.message}\n`);
     process.exit(1);
   }
 

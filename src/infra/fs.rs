@@ -21,8 +21,12 @@ const LOCK_RETRY_MAX_MS: u64 = 50;
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Sensitive environment variables stripped from spawned child processes.
-pub const SENSITIVE_ENV_VARS: &[&str] =
-    &["AGY_SWITCH_KEY_HEX", "AGY_CLIENT_SECRET", "AGY_CLIENT_ID"];
+pub const SENSITIVE_ENV_VARS: &[&str] = &[
+    "AISW_KEY_HEX",
+    "AGY_SWITCH_KEY_HEX",
+    "AGY_CLIENT_SECRET",
+    "AGY_CLIENT_ID",
+];
 
 /// Writes `bytes` to `path` atomically:
 /// 1. Ensures the parent directory exists (`0700` on Unix).

@@ -45,7 +45,10 @@ const KEY_ACCESS_TOKEN: &str = "access_token";
 const KEY_REFRESH_TOKEN: &str = "refresh_token";
 const KEY_ID_TOKEN: &str = "id_token";
 const KEY_EXPIRY: &str = "expiry";
+const KEY_AUTH_METHOD: &str = "auth_method";
+const KEY_ID_TOKEN_EMAIL: &str = "id_token_email";
 const DEFAULT_TOKEN_TYPE: &str = "Bearer";
+pub const DEFAULT_AUTH_METHOD: &str = "consumer";
 
 /// Controls whether interactive OAuth login launches the system browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,11 +145,7 @@ impl CredentialStore for AgyKeyringStore {
         let raw = decode_keyring_secret_bytes(&bytes)?;
         let envelope = parse_agy_keyring_json(&raw)?;
 
-        let account_id = envelope
-            .id_token
-            .as_ref()
-            .and_then(|tok| decode_jwt_email(tok.expose_secret()))
-            .and_then(|email| AccountId::parse(&email).ok());
+        let account_id = resolve_active_account_id(&envelope);
 
         Ok(Some(ActiveCredential {
             account_id,
@@ -365,6 +364,17 @@ pub fn serialize_agy_keyring_json(envelope: &CredentialEnvelope) -> Result<Strin
         root.insert(k.clone(), v.clone());
     }
 
+    let has_non_empty_auth_method = root
+        .get(KEY_AUTH_METHOD)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_non_empty_auth_method {
+        root.insert(
+            KEY_AUTH_METHOD.to_owned(),
+            Value::String(DEFAULT_AUTH_METHOD.to_owned()),
+        );
+    }
+
     serde_json::to_string(&Value::Object(root)).map_err(AppError::from)
 }
 
@@ -407,12 +417,38 @@ fn parse_optional_rfc3339(value: Option<Value>) -> Result<Option<DateTime<Utc>>,
     }
 }
 
-/// Ensures `auth_method: "consumer"` is populated ONLY when creating a new OAuth envelope.
-pub fn ensure_default_auth_method(envelope: &mut CredentialEnvelope) {
-    envelope
+/// Resolves the active account ID from `id_token` JWT email claim, falling back
+/// to `extra.id_token_email` when newer `agy.exe` omits the full `id_token`.
+fn resolve_active_account_id(envelope: &CredentialEnvelope) -> Option<AccountId> {
+    let from_jwt = envelope
+        .id_token
+        .as_ref()
+        .and_then(|tok| decode_jwt_email(tok.expose_secret()));
+    let from_extra = envelope
         .extra
-        .entry("auth_method".to_owned())
-        .or_insert_with(|| Value::String("consumer".to_owned()));
+        .get(KEY_ID_TOKEN_EMAIL)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    from_jwt
+        .or(from_extra)
+        .and_then(|email| AccountId::parse(&email).ok())
+}
+
+/// Ensures `auth_method: "consumer"` is populated when missing, null, or empty/whitespace.
+pub fn ensure_default_auth_method(envelope: &mut CredentialEnvelope) {
+    let has_non_empty = envelope
+        .extra
+        .get(KEY_AUTH_METHOD)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_non_empty {
+        envelope.extra.insert(
+            KEY_AUTH_METHOD.to_owned(),
+            Value::String(DEFAULT_AUTH_METHOD.to_owned()),
+        );
+    }
 }
 
 /// Safely extracts the `email` claim from a strictly 3-segment JWT `id_token`.
@@ -1082,7 +1118,7 @@ async fn handle_callback_connection(
     if !constant_time_eq(expected_state, provided_state) {
         let html = render_callback_html(
             "Authentication Rejected",
-            "CSRF state validation failed. Please retry login from agy-switch.",
+            "CSRF state validation failed. Please retry login from aisw.",
         );
         try_send_html(stream, "403 Forbidden", &html).await;
         return CallbackOutcome::RejectedContinue;
@@ -1113,7 +1149,7 @@ async fn handle_callback_connection(
 
     let html = render_callback_html(
         "Login Successful",
-        "You may close this browser window and return to agy-switch.",
+        "You may close this browser window and return to aisw.",
     );
     try_send_html(stream, "200 OK", &html).await;
     CallbackOutcome::Accepted(auth_code)
@@ -1334,6 +1370,64 @@ mod tests {
         let err = parse_agy_keyring_json(bad).expect_err("must fail");
         assert!(!err.to_string().contains("sk-secret-must-not-leak"));
         assert!(err.to_string().contains("line"));
+    }
+
+    #[test]
+    fn serialize_agy_defaults_missing_or_empty_auth_method_and_preserves_enterprise() {
+        let base_env = CredentialEnvelope {
+            access_token: Some(SecretString::from("ya29.tok")),
+            refresh_token: Some(SecretString::from("1//ref")),
+            id_token: None,
+            expiry: None,
+            extra: Map::new(),
+        };
+
+        // Missing -> "consumer"
+        let out: Value = serde_json::from_str(&serialize_agy_keyring_json(&base_env).expect("ser"))
+            .expect("json");
+        assert_eq!(out["auth_method"], json!("consumer"));
+
+        // Null -> "consumer"
+        let mut null_env = base_env.clone();
+        null_env.extra.insert("auth_method".to_owned(), Value::Null);
+        let out: Value = serde_json::from_str(&serialize_agy_keyring_json(&null_env).expect("ser"))
+            .expect("json");
+        assert_eq!(out["auth_method"], json!("consumer"));
+
+        // Empty / whitespace -> "consumer"
+        let mut ws_env = base_env.clone();
+        ws_env.extra.insert("auth_method".to_owned(), json!("   "));
+        let out: Value =
+            serde_json::from_str(&serialize_agy_keyring_json(&ws_env).expect("ser")).expect("json");
+        assert_eq!(out["auth_method"], json!("consumer"));
+
+        // Existing non-empty -> preserved verbatim
+        let mut ent_env = base_env;
+        ent_env
+            .extra
+            .insert("auth_method".to_owned(), json!("enterprise"));
+        let out: Value = serde_json::from_str(&serialize_agy_keyring_json(&ent_env).expect("ser"))
+            .expect("json");
+        assert_eq!(out["auth_method"], json!("enterprise"));
+    }
+
+    #[test]
+    fn resolve_active_account_id_falls_back_to_id_token_email() {
+        let mut env = CredentialEnvelope {
+            access_token: Some(SecretString::from("ya29.tok")),
+            refresh_token: Some(SecretString::from("1//ref")),
+            id_token: None,
+            expiry: None,
+            extra: Map::new(),
+        };
+        assert_eq!(resolve_active_account_id(&env), None);
+
+        env.extra
+            .insert("id_token_email".to_owned(), json!("fallback@example.com"));
+        assert_eq!(
+            resolve_active_account_id(&env).map(|id| id.as_str().to_owned()),
+            Some("fallback@example.com".to_owned())
+        );
     }
 
     #[test]

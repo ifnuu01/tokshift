@@ -207,7 +207,7 @@ pub fn render_status(cli: &Cli, payload: &StatusPayload) -> Result<()> {
     if payload.accounts.is_empty() {
         writeln!(
             out,
-            "No accounts in {} vault (run `agy-switch add` or `agy-switch sync`).",
+            "No accounts in {} vault (run `aisw add` or `aisw sync`).",
             payload.provider
         )?;
         return Ok(());

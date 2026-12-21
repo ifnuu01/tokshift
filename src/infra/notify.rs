@@ -3,7 +3,7 @@
 use crate::core::AppError;
 
 /// Default application identifier displayed by OS notification centers.
-pub const DEFAULT_APP_NAME: &str = "agy-switch";
+pub const DEFAULT_APP_NAME: &str = "aisw";
 
 /// Boundary trait for emitting user-visible notifications.
 ///
