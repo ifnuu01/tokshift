@@ -1,7 +1,6 @@
 //! Atomic TTL quota cache with stale-while-revalidate support (`quota_cache.json`).
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,6 +14,7 @@ use super::{AccountId, AppError, ProviderKind, QuotaBucket, QuotaGroup, QuotaRep
 use crate::infra::fs as infra_fs;
 
 const CACHE_VERSION: u32 = 1;
+const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Returns the provider-namespaced cache key (`"<provider>:<account_id>"`).
 pub fn cache_key(provider: ProviderKind, account_id: &AccountId) -> String {
@@ -217,17 +217,22 @@ impl QuotaCache {
     }
 
     fn read_file(&self) -> CacheFile {
-        let (active_path, bytes) = match fs::read(&self.path) {
+        self.read_file_with_limit(MAX_CACHE_BYTES)
+    }
+
+    fn read_file_with_limit(&self, max_bytes: u64) -> CacheFile {
+        let (active_path, bytes) = match infra_fs::read_bounded(&self.path, max_bytes) {
             Ok(bytes) => (self.path.as_path(), bytes),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(AppError::ReadFile { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 let mut found = None;
                 for legacy_path in &self.legacy_fallbacks {
-                    match fs::read(legacy_path) {
+                    match infra_fs::read_bounded(legacy_path, max_bytes) {
                         Ok(bytes) => {
                             found = Some((legacy_path.as_path(), bytes));
                             break;
                         }
-                        Err(legacy_err) if legacy_err.kind() == io::ErrorKind::NotFound => {}
+                        Err(AppError::ReadFile { source, .. })
+                            if source.kind() == io::ErrorKind::NotFound => {}
                         Err(legacy_err) => {
                             tracing::warn!(
                                 path = %legacy_path.display(),
@@ -436,7 +441,7 @@ fn convert_legacy_entry(raw_key: &str, raw_entry: &Value) -> Option<(String, Cac
         .last_checked
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-        .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+        .map_or(DateTime::<Utc>::UNIX_EPOCH, |dt| dt.with_timezone(&Utc));
 
     let groups = legacy
         .groups
@@ -507,6 +512,8 @@ fn convert_legacy_entry(raw_key: &str, raw_entry: &Value) -> Option<(String, Cac
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -621,5 +628,63 @@ mod tests {
         assert_eq!(buckets[0].reset_at, None);
         assert_eq!(buckets[1].reset_at, None);
         assert!(buckets[2].reset_at.is_some());
+    }
+
+    #[test]
+    fn convert_legacy_entry_defaults_missing_or_invalid_last_checked_to_unix_epoch() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("legacy_cache.json");
+        let raw = serde_json::json!({
+            "missing@example.com": {
+                "email": "missing@example.com",
+                "groups": []
+            },
+            "invalid@example.com": {
+                "email": "invalid@example.com",
+                "last_checked": "not-a-timestamp",
+                "groups": []
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&raw).expect("serialize")).expect("write");
+
+        let cache = QuotaCache::new(path, Duration::from_secs(300));
+        let now = Utc::now();
+        for email in ["missing@example.com", "invalid@example.com"] {
+            let id = AccountId::parse(email).expect("valid id");
+            let entry = cache
+                .get_entry(ProviderKind::Agy, &id)
+                .expect("stale entry present");
+            assert_eq!(entry.cached_at, DateTime::<Utc>::UNIX_EPOCH);
+            assert_eq!(entry.report.fetched_at, DateTime::<Utc>::UNIX_EPOCH);
+            assert!(cache.get_fresh(ProviderKind::Agy, &id, now).is_none());
+            assert!(cache.get_stale(ProviderKind::Agy, &id).is_some());
+        }
+    }
+
+    #[test]
+    fn read_file_with_limit_rejects_oversized_cache_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("quota_cache.json");
+        let oversized = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "agy:big@example.com": {
+                    "cached_at": "2026-01-01T00:00:00Z",
+                    "report": {
+                        "provider": "agy",
+                        "account_id": "big@example.com",
+                        "fetched_at": "2026-01-01T00:00:00Z",
+                        "groups": []
+                    }
+                }
+            }
+        });
+        let encoded = serde_json::to_vec(&oversized).expect("serialize");
+        assert!(encoded.len() > 32);
+        fs::write(&path, &encoded).expect("write");
+
+        let cache = QuotaCache::new(path, Duration::from_secs(300));
+        let loaded = cache.read_file_with_limit(32);
+        assert!(loaded.entries.is_empty());
     }
 }

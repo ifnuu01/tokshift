@@ -28,6 +28,9 @@ use crate::infra::process as infra_process;
 /// Maximum age before an `inspect_swap.json` marker is considered stale.
 pub const INSPECT_SWAP_MAX_AGE: Duration = Duration::from_secs(120);
 
+/// Maximum allowed size (in bytes) when reading `inspect_swap.json`.
+const MAX_INSPECT_SWAP_MARKER_BYTES: u64 = 64 * 1024;
+
 /// Default process name checked before performing background credential swaps.
 pub const DEFAULT_AGY_PROCESS_NAME: &str = "agy";
 
@@ -87,7 +90,7 @@ pub fn evaluate_guard(ctx: &GuardContext<'_>) -> GuardDecision {
     let eligible: Vec<AccountCandidate<'_>> = ctx
         .candidates
         .iter()
-        .filter(|c| c.account_id != ctx.active_id && c.health.is_usable())
+        .filter(|c| c.account_id != ctx.active_id && c.health.is_switchable())
         .filter(|c| {
             effective_guard_pct(c.report, ctx.guard, ctx.scoring)
                 .is_some_and(|pct| pct > ctx.guard.threshold_pct)
@@ -122,13 +125,13 @@ pub fn evaluate_guard(ctx: &GuardContext<'_>) -> GuardDecision {
     }
 
     let nearest_reset = find_nearest_reset(ctx.active_report, ctx.candidates, ctx.now);
-    let any_usable_nonzero = ctx.candidates.iter().any(|c| {
+    let any_switchable_nonzero = ctx.candidates.iter().any(|c| {
         c.account_id != ctx.active_id
-            && c.health.is_usable()
+            && c.health.is_switchable()
             && effective_guard_pct(c.report, ctx.guard, ctx.scoring).is_some_and(|pct| pct > 0.0)
     });
 
-    if active_pct <= 0.0 && !any_usable_nonzero {
+    if active_pct <= 0.0 && !any_switchable_nonzero {
         GuardDecision::Exhausted { nearest_reset }
     } else {
         GuardDecision::NoAlternative
@@ -189,7 +192,13 @@ fn group_min_pct(group: &QuotaGroup) -> Option<f64> {
     group
         .buckets
         .iter()
-        .map(|b| b.remaining_pct.clamp(0.0, 100.0))
+        .map(|b| {
+            if b.remaining_pct.is_finite() {
+                b.remaining_pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        })
         .reduce(f64::min)
 }
 
@@ -201,7 +210,7 @@ fn find_nearest_reset(
     let active_buckets = active_report.groups.iter().flat_map(|g| g.buckets.iter());
     let candidate_buckets = candidates
         .iter()
-        .filter(|c| c.health.is_usable())
+        .filter(|c| c.health.is_switchable())
         .flat_map(|c| c.report.groups.iter().flat_map(|g| g.buckets.iter()));
 
     active_buckets
@@ -322,9 +331,12 @@ impl InspectSwapCoordinator {
             }
         }
 
+        let marker_original = recovered_original
+            .clone()
+            .unwrap_or_else(|| original.clone());
         let marker = InspectSwapMarker {
             owner_pid: std::process::id(),
-            original_account: original.clone(),
+            original_account: marker_original,
             inspecting_account: inspecting.clone(),
             started_at: now,
             user_switched_to: None,
@@ -402,9 +414,11 @@ impl InspectSwapCoordinator {
     }
 
     fn read_marker(&self) -> Option<InspectSwapMarker> {
-        let bytes = match fs::read(&self.path) {
+        let bytes = match infra_fs::read_bounded(&self.path, MAX_INSPECT_SWAP_MARKER_BYTES) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+            Err(AppError::ReadFile { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return None;
+            }
             Err(err) => {
                 tracing::warn!(path = %self.path.display(), error = %err, "failed to read inspect_swap marker");
                 return None;
@@ -474,9 +488,12 @@ where
     F: QuotaFetcher,
 {
     let mut summary = InspectSwapSummary::default();
-    let original_active = deps.original_active.clone();
+    let mut original_active = deps.original_active.clone();
 
     summary.recovered_stale_original = recover_and_capture(&deps).await?;
+    if let Some(ref recovered) = summary.recovered_stale_original {
+        original_active = recovered.clone();
+    }
 
     for acc in targets {
         if acc.id == original_active {
@@ -487,7 +504,7 @@ where
             summary.skipped_unhealthy.push(acc.id.clone());
             continue;
         }
-        if !inspect_single_account(&deps, acc, &mut summary).await? {
+        if !inspect_single_account(&deps, &mut original_active, acc, &mut summary).await? {
             break;
         }
     }
@@ -509,22 +526,107 @@ where
     let store = Arc::clone(&deps.store);
     let lock_path = deps.switch_lock_path.clone();
 
+    // Lock DAG: switch.lock -> inspect_swap.lock -> vault.lock.
     tokio::task::spawn_blocking(move || -> Result<Option<AccountId>, AppError> {
+        let _switch_lock = infra_fs::FileLock::acquire(&lock_path)?;
         let recovered = coord.recover_stale(Utc::now())?;
-        if let Some(ref orig_id) = recovered {
-            restore_account_locked(&vault, store.as_ref(), &lock_path, provider, orig_id)?;
+        if let Err(err) = capture_active_if_fresher(&vault, store.as_ref(), provider, Utc::now()) {
+            tracing::warn!(provider = %provider, error = %err, "failed to capture active token before inspect recovery");
         }
-        let _lock = infra_fs::FileLock::acquire(&lock_path)?;
-        let _ = capture_active_if_fresher(&vault, store.as_ref(), provider, Utc::now())?;
+        if let Some(ref orig_id) = recovered {
+            restore_account_unlocked(&vault, store.as_ref(), provider, orig_id)?;
+        }
         Ok(recovered)
     })
     .await
     .map_err(|err| AppError::Transient(format!("inspect setup task failed: {err}")))?
 }
 
+enum AcquireAndSwapResult {
+    Swapped {
+        marker: InspectSwapMarker,
+        recovered_original: Option<AccountId>,
+    },
+    WriteFailed {
+        err: AppError,
+        recovered_original: Option<AccountId>,
+    },
+    BlockedByActiveProcess {
+        pids: Vec<u32>,
+    },
+    Busy {
+        holder_pid: u32,
+    },
+}
+
+async fn acquire_and_swap_account<K, C, F>(
+    deps: &InspectSwapDeps<'_, K, C, F>,
+    original_active: &AccountId,
+    acc: &AccountRecord,
+) -> Result<AcquireAndSwapResult, AppError>
+where
+    K: KeyProvider + 'static,
+    C: CredentialStore + 'static,
+    F: QuotaFetcher,
+{
+    let provider = deps.provider;
+    let coord = Arc::clone(&deps.coordinator);
+    let vault = Arc::clone(&deps.vault);
+    let store = Arc::clone(&deps.store);
+    let lock_path = deps.switch_lock_path.clone();
+    let orig = original_active.clone();
+    let target_id = acc.id.clone();
+    let target_env = acc.envelope.clone();
+    let allow = deps.allow;
+    // Hold switch.lock across try_acquire + write_active (strict lock DAG: switch -> inspect_swap -> vault).
+    tokio::task::spawn_blocking(move || -> Result<AcquireAndSwapResult, AppError> {
+        let _switch_lock = infra_fs::FileLock::acquire(&lock_path)?;
+        let (marker, recovered_original) =
+            match coord.try_acquire(&orig, &target_id, allow, Utc::now())? {
+                SwapAcquireOutcome::Acquired {
+                    marker,
+                    recovered_original,
+                } => (marker, recovered_original),
+                SwapAcquireOutcome::BlockedByActiveProcess { pids } => {
+                    return Ok(AcquireAndSwapResult::BlockedByActiveProcess { pids });
+                }
+                SwapAcquireOutcome::Busy { holder_pid } => {
+                    return Ok(AcquireAndSwapResult::Busy { holder_pid });
+                }
+            };
+
+        let fresh_env = vault
+            .find(provider, &target_id)?
+            .map_or(target_env, |record| record.envelope);
+        if let Err(err) = store.write_active(provider, &target_id, &fresh_env) {
+            let _ = release_and_restore_locked(
+                &coord,
+                &vault,
+                store.as_ref(),
+                marker.owner_pid,
+                recovered_original.as_ref(),
+                provider,
+                false,
+            );
+            return Ok(AcquireAndSwapResult::WriteFailed {
+                err,
+                recovered_original,
+            });
+        }
+
+        Ok(AcquireAndSwapResult::Swapped {
+            marker,
+            recovered_original,
+        })
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("inspect acquire/write task failed: {err}")))?
+}
+
 /// Inspects a single inactive account; returns `false` if iteration should stop.
 async fn inspect_single_account<K, C, F>(
     deps: &InspectSwapDeps<'_, K, C, F>,
+    original_active: &mut AccountId,
     acc: &AccountRecord,
     summary: &mut InspectSwapSummary,
 ) -> Result<bool, AppError>
@@ -534,55 +636,41 @@ where
     F: QuotaFetcher,
 {
     let provider = deps.provider;
-    let acquire_outcome = {
-        let coord = Arc::clone(&deps.coordinator);
-        let orig = deps.original_active.clone();
-        let target_id = acc.id.clone();
-        let allow = deps.allow;
-        tokio::task::spawn_blocking(move || coord.try_acquire(&orig, &target_id, allow, Utc::now()))
-            .await
-            .map_err(|err| AppError::Transient(format!("inspect acquire task failed: {err}")))??
-    };
+    let swap_result = acquire_and_swap_account(deps, original_active, acc).await?;
 
-    let (marker, recovered_original) = match acquire_outcome {
-        SwapAcquireOutcome::Acquired {
+    let (marker, recovered_original) = match swap_result {
+        AcquireAndSwapResult::Swapped {
             marker,
             recovered_original,
         } => (marker, recovered_original),
-        SwapAcquireOutcome::BlockedByActiveProcess { pids } => {
+        AcquireAndSwapResult::WriteFailed {
+            err,
+            recovered_original,
+        } => {
+            if let Some(ref rec_orig) = recovered_original {
+                *original_active = rec_orig.clone();
+                if summary.recovered_stale_original.is_none() {
+                    summary.recovered_stale_original = Some(rec_orig.clone());
+                }
+            }
+            summary.errors.push((acc.id.clone(), err.to_string()));
+            return Ok(true);
+        }
+        AcquireAndSwapResult::BlockedByActiveProcess { pids } => {
             summary.blocked_pids = Some(pids);
             return Ok(false);
         }
-        SwapAcquireOutcome::Busy { holder_pid } => {
+        AcquireAndSwapResult::Busy { holder_pid } => {
             summary.busy_holder_pid = Some(holder_pid);
             return Ok(false);
         }
     };
 
-    // Temporarily activate target credential without emitting `active_switch.json`.
-    let swap_write = {
-        let store = Arc::clone(&deps.store);
-        let lock_path = deps.switch_lock_path.clone();
-        let target_id = acc.id.clone();
-        let target_env = acc.envelope.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            let _lock = infra_fs::FileLock::acquire(&lock_path)?;
-            store.write_active(provider, &target_id, &target_env)
-        })
-        .await
-        .map_err(|err| AppError::Transient(format!("inspect write task failed: {err}")))?
-    };
-
-    if let Err(err) = swap_write {
-        let _ = release_and_restore(
-            deps,
-            marker.owner_pid,
-            recovered_original.as_ref(),
-            provider,
-        )
-        .await;
-        summary.errors.push((acc.id.clone(), err.to_string()));
-        return Ok(true);
+    if let Some(ref rec_orig) = recovered_original {
+        *original_active = rec_orig.clone();
+        if summary.recovered_stale_original.is_none() {
+            summary.recovered_stale_original = Some(rec_orig.clone());
+        }
     }
 
     let fetch_result = deps.fetcher.fetch_quota(&acc.id, Utc::now()).await;
@@ -591,6 +679,7 @@ where
         marker.owner_pid,
         recovered_original.as_ref(),
         provider,
+        true,
     )
     .await?;
 
@@ -623,6 +712,7 @@ async fn release_and_restore<K, C, F>(
     owner_pid: u32,
     recovered_original: Option<&AccountId>,
     provider: ProviderKind,
+    capture_inspected: bool,
 ) -> Result<bool, AppError>
 where
     K: KeyProvider + 'static,
@@ -635,44 +725,65 @@ where
     let lock_path = deps.switch_lock_path.clone();
     let fallback_orig = recovered_original.cloned();
 
+    // Hold switch.lock across capture_active_if_fresher(inspected) + coord.release + restore_account.
     tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-        match coord.release(owner_pid)? {
-            SwapReleaseOutcome::RestoreOriginal(orig_id) => {
-                if let Err(err) =
-                    restore_account_locked(&vault, store.as_ref(), &lock_path, provider, &orig_id)
-                {
-                    if let Some(ref fb_id) = fallback_orig
-                        && fb_id != &orig_id
-                    {
-                        restore_account_locked(
-                            &vault,
-                            store.as_ref(),
-                            &lock_path,
-                            provider,
-                            fb_id,
-                        )?;
-                    } else {
-                        return Err(err);
-                    }
-                }
-                Ok(false)
-            }
-            SwapReleaseOutcome::SkipRestoreUserSwitched(_) => Ok(true),
-            SwapReleaseOutcome::NotOwner | SwapReleaseOutcome::NoMarker => Ok(false),
-        }
+        let _switch_lock = infra_fs::FileLock::acquire(&lock_path)?;
+        release_and_restore_locked(
+            &coord,
+            &vault,
+            store.as_ref(),
+            owner_pid,
+            fallback_orig.as_ref(),
+            provider,
+            capture_inspected,
+        )
     })
     .await
     .map_err(|err| AppError::Transient(format!("inspect restore task failed: {err}")))?
 }
 
-fn restore_account_locked<K: KeyProvider, C: CredentialStore>(
+fn release_and_restore_locked<K: KeyProvider, C: CredentialStore>(
+    coord: &InspectSwapCoordinator,
     vault: &VaultStore<K>,
     store: &C,
-    lock_path: &Path,
+    owner_pid: u32,
+    fallback_orig: Option<&AccountId>,
+    provider: ProviderKind,
+    capture_inspected: bool,
+) -> Result<bool, AppError> {
+    match coord.release(owner_pid)? {
+        SwapReleaseOutcome::RestoreOriginal(orig_id) => {
+            if capture_inspected
+                && let Err(err) = capture_active_if_fresher(vault, store, provider, Utc::now())
+            {
+                tracing::warn!(
+                    provider = %provider,
+                    error = %err,
+                    "failed to capture inspected account tokens before restore"
+                );
+            }
+            if let Err(err) = restore_account_unlocked(vault, store, provider, &orig_id) {
+                if let Some(fb_id) = fallback_orig
+                    && fb_id != &orig_id
+                {
+                    restore_account_unlocked(vault, store, provider, fb_id)?;
+                } else {
+                    return Err(err);
+                }
+            }
+            Ok(false)
+        }
+        SwapReleaseOutcome::SkipRestoreUserSwitched(_) => Ok(true),
+        SwapReleaseOutcome::NotOwner | SwapReleaseOutcome::NoMarker => Ok(false),
+    }
+}
+
+fn restore_account_unlocked<K: KeyProvider, C: CredentialStore>(
+    vault: &VaultStore<K>,
+    store: &C,
     provider: ProviderKind,
     account_id: &AccountId,
 ) -> Result<(), AppError> {
-    let _lock = infra_fs::FileLock::acquire(lock_path)?;
     let Some(record) = vault.find(provider, account_id)? else {
         tracing::warn!(
             account = %account_id,
@@ -717,12 +828,13 @@ pub async fn run_watch_loop<N, F, Fut>(
     mut check_once: F,
 ) -> Result<(), AppError>
 where
-    N: Notifier,
+    N: Notifier + Clone + 'static,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<GuardDecision, AppError>>,
 {
     config.validate()?;
     let mut ticker = tokio::time::interval(config.interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -731,22 +843,26 @@ where
                 return Ok(());
             }
             _ = ticker.tick() => {
-                handle_watch_tick(notifier, check_once().await);
+                handle_watch_tick(notifier, check_once().await).await;
             }
         }
     }
 }
 
-fn handle_watch_tick<N: Notifier>(notifier: &N, outcome: Result<GuardDecision, AppError>) {
+async fn handle_watch_tick<N>(notifier: &N, outcome: Result<GuardDecision, AppError>)
+where
+    N: Notifier + Clone + 'static,
+{
     match outcome {
         Ok(GuardDecision::Switch { target, reason, .. }) => {
             tracing::info!(target = %target, reason = %reason, "guard switched active account");
-            if let Err(err) = notifier.notify(
-                "tokshift: account switched",
-                &format!("Switched to {target}: {reason}"),
-            ) {
-                tracing::warn!(error = %err, "failed to emit switch notification");
-            }
+            notify_async(
+                notifier,
+                "tokshift: account switched".to_owned(),
+                format!("Switched to {target}: {reason}"),
+                "failed to emit switch notification",
+            )
+            .await;
         }
         Ok(GuardDecision::DryRun { target, reason, .. }) => {
             tracing::info!(target = %target, reason = %reason, "guard dry-run would switch account");
@@ -757,9 +873,13 @@ fn handle_watch_tick<N: Notifier>(notifier: &N, outcome: Result<GuardDecision, A
                 None => "All accounts exhausted.".to_owned(),
             };
             tracing::warn!("{body}");
-            if let Err(err) = notifier.notify("tokshift: quota exhausted", &body) {
-                tracing::warn!(error = %err, "failed to emit exhausted notification");
-            }
+            notify_async(
+                notifier,
+                "tokshift: quota exhausted".to_owned(),
+                body,
+                "failed to emit exhausted notification",
+            )
+            .await;
         }
         Ok(GuardDecision::Stay | GuardDecision::NoAlternative) => {
             tracing::debug!("guard tick completed with no switch");
@@ -767,5 +887,17 @@ fn handle_watch_tick<N: Notifier>(notifier: &N, outcome: Result<GuardDecision, A
         Err(err) => {
             tracing::warn!(error = %err, "guard watch tick failed");
         }
+    }
+}
+
+async fn notify_async<N>(notifier: &N, title: String, body: String, failure_msg: &'static str)
+where
+    N: Notifier + Clone + 'static,
+{
+    let notifier = notifier.clone();
+    match tokio::task::spawn_blocking(move || notifier.notify(&title, &body)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "{failure_msg}"),
+        Err(err) => tracing::warn!(error = %err, "{failure_msg} (task join failed)"),
     }
 }

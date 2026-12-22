@@ -221,6 +221,20 @@ impl TokenHealth {
         }
     }
 
+    /// Whether the account is eligible as a switch/failover target.
+    ///
+    /// Allows `Healthy`, `ExpiringSoon`, `ExpiredRefreshable` (refreshed on switch),
+    /// and `Unknown` (no expiry metadata); rejects `NeedsReauth` and `TransientError`.
+    pub fn is_switchable(&self) -> bool {
+        match self {
+            Self::Healthy { .. }
+            | Self::ExpiringSoon { .. }
+            | Self::ExpiredRefreshable
+            | Self::Unknown => true,
+            Self::NeedsReauth { .. } | Self::TransientError { .. } => false,
+        }
+    }
+
     /// Whether a proactive token refresh should be attempted before activation.
     pub fn needs_refresh(&self) -> bool {
         match self {
@@ -461,6 +475,7 @@ mod tests {
             remaining_secs: 3_600,
         };
         assert!(healthy.is_usable());
+        assert!(healthy.is_switchable());
         assert!(!healthy.needs_refresh());
         assert!(!healthy.needs_reauth());
 
@@ -468,25 +483,30 @@ mod tests {
             remaining_secs: 120,
         };
         assert!(expiring.is_usable());
+        assert!(expiring.is_switchable());
         assert!(expiring.needs_refresh());
         assert!(!expiring.needs_reauth());
 
         assert!(!TokenHealth::ExpiredRefreshable.is_usable());
+        assert!(TokenHealth::ExpiredRefreshable.is_switchable());
         assert!(TokenHealth::ExpiredRefreshable.needs_refresh());
 
         let reauth = TokenHealth::NeedsReauth {
             reason: "invalid_grant".to_owned(),
         };
         assert!(!reauth.is_usable());
+        assert!(!reauth.is_switchable());
         assert!(reauth.needs_reauth());
 
         let transient = TokenHealth::TransientError {
             reason: "timeout".to_owned(),
         };
         assert!(!transient.is_usable());
+        assert!(!transient.is_switchable());
         assert!(!transient.needs_reauth());
 
         assert!(!TokenHealth::Unknown.is_usable());
+        assert!(TokenHealth::Unknown.is_switchable());
         assert!(!TokenHealth::Unknown.needs_refresh());
         assert!(!TokenHealth::Unknown.needs_reauth());
     }
