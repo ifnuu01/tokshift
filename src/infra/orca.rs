@@ -6,6 +6,7 @@
 
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::AppError;
+use crate::core::quota::sanitize_stderr;
 use crate::infra::fs::{resolve_binary_in_path, scrub_sensitive_env};
 
 /// Default timeout applied to `orca` CLI subprocess invocations.
@@ -20,6 +22,15 @@ pub const DEFAULT_ORCA_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum allowed length (in bytes) for an Orca terminal handle.
 pub const MAX_ORCA_HANDLE_LEN: usize = 128;
+
+/// Maximum captured stdout/stderr bytes for Orca and live-switch subprocesses (2 MiB).
+pub const MAX_ORCA_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum wait for pipe reader threads after the child exits or is killed.
+const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Chunk size used when draining subprocess pipes.
+const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Poll interval while waiting for a child process with timeout.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -123,13 +134,14 @@ pub fn parse_terminal_list_json(raw: &str) -> Result<Vec<OrcaTerminal>, AppError
 
 fn check_orca_ok_envelope(value: &Value, op: &str) -> Result<(), AppError> {
     if value.get("ok").and_then(Value::as_bool) == Some(false) {
-        let detail = value
+        let raw_detail = value
             .get("error")
             .and_then(|err| {
                 err.as_str()
                     .or_else(|| err.get("message").and_then(Value::as_str))
             })
             .unwrap_or("unknown error");
+        let detail = sanitize_stderr(raw_detail.as_bytes());
         return Err(AppError::Transient(format!("orca {op} failed: {detail}")));
     }
     Ok(())
@@ -172,11 +184,10 @@ impl OrcaClient for CliOrcaClient {
 
         let output = run_command_with_timeout(&mut cmd, self.timeout)?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let clean_err = sanitize_stderr(&output.stderr);
             return Err(AppError::Transient(format!(
-                "orca terminal list exited with {}: {}",
-                output.status,
-                stderr.trim()
+                "orca terminal list exited with {}: {clean_err}",
+                output.status
             )));
         }
 
@@ -204,11 +215,10 @@ impl OrcaClient for CliOrcaClient {
 
         let output = run_command_with_timeout(&mut cmd, self.timeout)?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let clean_err = sanitize_stderr(&output.stderr);
             return Err(AppError::Transient(format!(
-                "orca terminal send exited with {}: {}",
-                output.status,
-                stderr.trim()
+                "orca terminal send exited with {}: {clean_err}",
+                output.status
             )));
         }
 
@@ -246,8 +256,15 @@ pub(crate) fn run_command_with_timeout(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = thread::spawn(move || read_pipe(stdout_pipe));
-    let stderr_handle = thread::spawn(move || read_pipe(stderr_pipe));
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+
+    let _stdout_handle = thread::spawn(move || {
+        let _ = stdout_tx.send(read_pipe_bounded(stdout_pipe, MAX_ORCA_OUTPUT_BYTES));
+    });
+    let _stderr_handle = thread::spawn(move || {
+        let _ = stderr_tx.send(read_pipe_bounded(stderr_pipe, MAX_ORCA_OUTPUT_BYTES));
+    });
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -256,8 +273,9 @@ pub(crate) fn run_command_with_timeout(
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                let join_deadline = Instant::now() + PIPE_JOIN_TIMEOUT;
+                let _ = recv_until(&stdout_rx, join_deadline);
+                let _ = recv_until(&stderr_rx, join_deadline);
                 return Err(AppError::Transient(format!(
                     "subprocess timed out after {} ms",
                     timeout.as_millis()
@@ -267,8 +285,9 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let join_deadline = Instant::now() + PIPE_JOIN_TIMEOUT;
+    let stdout = recv_until(&stdout_rx, join_deadline);
+    let stderr = recv_until(&stderr_rx, join_deadline);
 
     Ok(Output {
         status,
@@ -277,11 +296,84 @@ pub(crate) fn run_command_with_timeout(
     })
 }
 
-fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
+fn recv_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return rx.try_recv().unwrap_or_default();
+    }
+    rx.recv_timeout(remaining).unwrap_or_default()
+}
+
+fn read_pipe_bounded<R: Read>(pipe: Option<R>, limit: usize) -> Vec<u8> {
     let Some(mut reader) = pipe else {
         return Vec::new();
     };
     let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
+    let mut scratch = vec![0_u8; PIPE_READ_CHUNK_BYTES];
+
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = limit.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&scratch[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn read_pipe_bounded_caps_output_at_limit() {
+        let payload = vec![b'a'; 64 * 1024];
+        let captured = read_pipe_bounded(Some(Cursor::new(payload)), 1024);
+        assert_eq!(captured.len(), 1024);
+
+        let big = vec![b'b'; MAX_ORCA_OUTPUT_BYTES + 4096];
+        let capped = read_pipe_bounded(Some(Cursor::new(big)), MAX_ORCA_OUTPUT_BYTES);
+        assert_eq!(capped.len(), MAX_ORCA_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn check_orca_ok_envelope_sanitizes_secret_error_detail() {
+        let val = serde_json::json!({
+            "ok": false,
+            "error": "access_token=ya29.leak-secret failed"
+        });
+        let err = check_orca_ok_envelope(&val, "terminal send").expect_err("must fail");
+        let msg = err.to_string();
+        assert!(!msg.contains("ya29.leak-secret"));
+        assert!(msg.contains("access_token=[REDACTED]"));
+    }
+
+    #[test]
+    fn run_command_with_timeout_returns_cleanly_on_timeout() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 6 127.0.0.1 >NUL"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 5"]);
+            c
+        };
+
+        let start = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(120))
+            .expect_err("command must time out");
+        assert!(matches!(err, AppError::Transient(_)));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
 }

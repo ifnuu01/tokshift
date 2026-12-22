@@ -443,6 +443,7 @@ fn ascii_no_color_mode_and_banner_expiry_work() {
         ascii: true,
         no_color: true,
         active_provider: ProviderKind::Agy,
+        force: false,
     };
     let mut app = App::new(accounts, options, ScoringConfig::default(), fixed_now());
     let start = Instant::now();
@@ -1032,5 +1033,314 @@ fn header_truncates_long_active_email_to_keep_running_badge_visible() {
             narrow_header.contains(&format!("{provider} running (1)")),
             "missing badge at width 70: {narrow_header:?}"
         );
+    }
+}
+
+#[test]
+fn dispatch_action_rolls_back_on_full_channel_and_shows_busy_banner() {
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(1);
+    cmd_tx
+        .try_send(BgCommand::SwitchBest)
+        .expect("fill channel");
+
+    let accounts = vec![make_account(
+        "alice@example.com",
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        vec![],
+        false,
+    )];
+    let mut app = App::new(
+        accounts,
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+
+    // RefreshActive rollback clears is_refreshing.
+    assert!(tokshift::tui::dispatch_action(
+        &mut app,
+        Action::RefreshActive,
+        &cmd_tx
+    ));
+    assert!(!app.accounts[0].is_refreshing);
+    assert_eq!(
+        app.banner.as_ref().map(|b| b.severity),
+        Some(BannerSeverity::Warning)
+    );
+    assert!(
+        app.banner
+            .as_ref()
+            .is_some_and(|b| b.message.contains("busy"))
+    );
+
+    // NextProvider rollback restores active_provider, accounts, and selection.
+    assert!(tokshift::tui::dispatch_action(
+        &mut app,
+        Action::NextProvider,
+        &cmd_tx
+    ));
+    assert_eq!(app.options.active_provider, ProviderKind::Agy);
+    assert_eq!(app.accounts.len(), 1);
+    assert_eq!(
+        app.selected_account().map(|a| a.id.as_str()),
+        Some("alice@example.com")
+    );
+
+    // Once space frees up, actions succeed normally.
+    let _ = cmd_rx.try_recv();
+    assert!(tokshift::tui::dispatch_action(
+        &mut app,
+        Action::NextProvider,
+        &cmd_tx
+    ));
+    assert_eq!(app.options.active_provider, ProviderKind::Claude);
+}
+
+#[test]
+fn mid_provider_switch_ignores_account_action_keys() {
+    let mut app = provider_app(ProviderKind::Agy, TuiOptions::default());
+    assert_eq!(
+        app.handle_action(Action::NextProvider),
+        Some(BgCommand::SwitchProvider(ProviderKind::Claude))
+    );
+
+    for action in [
+        Action::SwitchBest,
+        Action::RefreshActive,
+        Action::RefreshAll,
+        Action::SyncIde,
+        Action::RequestOrcaReload,
+        Action::RequestAdd,
+    ] {
+        assert_eq!(
+            app.handle_action(action),
+            None,
+            "{action:?} must be ignored while switching providers"
+        );
+        assert_eq!(app.mode, InputMode::Normal);
+    }
+}
+
+#[test]
+fn active_refresh_error_with_any_account_id_clears_all_refreshing_flags() {
+    let accounts = vec![
+        make_account(
+            "alice@example.com",
+            true,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+        make_account(
+            "bob@example.com",
+            false,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+    ];
+    let mut app = App::new(
+        accounts,
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    app.accounts[0].is_refreshing = true;
+    app.accounts[1].is_refreshing = true;
+
+    app.apply_event(BgEvent::ActionError {
+        account_id: Some(AccountId::parse("other@example.com").unwrap()),
+        error: "quota fetch failed".to_owned(),
+    });
+    assert!(app.accounts.iter().all(|a| !a.is_refreshing));
+}
+
+#[test]
+fn force_option_and_provider_aware_reauth_hint() {
+    let make_expired = |provider: ProviderKind, force: bool| {
+        let accounts = vec![make_account(
+            "expired@example.com",
+            false,
+            TokenHealth::NeedsReauth {
+                reason: "revoked".to_owned(),
+            },
+            vec![],
+            false,
+        )];
+        App::new(
+            accounts,
+            TuiOptions {
+                active_provider: provider,
+                force,
+                ..TuiOptions::default()
+            },
+            ScoringConfig::default(),
+            fixed_now(),
+        )
+    };
+
+    let mut claude = make_expired(ProviderKind::Claude, false);
+    assert_eq!(claude.handle_action(Action::Select), None);
+    assert!(
+        claude
+            .banner
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("tokshift --provider claude add")
+    );
+
+    let mut codex = make_expired(ProviderKind::Codex, false);
+    assert_eq!(codex.handle_action(Action::Select), None);
+    assert!(
+        codex
+            .banner
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("tokshift --provider codex add")
+    );
+
+    let mut forced = make_expired(ProviderKind::Claude, true);
+    assert_eq!(
+        forced.handle_action(Action::Select),
+        Some(BgCommand::SwitchAccount(
+            AccountId::parse("expired@example.com").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn ctrl_and_alt_modifiers_on_char_keys_are_ignored_except_ctrl_c() {
+    let mode = InputMode::Normal;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press
+            ),
+            &mode
+        ),
+        Some(Action::Quit)
+    );
+    for ch in ['q', 'd', 'r', 'a', 'b', 's', 'l'] {
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char(ch),
+                    KeyModifiers::CONTROL,
+                    KeyEventKind::Press
+                ),
+                &mode
+            ),
+            None,
+            "Ctrl+{ch} must be ignored"
+        );
+        assert_eq!(
+            map_key_event(
+                KeyEvent::new_with_kind(KeyCode::Char(ch), KeyModifiers::ALT, KeyEventKind::Press),
+                &mode
+            ),
+            None,
+            "Alt+{ch} must be ignored"
+        );
+    }
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new_with_kind(KeyCode::Char('R'), KeyModifiers::SHIFT, KeyEventKind::Press),
+            &mode
+        ),
+        Some(Action::RefreshAll)
+    );
+}
+
+#[test]
+fn ui_truncate_is_display_width_aware_for_cjk_and_emoji() {
+    let cjk = "日本語テスト";
+    let truncated_cjk = tokshift::tui::ui::truncate(cjk, 7);
+    assert!(truncated_cjk.ends_with('~'));
+    assert!(ratatui::text::Span::raw(truncated_cjk.as_str()).width() <= 7);
+
+    let emoji = "🚀🔥🌟🎯";
+    let truncated_emoji = tokshift::tui::ui::truncate(emoji, 5);
+    assert!(truncated_emoji.ends_with('~'));
+    assert!(ratatui::text::Span::raw(truncated_emoji.as_str()).width() <= 5);
+}
+
+#[test]
+fn add_account_modal_flow_and_rendering_for_all_providers() {
+    for (provider, expected_snippet) in [
+        (ProviderKind::Agy, "Google OAuth"),
+        (ProviderKind::Claude, "active CLI session"),
+        (ProviderKind::Codex, "active CLI session"),
+    ] {
+        let mut app = App::new(
+            vec![],
+            TuiOptions {
+                active_provider: provider,
+                ..TuiOptions::default()
+            },
+            ScoringConfig::default(),
+            fixed_now(),
+        );
+
+        let empty = buffer_to_text(&render_buffer_snapshot(&mut app, 120, 24));
+        assert!(empty.contains("Press [a] to add an account"));
+        assert!(empty.contains("a add"));
+        assert!(empty.contains("Tab provider"));
+
+        let add_action = map_key_event(
+            key_event(KeyCode::Char('a'), KeyEventKind::Press),
+            &app.mode,
+        )
+        .expect("a action");
+        assert_eq!(add_action, Action::RequestAdd);
+        assert_eq!(app.handle_action(add_action), None);
+        assert_eq!(app.mode, InputMode::ConfirmAdd { provider });
+
+        let modal = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
+        assert!(modal.contains("Confirm Add Account"));
+        assert!(modal.contains(expected_snippet));
+        assert!(modal.contains("[y/N]"));
+
+        // Cancel with n
+        let cancel = map_key_event(
+            key_event(KeyCode::Char('n'), KeyEventKind::Press),
+            &app.mode,
+        )
+        .expect("n action");
+        assert_eq!(app.handle_action(cancel), None);
+        assert_eq!(app.mode, InputMode::Normal);
+
+        // Cancel with Esc
+        app.handle_action(Action::RequestAdd);
+        let esc = map_key_event(key_event(KeyCode::Esc, KeyEventKind::Press), &app.mode)
+            .expect("esc action");
+        assert_eq!(app.handle_action(esc), None);
+        assert_eq!(app.mode, InputMode::Normal);
+
+        // Confirm with y
+        app.handle_action(Action::RequestAdd);
+        let yes = map_key_event(
+            key_event(KeyCode::Char('y'), KeyEventKind::Press),
+            &app.mode,
+        )
+        .expect("y action");
+        assert_eq!(app.handle_action(yes), Some(BgCommand::AddAccount));
+        assert_eq!(app.mode, InputMode::Normal);
+        assert!(app.banner.is_some());
+
+        // Help modal documents direct add
+        app.handle_action(Action::ToggleHelp);
+        let help = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
+        assert!(help.contains("Add account [y/N]"));
     }
 }

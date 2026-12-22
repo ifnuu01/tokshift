@@ -14,7 +14,7 @@ use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
 pub use app::App;
 pub use app::{
@@ -123,14 +123,63 @@ fn drain_bg_events(app: &mut App, event_rx: &mut mpsc::Receiver<BgEvent>) -> boo
     }
 }
 
+/// Dispatches a semantic user action to `app` and forwards any emitted
+/// [`BgCommand`] via non-blocking `try_send`.
+///
+/// Rolls back optimistic state mutations when the bounded command channel is
+/// full so `pending_provider_switches` / `is_refreshing` can never wedge.
+/// Returns `false` if the background channel has disconnected.
+pub fn dispatch_action(app: &mut App, action: Action, cmd_tx: &mpsc::Sender<BgCommand>) -> bool {
+    let needs_snapshot = matches!(
+        action,
+        Action::NextProvider
+            | Action::PrevProvider
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::ConfirmYes
+    );
+    let snapshot = needs_snapshot.then(|| app.clone());
+    let Some(cmd) = app.handle_action(action) else {
+        return true;
+    };
+
+    match cmd_tx.try_send(cmd) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            if let Some(prev) = snapshot {
+                *app = prev;
+            }
+            if action == Action::ConfirmYes {
+                app.mode = InputMode::Normal;
+            }
+            app.set_banner(
+                BannerSeverity::Warning,
+                "Background worker is busy; please wait a moment and try again.",
+            );
+            true
+        }
+        Err(TrySendError::Closed(_)) => {
+            if let Some(prev) = snapshot {
+                *app = prev;
+            }
+            app.set_banner(
+                BannerSeverity::Error,
+                "Background worker disconnected; exiting TUI.",
+            );
+            false
+        }
+    }
+}
+
 fn drain_terminal_events(app: &mut App, cmd_tx: &mpsc::Sender<BgCommand>) -> Result<(), AppError> {
     while event::poll(Duration::ZERO)? {
         let raw_event = event::read()?;
         let Some(action) = events::map_event(&raw_event, &app.mode) else {
             continue;
         };
-        if let Some(cmd) = app.handle_action(action) {
-            let _ = cmd_tx.try_send(cmd);
+        if !dispatch_action(app, action, cmd_tx) {
+            app.should_quit = true;
+            break;
         }
         if app.should_quit {
             break;

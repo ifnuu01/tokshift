@@ -124,7 +124,7 @@ fn convert_bucket(raw: RawQuotaBucket) -> QuotaBucket {
     } else {
         window.as_str().to_owned()
     };
-    let reset_at = parse_reset_at(raw.reset_at.as_deref());
+    let reset_at = raw.reset_at.as_deref().and_then(parse_reset_rfc3339);
     let remaining_fraction = raw
         .remaining_fraction
         .or_else(|| raw.remaining_pct.map(|pct| pct / 100.0))
@@ -328,20 +328,7 @@ pub fn parse_reset_rfc3339(raw: &str) -> Option<DateTime<Utc>> {
 /// Returns explicit platform fallback directories checked after absolute `PATH`
 /// entries when resolving `agy`.
 pub fn agy_fallback_dirs() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(dirs::data_local_dir);
-        base.into_iter()
-            .map(|dir| dir.join("agy").join("bin"))
-            .collect()
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    super::live_switch::provider_fallback_dirs(ProviderKind::Agy)
 }
 
 /// Resolves `binary` safely: returns absolute paths directly, and resolves bare
@@ -361,7 +348,8 @@ pub fn resolve_agy_binary(binary: &Path) -> Result<PathBuf, AppError> {
 pub fn sanitize_stderr(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let stripped = strip_ansi_and_control(&text);
-    let redacted = redact_bearer_tokens(&stripped);
+    let redacted_bearer = redact_bearer_tokens(&stripped);
+    let redacted = redact_secret_kv_pairs(&redacted_bearer);
     let collapsed = collapse_whitespace(&redacted);
     truncate_utf8_bytes(&collapsed, MAX_SANITIZED_STDERR_BYTES)
 }
@@ -449,6 +437,99 @@ fn redact_bearer_tokens(input: &str) -> String {
 
 fn is_bearer_delimiter(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+}
+
+fn is_kv_delimiter(b: u8) -> bool {
+    is_bearer_delimiter(b) || b == b'&'
+}
+
+fn redact_secret_kv_pairs(input: &str) -> String {
+    const SECRET_KEYS: [&str; 3] = ["access_token", "refresh_token", "client_secret"];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+
+    while idx < bytes.len() {
+        if let Some((after_sep, prefix_end)) = match_secret_kv_prefix(bytes, idx, &SECRET_KEYS) {
+            out.push_str(&input[idx..prefix_end]);
+            let mut cursor = after_sep;
+            while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                out.push(char::from(bytes[cursor]));
+                cursor += 1;
+            }
+            if let Some(&quote @ (b'"' | b'\'')) = bytes.get(cursor) {
+                out.push(char::from(quote));
+                cursor += 1;
+                let val_start = cursor;
+                while cursor < bytes.len() && bytes[cursor] != quote {
+                    if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
+                        cursor += 2;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+                if cursor > val_start {
+                    out.push_str("[REDACTED]");
+                }
+                if cursor < bytes.len() && bytes[cursor] == quote {
+                    out.push(char::from(quote));
+                    cursor += 1;
+                }
+                idx = cursor;
+                continue;
+            }
+            let val_start = cursor;
+            while cursor < bytes.len() && !is_kv_delimiter(bytes[cursor]) {
+                cursor += 1;
+            }
+            if cursor > val_start {
+                out.push_str("[REDACTED]");
+                idx = cursor;
+                continue;
+            }
+            idx = cursor;
+            continue;
+        }
+
+        let Some(ch) = input[idx..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+fn match_secret_kv_prefix(bytes: &[u8], idx: usize, keys: &[&str]) -> Option<(usize, usize)> {
+    if idx > 0 {
+        let prev = bytes[idx - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    for key in keys {
+        let key_bytes = key.as_bytes();
+        let Some(candidate) = bytes.get(idx..idx + key_bytes.len()) else {
+            continue;
+        };
+        if !candidate.eq_ignore_ascii_case(key_bytes) {
+            continue;
+        }
+        let mut pos = idx + key_bytes.len();
+        if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
+            pos += 1;
+        }
+        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+            pos += 1;
+        }
+        if matches!(bytes.get(pos), Some(b'=' | b':')) {
+            pos += 1;
+            return Some((pos, pos));
+        }
+    }
+    None
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -878,5 +959,49 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("secret-cli-tok-12345"));
         assert!(msg.contains("Bearer [REDACTED]"));
+    }
+
+    #[test]
+    fn parse_agy_quota_json_sanitizes_go_zero_time() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let account = AccountId::parse("zero@example.com").expect("valid account");
+        let payload = br#"{
+            "groups": [{
+                "id": "gemini",
+                "name": "Gemini",
+                "buckets": [
+                    { "id": "b1", "name": "Zero", "window": "5h", "remaining_fraction": 0.5, "reset_at": "0001-01-01T00:00:00Z" },
+                    { "id": "b2", "name": "Old", "window": "daily", "remaining_fraction": 0.5, "reset_at": "1970-01-01T00:00:00Z" },
+                    { "id": "b3", "name": "Valid", "window": "weekly", "remaining_fraction": 0.5, "reset_at": "2026-12-20T15:00:00Z" }
+                ]
+            }]
+        }"#;
+        let report = parse_agy_quota_json(payload, &account, now).expect("valid payload");
+        assert_eq!(report.groups[0].buckets[0].reset_at, None);
+        assert_eq!(report.groups[0].buckets[1].reset_at, None);
+        assert!(report.groups[0].buckets[2].reset_at.is_some());
+    }
+
+    #[test]
+    fn sanitize_stderr_redacts_secret_kv_pairs_without_corrupting_prose() {
+        let raw = br#"missing access_token in response; access_token=ya29.abc&refresh_token="1//def" "client_secret": "shh-xyz" client_secret: plain_sec"#;
+        let clean = sanitize_stderr(raw);
+        assert!(clean.contains("missing access_token in response;"));
+        assert!(!clean.contains("ya29.abc"));
+        assert!(!clean.contains("1//def"));
+        assert!(!clean.contains("shh-xyz"));
+        assert!(!clean.contains("plain_sec"));
+        assert!(clean.contains("access_token=[REDACTED]"));
+        assert!(clean.contains("refresh_token=\"[REDACTED]\""));
+        assert!(clean.contains("\"client_secret\": \"[REDACTED]\""));
+        assert!(clean.contains("client_secret: [REDACTED]"));
+    }
+
+    #[test]
+    fn agy_fallback_dirs_delegates_to_provider_fallback_dirs() {
+        assert_eq!(
+            agy_fallback_dirs(),
+            super::super::live_switch::provider_fallback_dirs(ProviderKind::Agy)
+        );
     }
 }

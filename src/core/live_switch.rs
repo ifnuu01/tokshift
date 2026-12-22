@@ -12,10 +12,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::quota::sanitize_stderr;
 use crate::core::{AppError, ProviderKind};
 use crate::infra::fs::{resolve_binary_with_fallbacks, scrub_sensitive_env};
 use crate::infra::orca::{
@@ -32,7 +33,16 @@ pub const DEFAULT_SERVER_RESTART_WAIT_TIMEOUT: Duration = Duration::from_secs(12
 pub const DEFAULT_SERVER_RESTART_FORCE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default delay between sending `/exit` and the resume command to an Orca pane.
-pub const DEFAULT_ORCA_RELOAD_DELAY: Duration = Duration::from_millis(600);
+pub const DEFAULT_ORCA_RELOAD_DELAY: Duration = Duration::from_millis(2000);
+
+/// Poll interval while waiting for an Orca pane's `agent_identity` to clear after `/exit`.
+const ORCA_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum time to poll for `agent_identity` clearing after sending `/exit`.
+const ORCA_EXIT_MAX_WAIT: Duration = Duration::from_secs(6);
+
+/// Extra settle delay after `agent_identity` clears so the shell prompt is ready.
+const ORCA_PROMPT_SETTLE_DELAY: Duration = Duration::from_millis(400);
 
 /// Maximum allowed length (in bytes) for a conversation or session ID.
 pub const MAX_CONVERSATION_ID_LEN: usize = 256;
@@ -151,18 +161,7 @@ impl ServerReloader for AgyServerReloader {
         scrub_sensitive_env(&mut cmd);
 
         let output = run_command_with_timeout(&mut cmd, self.status_timeout)?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        if !output.status.success() {
-            let detail = first_non_empty(&stdout, &stderr);
-            return Err(AppError::Transient(format!(
-                "agy server status exited with {}: {detail}",
-                output.status
-            )));
-        }
-
-        Ok(parse_server_status(&stdout, &stderr))
+        interpret_server_status_output(output.status, &output.stdout, &output.stderr)
     }
 
     fn restart(&self, mode: ServerRestartMode) -> Result<(), AppError> {
@@ -178,16 +177,45 @@ impl ServerReloader for AgyServerReloader {
 
         let output = run_command_with_timeout(&mut cmd, timeout)?;
         if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = first_non_empty(&stderr, &stdout);
+            let clean_detail = sanitize_primary_or_fallback(&output.stderr, &output.stdout);
             return Err(AppError::Transient(format!(
-                "agy server restart {flag} exited with {}: {detail}",
+                "agy server restart {flag} exited with {}: {clean_detail}",
                 output.status
             )));
         }
 
         Ok(())
+    }
+}
+
+fn interpret_server_status_output(
+    status: ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<ServerStatus, AppError> {
+    let stdout_str = String::from_utf8_lossy(stdout);
+    let stderr_str = String::from_utf8_lossy(stderr);
+    let parsed = parse_server_status(&stdout_str, &stderr_str);
+
+    if !status.success() {
+        if matches!(parsed, ServerStatus::Inactive) {
+            return Ok(ServerStatus::Inactive);
+        }
+        let clean_detail = sanitize_primary_or_fallback(stderr, stdout);
+        return Err(AppError::Transient(format!(
+            "agy server status exited with {status}: {clean_detail}"
+        )));
+    }
+
+    Ok(parsed)
+}
+
+fn sanitize_primary_or_fallback(primary: &[u8], fallback: &[u8]) -> String {
+    let cleaned = sanitize_stderr(primary);
+    if cleaned.is_empty() {
+        sanitize_stderr(fallback)
+    } else {
+        cleaned
     }
 }
 
@@ -250,15 +278,27 @@ pub fn provider_fallback_dirs(provider: ProviderKind) -> Vec<PathBuf> {
     {
         if matches!(provider, ProviderKind::Agy)
             && let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs::data_local_dir)
         {
-            let base = PathBuf::from(local_app_data);
-            dirs.push(base.join("Programs").join("Antigravity").join("bin"));
-            dirs.push(base.join("Antigravity").join("bin"));
+            dirs.push(local_app_data.join("agy").join("bin"));
+            dirs.push(
+                local_app_data
+                    .join("Programs")
+                    .join("Antigravity")
+                    .join("bin"),
+            );
+            dirs.push(local_app_data.join("Antigravity").join("bin"));
         }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            dirs.push(PathBuf::from(profile).join(".local").join("bin"));
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+        {
+            dirs.push(profile.join(".local").join("bin"));
         }
-        if let Some(app_data) = std::env::var_os("APPDATA") {
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             dirs.push(PathBuf::from(app_data).join("npm"));
         }
     }
@@ -316,6 +356,11 @@ pub fn validate_conversation_id(raw: &str) -> Result<String, AppError> {
         return Err(AppError::InvalidInput(format!(
             "conversation id exceeds maximum length of {MAX_CONVERSATION_ID_LEN} bytes"
         )));
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('@') {
+        return Err(AppError::InvalidInput(
+            "conversation id must not start with '-' or '@'".to_owned(),
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -446,6 +491,7 @@ pub fn is_safe_interactive_target(terminal: &OrcaTerminal, caller_handle: Option
         terminal.role.as_deref(),
         terminal.branch.as_deref(),
         terminal.workspace_path.as_deref(),
+        terminal.agent_identity.as_deref(),
         metadata_text.as_deref(),
     ];
 
@@ -472,6 +518,18 @@ pub fn select_orca_target<'a>(
     caller_handle: Option<&str>,
     current_workspace: Option<&Path>,
 ) -> Result<&'a OrcaTerminal, AppError> {
+    select_orca_target_for_provider(terminals, None, caller_handle, current_workspace)
+}
+
+/// Selects a single unambiguous interactive Orca pane, preferring panes matching
+/// `current_workspace` and then narrowing by `provider`'s `agent_identity` when
+/// at least one matching candidate exists.
+pub fn select_orca_target_for_provider<'a>(
+    terminals: &'a [OrcaTerminal],
+    provider: Option<ProviderKind>,
+    caller_handle: Option<&str>,
+    current_workspace: Option<&Path>,
+) -> Result<&'a OrcaTerminal, AppError> {
     let safe_candidates: Vec<&'a OrcaTerminal> = terminals
         .iter()
         .filter(|term| is_safe_interactive_target(term, caller_handle))
@@ -483,7 +541,7 @@ pub fn select_orca_target<'a>(
         ));
     }
 
-    let preferred: Vec<&'a OrcaTerminal> = if let Some(workspace) = current_workspace {
+    let workspace_narrowed: Vec<&'a OrcaTerminal> = if let Some(workspace) = current_workspace {
         let matches: Vec<&'a OrcaTerminal> = safe_candidates
             .iter()
             .copied()
@@ -500,6 +558,21 @@ pub fn select_orca_target<'a>(
         }
     } else {
         safe_candidates
+    };
+
+    let preferred: Vec<&'a OrcaTerminal> = if let Some(target_provider) = provider {
+        let matches: Vec<&'a OrcaTerminal> = workspace_narrowed
+            .iter()
+            .copied()
+            .filter(|term| terminal_matches_provider(term, target_provider))
+            .collect();
+        if matches.is_empty() {
+            workspace_narrowed
+        } else {
+            matches
+        }
+    } else {
+        workspace_narrowed
     };
 
     if let [single] = preferred.as_slice() {
@@ -522,6 +595,30 @@ pub fn select_orca_target<'a>(
         "multiple candidate Orca terminal panes found; re-run with `--orca-terminal <HANDLE>`: {}",
         listing.join(", ")
     )))
+}
+
+fn terminal_matches_provider(terminal: &OrcaTerminal, provider: ProviderKind) -> bool {
+    let Some(identity) = terminal
+        .agent_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let lower = identity.to_ascii_lowercase();
+    match provider {
+        ProviderKind::Agy => lower.contains("antigravity") || lower.contains("agy"),
+        ProviderKind::Claude => lower.contains("claude"),
+        ProviderKind::Codex => lower.contains("codex"),
+    }
+}
+
+fn has_non_empty_agent_identity(terminal: &OrcaTerminal) -> bool {
+    terminal
+        .agent_identity
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn workspace_matches(terminal_path: &str, current_workspace: &Path) -> bool {
@@ -567,18 +664,35 @@ pub fn reload_orca_pane<O: OrcaClient>(
 ) -> Result<OrcaReloadOutcome, AppError> {
     let resume_command = format_provider_resume_shell_command(opts.provider, opts.conversation_id)?;
 
-    let target_handle = if let Some(raw_handle) = opts.explicit_handle {
-        validate_orca_terminal_handle(raw_handle)?.to_owned()
+    let (target_handle, had_agent_identity) = if let Some(raw_handle) = opts.explicit_handle {
+        let validated = validate_orca_terminal_handle(raw_handle)?.to_owned();
+        let has_identity = if opts.delay.is_zero() {
+            false
+        } else {
+            client
+                .list_terminals()
+                .ok()
+                .and_then(|list| list.into_iter().find(|t| t.handle == validated))
+                .is_some_and(|t| has_non_empty_agent_identity(&t))
+        };
+        (validated, has_identity)
     } else {
         let terminals = client.list_terminals()?;
-        select_orca_target(&terminals, opts.caller_handle, opts.current_workspace)?
-            .handle
-            .clone()
+        let selected = select_orca_target_for_provider(
+            &terminals,
+            Some(opts.provider),
+            opts.caller_handle,
+            opts.current_workspace,
+        )?;
+        (
+            selected.handle.clone(),
+            has_non_empty_agent_identity(selected),
+        )
     };
 
     client.send_command(&target_handle, "/exit")?;
     if !opts.delay.is_zero() {
-        thread::sleep(opts.delay);
+        wait_for_orca_exit_ready(client, &target_handle, had_agent_identity, opts.delay);
     }
     client.send_command(&target_handle, &resume_command)?;
 
@@ -586,6 +700,45 @@ pub fn reload_orca_pane<O: OrcaClient>(
         handle: target_handle,
         resume_command,
     })
+}
+
+fn wait_for_orca_exit_ready<O: OrcaClient>(
+    client: &O,
+    target_handle: &str,
+    had_agent_identity: bool,
+    fallback_delay: Duration,
+) {
+    if !had_agent_identity {
+        thread::sleep(fallback_delay);
+        return;
+    }
+
+    let started = Instant::now();
+    let max_wait = ORCA_EXIT_MAX_WAIT.max(fallback_delay);
+    let mut cleared = false;
+
+    while started.elapsed() < max_wait {
+        thread::sleep(ORCA_EXIT_POLL_INTERVAL);
+        let Ok(terminals) = client.list_terminals() else {
+            let remaining = fallback_delay.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
+            return;
+        };
+        let still_running_agent = terminals
+            .iter()
+            .find(|t| t.handle == target_handle)
+            .is_some_and(has_non_empty_agent_identity);
+        if !still_running_agent {
+            cleared = true;
+            break;
+        }
+    }
+
+    if cleared {
+        thread::sleep(ORCA_PROMPT_SETTLE_DELAY);
+    }
 }
 
 /// User-requested live switching options bundled across all three modes.
@@ -733,5 +886,39 @@ pub fn run_server_reload<S: ServerReloader>(
             ServerReloadOutcome::Failed(format!("unrecognized agy server status: {detail}"))
         }
         Err(err) => ServerReloadOutcome::Failed(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    fn exit_code(code: i32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(u32::from_ne_bytes(code.to_ne_bytes()))
+    }
+
+    #[cfg(unix)]
+    fn exit_code(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn interpret_server_status_output_accepts_inactive_on_nonzero_and_sanitizes_errors() {
+        let inactive = interpret_server_status_output(exit_code(1), b"Status: inactive\n", b"")
+            .expect("inactive must parse cleanly even on non-zero exit");
+        assert_eq!(inactive, ServerStatus::Inactive);
+
+        let err = interpret_server_status_output(
+            exit_code(2),
+            b"",
+            b"failed with refresh_token=1//very-secret",
+        )
+        .expect_err("real error must fail");
+        let msg = err.to_string();
+        assert!(!msg.contains("1//very-secret"));
+        assert!(msg.contains("refresh_token=[REDACTED]"));
     }
 }

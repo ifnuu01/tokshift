@@ -230,6 +230,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         } => {
             draw_orca_reload_modal(frame, area, handle, title, resume_command, palette);
         }
+        InputMode::ConfirmAdd { provider } => {
+            draw_add_account_modal(frame, area, *provider, palette);
+        }
         InputMode::Normal | InputMode::Filter { .. } | InputMode::ConfirmDelete { .. } => {}
     }
 }
@@ -310,6 +313,7 @@ fn draw_account_list(
         | InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::ConfirmOrcaReload { .. }
+        | InputMode::ConfirmAdd { .. }
         | InputMode::Help => " Accounts ".to_owned(),
     };
 
@@ -320,11 +324,11 @@ fn draw_account_list(
 
     if app.accounts.is_empty() {
         let empty_text = if app.options.active_provider == crate::core::ProviderKind::Agy {
-            "No accounts in vault yet.\nPress [s] to sync from IDE\nor run 'tokshift add'."
+            "No accounts in vault yet.\nPress [a] to add an account.\nPress [s] to sync from IDE\nor run 'tokshift add'."
                 .to_owned()
         } else {
             format!(
-                "No {} accounts in vault yet.\nRun 'tokshift --provider {} add'.",
+                "No {} accounts in vault yet.\nPress [a] to add an account\nor run 'tokshift --provider {} add'.",
                 app.options.active_provider, app.options.active_provider
             )
         };
@@ -567,12 +571,12 @@ fn render_bucket_line(
         .trim()
         .strip_suffix(" Remaining")
         .unwrap_or_else(|| bucket.label.trim());
+    let truncated_label = truncate(clean_label, 18);
+    let pad = 18_usize.saturating_sub(Span::raw(truncated_label.as_str()).width());
+    let padded_label = format!("  {truncated_label}{} ", " ".repeat(pad));
 
     Line::from(vec![
-        Span::styled(
-            format!("  {:<18} ", truncate(clean_label, 18)),
-            palette.text_style(),
-        ),
+        Span::styled(padded_label, palette.text_style()),
         Span::styled(bar, palette.level_style(color)),
         Span::styled(format!(" {pct:>5.1}% "), palette.level_style(color)),
         Span::styled(format!("({countdown})"), palette.muted_style()),
@@ -596,6 +600,7 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         InputMode::Normal
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::ConfirmOrcaReload { .. }
+        | InputMode::ConfirmAdd { .. }
         | InputMode::Help => {
             if let Some(banner) = &app.banner {
                 let color = match banner.severity {
@@ -622,13 +627,14 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         InputMode::Filter { .. } => " Type to filter  Up/Down move  Enter/Esc done ",
         InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
-        | InputMode::ConfirmOrcaReload { .. } => " y confirm  n/Esc cancel ",
+        | InputMode::ConfirmOrcaReload { .. }
+        | InputMode::ConfirmAdd { .. } => " y confirm  n/Esc cancel ",
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
-            if area.width < 116 {
-                " j/k Enter b:best Tab:prov r/R:ref s:sync l:orca d:del /:find ?:help q:quit "
+            if area.width < 120 {
+                " j/k Enter b:best Tab:prov r/R:ref s:sync l:orca a:add d:del /:find ?:help q:quit "
             } else {
-                " j/k move  Tab provider  Enter switch  b best  r refresh  R all  s sync  l orca  d del  / filter  ? help  q quit "
+                " j/k move  Tab provider  Enter switch  b best  r refresh  R all  s sync  l orca  a add  d del  / filter  ? help  q quit "
             }
         }
     };
@@ -650,7 +656,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, palette: Palette) {
         Line::from("  R                    Refresh all accounts (opt-in swap)"),
         Line::from("  s                    Sync accounts from IDE"),
         Line::from("  l                    Reload live Orca pane [y/N]"),
-        Line::from("  a                    Show shell command to add account"),
+        Line::from("  a                    Add account [y/N]"),
         Line::from("  d                    Delete selected account [y/N]"),
         Line::from("  /                    Filter accounts"),
         Line::from("  ? / Esc / q          Close help / quit"),
@@ -758,6 +764,53 @@ fn draw_orca_reload_modal(
     );
 }
 
+fn draw_add_account_modal(
+    frame: &mut Frame,
+    area: Rect,
+    provider: crate::core::ProviderKind,
+    palette: Palette,
+) {
+    let popup = centered_rect(area, 64, 10);
+    frame.render_widget(Clear, popup);
+
+    let (heading, body_line_1, body_line_2) = if provider == crate::core::ProviderKind::Agy {
+        (
+            "Add Antigravity (agy) account",
+            "  Opens your default browser to complete Google OAuth",
+            "  sign-in and saves the account into the vault.",
+        )
+    } else {
+        (
+            "Add account from active CLI session",
+            "  Imports the currently logged-in native CLI session",
+            "  into the tokshift encrypted vault.",
+        )
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(heading, palette.accent_style())),
+        Line::from(""),
+        Line::from(body_line_1),
+        Line::from(body_line_2),
+        Line::from(format!("  Provider: {provider}")),
+        Line::from(""),
+        Line::from("  Proceed? [y/N]"),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border_active))
+        .title(" Confirm Add Account ");
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(palette.text_style())
+            .wrap(Wrap { trim: false })
+            .block(block),
+        popup,
+    );
+}
+
 fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
     let width = max_width.min(area.width);
     let height = max_height.min(area.height);
@@ -827,13 +880,7 @@ fn truncate_to_width(text: &str, max_cols: usize) -> String {
     out
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() && max_chars > 1 {
-        let shortened: String = collected.chars().take(max_chars - 1).collect();
-        format!("{shortened}~")
-    } else {
-        collected
-    }
+/// Truncates `text` to at most `max_cols` terminal display columns (CJK/emoji safe).
+pub fn truncate(text: &str, max_cols: usize) -> String {
+    truncate_to_width(text, max_cols)
 }

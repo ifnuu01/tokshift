@@ -61,6 +61,9 @@ pub const DEFAULT_AUTH_METHOD: &str = "consumer";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserOpenMode {
     OpenDefault,
+    /// Open the system browser without writing the URL to stderr (safe inside the TUI),
+    /// returning [`AppError::Transient`] if the launcher fails.
+    OpenSilent,
     PrintOnly,
 }
 
@@ -948,14 +951,11 @@ impl AgyOAuthClient {
         let state = generate_csrf_state();
         let auth_url = self.build_auth_url(&redirect_uri, &state, &pkce.challenge)?;
 
-        eprintln!("Open this URL in your browser to sign in:\n{auth_url}");
-
-        if mode == BrowserOpenMode::OpenDefault {
-            let _ = validate_oauth_url(&auth_url)?;
-            if let Err(err) = open::that(&auth_url) {
-                tracing::warn!(error = %err, "failed to launch browser automatically");
-            }
+        if mode != BrowserOpenMode::OpenSilent {
+            eprintln!("Open this URL in your browser to sign in:\n{auth_url}");
         }
+
+        dispatch_browser_open(&auth_url, mode, |url| open::that(url))?;
 
         let code = await_oauth_callback(&listener, &state, OAUTH_CALLBACK_TIMEOUT).await?;
         let envelope = self
@@ -978,6 +978,34 @@ impl AgyOAuthClient {
 
         let account_id = AccountId::parse(&resolved_email)?;
         Ok((account_id, envelope))
+    }
+}
+
+fn dispatch_browser_open<F>(
+    auth_url: &str,
+    mode: BrowserOpenMode,
+    opener: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&str) -> std::io::Result<()>,
+{
+    match mode {
+        BrowserOpenMode::PrintOnly => Ok(()),
+        BrowserOpenMode::OpenDefault => {
+            let _ = validate_oauth_url(auth_url)?;
+            if let Err(err) = opener(auth_url) {
+                tracing::warn!(error = %err, "failed to launch browser automatically");
+            }
+            Ok(())
+        }
+        BrowserOpenMode::OpenSilent => {
+            let _ = validate_oauth_url(auth_url)?;
+            opener(auth_url).map_err(|err| {
+                AppError::Transient(format!(
+                    "failed to open browser for OAuth login: {err}; run `tokshift add --browser none` from a shell"
+                ))
+            })
+        }
     }
 }
 
@@ -1999,5 +2027,52 @@ mod tests {
         assert!(validate_oauth_url("http://evil.example.com/auth").is_err());
         assert!(validate_oauth_url("javascript:alert(1)").is_err());
         assert!(validate_oauth_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn dispatch_browser_open_handles_default_silent_and_print_only() {
+        use std::cell::Cell;
+
+        let called = Cell::new(false);
+        dispatch_browser_open(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            BrowserOpenMode::PrintOnly,
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .expect("print-only succeeds without calling opener");
+        assert!(!called.get());
+
+        // OpenDefault swallows opener failure.
+        dispatch_browser_open(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            BrowserOpenMode::OpenDefault,
+            |_| Err(std::io::Error::other("no browser")),
+        )
+        .expect("open-default warns instead of failing");
+
+        // OpenSilent invokes opener and propagates failure as AppError::Transient.
+        let silent_called = Cell::new(false);
+        dispatch_browser_open(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            BrowserOpenMode::OpenSilent,
+            |_| {
+                silent_called.set(true);
+                Ok(())
+            },
+        )
+        .expect("open-silent succeeds when opener works");
+        assert!(silent_called.get());
+
+        let err = dispatch_browser_open(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            BrowserOpenMode::OpenSilent,
+            |_| Err(std::io::Error::other("no browser")),
+        )
+        .expect_err("open-silent must fail on opener error");
+        assert!(matches!(err, AppError::Transient(_)));
+        assert!(err.to_string().contains("no browser"));
     }
 }

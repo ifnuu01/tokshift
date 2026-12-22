@@ -25,8 +25,17 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Option<Action> {
         return None;
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
         return Some(Action::Quit);
+    }
+
+    if matches!(key.code, KeyCode::Char(_))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
     }
 
     match mode {
@@ -34,7 +43,8 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Option<Action> {
         InputMode::Filter { .. } => map_filter_key(key.code),
         InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
-        | InputMode::ConfirmOrcaReload { .. } => map_confirm_key(key.code),
+        | InputMode::ConfirmOrcaReload { .. }
+        | InputMode::ConfirmAdd { .. } => map_confirm_key(key.code),
         InputMode::Help => map_help_key(key.code),
     }
 }
@@ -49,7 +59,7 @@ fn map_normal_key(code: KeyCode) -> Option<Action> {
         KeyCode::Char('R') => Some(Action::RefreshAll),
         KeyCode::Char('s') => Some(Action::SyncIde),
         KeyCode::Char('l') => Some(Action::RequestOrcaReload),
-        KeyCode::Char('a') => Some(Action::AddInfo),
+        KeyCode::Char('a') => Some(Action::RequestAdd),
         KeyCode::Char('d') => Some(Action::RequestDelete),
         KeyCode::Char('/') => Some(Action::OpenFilter),
         KeyCode::Tab => Some(Action::NextProvider),

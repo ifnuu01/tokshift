@@ -1,78 +1,269 @@
 //! Bridge wiring the `clap` CLI runtime to the interactive `ratatui` TUI.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 
 use super::{Cli, RuntimePaths, load_config_or_default};
 use crate::core::cache::QuotaCache;
 use crate::core::guard::{
-    AllowSwap, InspectSwapCoordinator, InspectSwapDeps, inspect_inactive_accounts,
+    AllowSwap, InspectSwapCoordinator, InspectSwapDeps, SwapReleaseOutcome,
+    inspect_inactive_accounts,
 };
 use crate::core::live_switch::{
     AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions,
     ServerReloadOutcome, format_provider_resume_shell_command, reload_orca_pane, run_server_reload,
-    select_orca_target,
+    select_orca_target_for_provider,
 };
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
-use crate::core::session::{SwitchOptions, SwitchSource, classify_token_health};
-use crate::core::vault::{AccountRecord, VaultStore};
+use crate::core::session::{
+    CredentialStore, SwitchOptions, SwitchSource, capture_active_if_fresher, classify_token_health,
+};
+use crate::core::vault::{AccountRecord, AccountSource, VaultStore};
 use crate::core::{AccountId, AppConfig, ProviderKind};
+use crate::infra::crypto::KeyProvider;
+use crate::infra::fs as infra_fs;
 use crate::infra::ide_sqlite;
 use crate::infra::orca::{CliOrcaClient, OrcaClient};
 use crate::infra::process::find_running_processes_by_name;
-use crate::providers::agy::AgyKeyringStore;
+use crate::providers::agy::{AgyKeyringStore, BrowserOpenMode};
+use crate::providers::claude::ClaudeCredentialStore;
+use crate::providers::codex::CodexCredentialStore;
 use crate::tui::{AccountView, App, BannerSeverity, BgCommand, BgEvent, TuiOptions};
+
+/// Graceful shutdown window before aborting the background worker on TUI exit.
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Polling interval for external vault/cache file fingerprint checks.
+const EXTERNAL_CHANGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+type FileFingerprint = Option<(SystemTime, u64)>;
+type StoreFingerprints = (FileFingerprint, FileFingerprint);
+type UiSnapshot = (Vec<AccountView>, Vec<u32>);
+
+/// Reads cheap filesystem metadata `(mtime, size)` without touching keyring or vault encryption.
+fn file_fingerprint(path: &Path) -> FileFingerprint {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+fn store_fingerprints(paths: &RuntimePaths) -> StoreFingerprints {
+    (
+        file_fingerprint(&paths.vault),
+        file_fingerprint(&paths.cache),
+    )
+}
+
+/// Reloads the snapshot only when the vault or cache file metadata changed.
+fn maybe_reload_on_external_change<F>(
+    paths: &RuntimePaths,
+    last_fingerprints: &mut StoreFingerprints,
+    reload: F,
+) -> Option<Result<UiSnapshot>>
+where
+    F: FnOnce() -> Result<UiSnapshot>,
+{
+    let current = store_fingerprints(paths);
+    if current == *last_fingerprints {
+        return None;
+    }
+    let result = reload();
+    *last_fingerprints = store_fingerprints(paths);
+    Some(result)
+}
 
 /// Builds initial TUI state, spawns the bounded background worker, and runs the TUI.
 pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    super::commands::recover_stale_inspect_swap_if_needed(ProviderKind::Agy, paths, None);
+
     let config = load_config_or_default(paths)?;
     let (accounts, running_pids) = load_snapshot(provider, paths, &config)?;
 
     let options = TuiOptions {
-        ascii: cli.ascii,
+        ascii: cli.ascii || config.tui.ascii_mode,
         no_color: !cli.use_color(),
         active_provider: provider,
+        force: cli.force,
     };
 
     let mut app = App::new(accounts, options, config.scoring.clone(), Utc::now());
     app.running_pids = running_pids;
 
     let (cmd_tx, mut cmd_rx, event_tx, event_rx) = crate::tui::bg_channels();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let worker_paths = paths.clone();
     let worker_config = config.clone();
     let force = cli.force;
 
     let worker = tokio::spawn(async move {
         let mut active_provider = provider;
-        while let Some(cmd) = cmd_rx.recv().await {
-            if let BgCommand::SwitchProvider(next) = &cmd {
-                active_provider = *next;
-            }
-            if !handle_bg_command(
-                cmd,
-                active_provider,
-                &worker_paths,
-                &worker_config,
-                force,
-                &event_tx,
-            )
-            .await
-            {
-                break;
+        let mut last_fingerprints = store_fingerprints(&worker_paths);
+        let mut poll_interval = tokio::time::interval(EXTERNAL_CHANGE_POLL_INTERVAL);
+        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        poll_interval.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        break;
+                    };
+                    if let BgCommand::SwitchProvider(next) = &cmd {
+                        active_provider = *next;
+                    }
+                    let keep_going = handle_bg_command(
+                        cmd,
+                        active_provider,
+                        &worker_paths,
+                        &worker_config,
+                        force,
+                        &shutdown_rx,
+                        &event_tx,
+                    )
+                    .await;
+                    last_fingerprints = store_fingerprints(&worker_paths);
+                    if !keep_going {
+                        break;
+                    }
+                }
+                _ = poll_interval.tick() => {
+                    let changed_paths = worker_paths.clone();
+                    let changed_cfg = worker_config.clone();
+                    let mut prev_fp = last_fingerprints;
+                    let checked = spawn_blocking(move || {
+                        let reloaded = maybe_reload_on_external_change(
+                            &changed_paths,
+                            &mut prev_fp,
+                            || load_snapshot(active_provider, &changed_paths, &changed_cfg),
+                        );
+                        (reloaded, prev_fp)
+                    })
+                    .await;
+                    if let Ok((reloaded, next_fp)) = checked {
+                        last_fingerprints = next_fp;
+                        if let Some(Ok((accounts, running_pids))) = reloaded
+                            && event_tx
+                                .send(BgEvent::StateReloaded {
+                                    accounts,
+                                    running_pids,
+                                    message: None,
+                                })
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
     });
 
     let tui_result = crate::tui::run_tui(app, cmd_tx, event_rx).await;
-    worker.abort();
+    let _ = shutdown_tx.send(true);
+    let mut worker_handle = worker;
+    if tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, &mut worker_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("background worker did not stop in time; aborting");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+    }
+    recover_inspect_swap_on_exit(paths);
     Ok(tui_result?)
+}
+
+fn recover_inspect_swap_on_exit_with_store<K, C>(
+    provider: ProviderKind,
+    coord: &InspectSwapCoordinator,
+    vault: &VaultStore<K>,
+    store: &C,
+    switch_lock_path: &Path,
+    owner_pid: u32,
+    now: DateTime<Utc>,
+) -> Result<Option<AccountId>, crate::core::AppError>
+where
+    K: KeyProvider,
+    C: CredentialStore,
+{
+    if provider != ProviderKind::Agy {
+        return Ok(None);
+    }
+    let _switch_lock = infra_fs::FileLock::acquire(switch_lock_path)?;
+    match coord.release(owner_pid)? {
+        SwapReleaseOutcome::RestoreOriginal(orig_id) => {
+            if let Err(err) = capture_active_if_fresher(vault, store, provider, now) {
+                tracing::warn!(
+                    provider = %provider,
+                    error = %err,
+                    "failed to capture active token during TUI exit inspect_swap restore"
+                );
+            }
+            if let Some(record) = vault.find(provider, &orig_id)? {
+                store.write_active(provider, &record.id, &record.envelope)?;
+            } else {
+                tracing::warn!(
+                    provider = %provider,
+                    account = %orig_id,
+                    "inspect_swap original account missing from vault during TUI exit restore"
+                );
+            }
+            Ok(Some(orig_id))
+        }
+        SwapReleaseOutcome::SkipRestoreUserSwitched(_)
+        | SwapReleaseOutcome::NotOwner
+        | SwapReleaseOutcome::NoMarker => Ok(None),
+    }
+}
+
+fn recover_inspect_swap_on_exit(paths: &RuntimePaths) {
+    if super::commands::is_isolated_mode() || !paths.inspect_swap_path().exists() {
+        return;
+    }
+    if let Ok(vault) = open_vault(paths) {
+        let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
+        let store = AgyKeyringStore::default();
+        let lock_path = paths.provider_switch_lock_path(ProviderKind::Agy);
+        match recover_inspect_swap_on_exit_with_store(
+            ProviderKind::Agy,
+            &coord,
+            &vault,
+            &store,
+            &lock_path,
+            std::process::id(),
+            Utc::now(),
+        ) {
+            Ok(Some(restored)) => {
+                tracing::warn!(
+                    account = %restored,
+                    "released in-flight inspect_swap marker and restored original agy account on TUI exit"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to release inspect_swap marker on TUI exit"
+                );
+            }
+        }
+    }
+    super::commands::recover_stale_inspect_swap_if_needed(ProviderKind::Agy, paths, None);
 }
 
 fn open_vault(paths: &RuntimePaths) -> Result<VaultStore<super::RuntimeKeyProvider>> {
@@ -161,6 +352,7 @@ async fn handle_bg_command(
     paths: &RuntimePaths,
     config: &AppConfig,
     force: bool,
+    shutdown_rx: &watch::Receiver<bool>,
     event_tx: &mpsc::Sender<BgEvent>,
 ) -> bool {
     let event = match cmd {
@@ -175,14 +367,38 @@ async fn handle_bg_command(
             handle_switch_best(provider, paths.clone(), config.clone(), force).await
         }
         BgCommand::SyncIde => handle_sync_ide(provider, paths.clone(), config.clone()).await,
-        BgCommand::DeleteAccount(target) => handle_delete(provider, paths.clone(), target).await,
+        BgCommand::DeleteAccount(target) => {
+            handle_delete(provider, paths.clone(), config.clone(), target).await
+        }
+        BgCommand::AddAccount => {
+            handle_add_account(provider, paths.clone(), config.clone(), shutdown_rx.clone()).await
+        }
         BgCommand::ProbeOrcaReload => handle_probe_orca_reload(provider).await,
         BgCommand::SwitchProvider(target) => handle_switch_provider(target, paths, config).await,
         BgCommand::ConfirmOrcaReload { handle } => {
-            handle_confirm_orca_reload(provider, handle).await
+            handle_confirm_orca_reload(provider, paths.clone(), config.clone(), handle).await
         }
     };
     event_tx.send(event).await.is_ok()
+}
+
+async fn reload_with_banner<F>(
+    reload: F,
+    severity: BannerSeverity,
+    message: String,
+    fallback: BgEvent,
+) -> BgEvent
+where
+    F: FnOnce() -> Result<(Vec<AccountView>, Vec<u32>)> + Send + 'static,
+{
+    match spawn_blocking(reload).await {
+        Ok(Ok((accounts, running_pids))) => BgEvent::StateReloaded {
+            accounts,
+            running_pids,
+            message: Some((severity, message)),
+        },
+        Ok(Err(_)) | Err(_) => fallback,
+    }
 }
 
 async fn handle_switch_provider(
@@ -229,10 +445,19 @@ async fn handle_refresh_active(
         .ok()
         .flatten();
     let Some(account_id) = active_id else {
-        return BgEvent::ActionError {
-            account_id: None,
-            error: "No active account detected in OS keyring.".to_owned(),
-        };
+        let error = "No active account detected in OS keyring.".to_owned();
+        let reload_paths = paths.clone();
+        let reload_cfg = config.clone();
+        return reload_with_banner(
+            move || load_snapshot(provider, &reload_paths, &reload_cfg),
+            BannerSeverity::Error,
+            error.clone(),
+            BgEvent::ActionError {
+                account_id: None,
+                error,
+            },
+        )
+        .await;
     };
 
     let fetcher = AgyCliQuotaFetcher::default();
@@ -266,11 +491,40 @@ async fn handle_refresh_active(
                 },
             }
         }
-        Err(err) => BgEvent::ActionError {
-            account_id: Some(account_id),
-            error: format!("Failed to refresh quota: {err}"),
-        },
+        Err(err) => {
+            let error = format!("Failed to refresh quota: {err}");
+            let reload_paths = paths.clone();
+            let reload_cfg = config.clone();
+            reload_with_banner(
+                move || load_snapshot(provider, &reload_paths, &reload_cfg),
+                BannerSeverity::Error,
+                error.clone(),
+                BgEvent::ActionError {
+                    account_id: Some(account_id),
+                    error,
+                },
+            )
+            .await
+        }
     }
+}
+
+async fn reload_error_event(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+    account_id: Option<AccountId>,
+    error: String,
+) -> BgEvent {
+    let reload_paths = paths.clone();
+    let reload_cfg = config.clone();
+    reload_with_banner(
+        move || load_snapshot(provider, &reload_paths, &reload_cfg),
+        BannerSeverity::Error,
+        error.clone(),
+        BgEvent::ActionError { account_id, error },
+    )
+    .await
 }
 
 /// Claude/Codex active refresh: direct vault-token fetch, no credential swap.
@@ -300,38 +554,58 @@ async fn handle_refresh_active_oauth(
     let (account_id, record) = match init {
         Ok(Ok((Some(id), Some(rec)))) => (id, rec),
         Ok(Ok((Some(id), None))) => {
-            return BgEvent::ActionError {
-                account_id: Some(id),
-                error: "Active account is not stored in the vault yet.".to_owned(),
-            };
+            return reload_error_event(
+                provider,
+                paths,
+                config,
+                Some(id),
+                "Active account is not stored in the vault yet.".to_owned(),
+            )
+            .await;
         }
         Ok(Ok((None, _))) => {
-            return BgEvent::ActionError {
-                account_id: None,
-                error: format!("No active {provider} account detected."),
-            };
+            return reload_error_event(
+                provider,
+                paths,
+                config,
+                None,
+                format!("No active {provider} account detected."),
+            )
+            .await;
         }
         Ok(Err(err)) => {
-            return BgEvent::ActionError {
-                account_id: None,
-                error: format!("Failed to refresh quota: {err:#}"),
-            };
+            return reload_error_event(
+                provider,
+                paths,
+                config,
+                None,
+                format!("Failed to refresh quota: {err:#}"),
+            )
+            .await;
         }
         Err(join_err) => {
-            return BgEvent::ActionError {
-                account_id: None,
-                error: format!("Refresh init task failed: {join_err}"),
-            };
+            return reload_error_event(
+                provider,
+                paths,
+                config,
+                None,
+                format!("Refresh init task failed: {join_err}"),
+            )
+            .await;
         }
     };
 
     let client = match super::commands::OAuthQuotaClient::from_env(provider) {
         Ok(client) => client,
         Err(err) => {
-            return BgEvent::ActionError {
-                account_id: Some(account_id),
-                error: format!("Failed to initialize quota client: {err}"),
-            };
+            return reload_error_event(
+                provider,
+                paths,
+                config,
+                Some(account_id),
+                format!("Failed to initialize quota client: {err}"),
+            )
+            .await;
         }
     };
     let reload_paths = paths.clone();
@@ -359,10 +633,17 @@ where
     F: FnOnce() -> Result<(Vec<AccountView>, Vec<u32>)> + Send + 'static,
 {
     let Some(client) = client else {
-        return BgEvent::StatusMessage {
-            severity: BannerSeverity::Warning,
-            message: format!("Live quota is N/A for {account_id}."),
-        };
+        let message = format!("Live quota is N/A for {account_id}.");
+        return reload_with_banner(
+            reload,
+            BannerSeverity::Warning,
+            message.clone(),
+            BgEvent::StatusMessage {
+                severity: BannerSeverity::Warning,
+                message,
+            },
+        )
+        .await;
     };
 
     let cache = Arc::new(open_cache(paths, config));
@@ -382,14 +663,32 @@ where
                 is_stale: false,
             },
         },
-        Ok(None) => BgEvent::StatusMessage {
-            severity: BannerSeverity::Warning,
-            message: format!("Live quota is N/A for {account_id}."),
-        },
-        Err(err) => BgEvent::ActionError {
-            account_id: Some(account_id),
-            error: format!("Failed to refresh quota (cached value kept): {err}"),
-        },
+        Ok(None) => {
+            let message = format!("Live quota is N/A for {account_id}.");
+            reload_with_banner(
+                reload,
+                BannerSeverity::Warning,
+                message.clone(),
+                BgEvent::StatusMessage {
+                    severity: BannerSeverity::Warning,
+                    message,
+                },
+            )
+            .await
+        }
+        Err(err) => {
+            let error = format!("Failed to refresh quota (cached value kept): {err}");
+            reload_with_banner(
+                reload,
+                BannerSeverity::Error,
+                error.clone(),
+                BgEvent::ActionError {
+                    account_id: Some(account_id),
+                    error,
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -599,21 +898,30 @@ mod oauth_refresh_tests {
         let rl_client =
             super::super::commands::OAuthQuotaClient::with_base_url(ProviderKind::Claude, &rl_url)
                 .expect("rl client");
+        let err_reload_hits = Arc::new(AtomicUsize::new(0));
+        let err_reload_hits_cb = Arc::clone(&err_reload_hits);
         let err_ev = refresh_active_oauth_record(
             &paths,
             &config,
             rec.id.clone(),
             &rec,
             Some(&rl_client),
-            || Ok((Vec::new(), Vec::new())),
+            move || {
+                err_reload_hits_cb.fetch_add(1, Ordering::SeqCst);
+                Ok((Vec::new(), Vec::new()))
+            },
         )
         .await;
+        assert_eq!(err_reload_hits.load(Ordering::SeqCst), 1);
         match err_ev {
-            BgEvent::ActionError { error, .. } => {
+            BgEvent::StateReloaded {
+                message: Some((BannerSeverity::Error, error)),
+                ..
+            } => {
                 assert!(!error.contains("tok-secret-tui"));
                 assert!(error.contains("cached value kept"));
             }
-            other => panic!("expected ActionError, got {other:?}"),
+            other => panic!("expected StateReloaded with Error banner, got {other:?}"),
         }
         let kept = cache
             .get_stale(ProviderKind::Claude, &rec.id)
@@ -645,22 +953,31 @@ mod oauth_refresh_tests {
             super::super::commands::OAuthQuotaClient::with_base_url(ProviderKind::Codex, &url)
                 .expect("client");
 
+        let na_reload_hits = Arc::new(AtomicUsize::new(0));
+        let na_reload_hits_cb = Arc::clone(&na_reload_hits);
         let ev = refresh_active_oauth_record(
             &paths,
             &config,
             api_key.id.clone(),
             &api_key,
             Some(&client),
-            || Ok((Vec::new(), Vec::new())),
+            move || {
+                na_reload_hits_cb.fetch_add(1, Ordering::SeqCst);
+                Ok((Vec::new(), Vec::new()))
+            },
         )
         .await;
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(na_reload_hits.load(Ordering::SeqCst), 1);
         match ev {
-            BgEvent::StatusMessage { severity, message } => {
+            BgEvent::StateReloaded {
+                message: Some((severity, message)),
+                ..
+            } => {
                 assert_eq!(severity, BannerSeverity::Warning);
                 assert!(message.contains("N/A"));
             }
-            other => panic!("expected warning StatusMessage, got {other:?}"),
+            other => panic!("expected StateReloaded with Warning banner, got {other:?}"),
         }
 
         let (refreshed, errors, notice) = refresh_all_oauth_core(
@@ -1081,12 +1398,14 @@ async fn handle_sync_ide(
 async fn handle_delete(
     provider: ProviderKind,
     paths: RuntimePaths,
+    config: AppConfig,
     target_id: AccountId,
 ) -> BgEvent {
     let target_clone = target_id.clone();
     let res = spawn_blocking(move || -> Result<()> {
         let vault = open_vault(&paths)?;
-        let _ = vault.remove(provider, &target_clone)?;
+        let cache = open_cache(&paths, &config);
+        super::commands::remove_account_and_cache(&vault, &cache, provider, &target_clone)?;
         Ok(())
     })
     .await;
@@ -1107,6 +1426,134 @@ async fn handle_delete(
     }
 }
 
+async fn handle_add_account(
+    provider: ProviderKind,
+    paths: RuntimePaths,
+    config: AppConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> BgEvent {
+    match provider {
+        ProviderKind::Agy => handle_add_agy_account(paths, config, shutdown_rx).await,
+        ProviderKind::Claude | ProviderKind::Codex => {
+            handle_add_cli_account(provider, paths, config).await
+        }
+    }
+}
+
+async fn handle_add_agy_account(
+    paths: RuntimePaths,
+    config: AppConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> BgEvent {
+    let oauth = match super::commands::build_oauth_client() {
+        Ok(client) => client,
+        Err(err) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Add account failed: {err:#}"),
+            };
+        }
+    };
+    let login_result = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => {
+            return BgEvent::StatusMessage {
+                severity: BannerSeverity::Info,
+                message: "Add account cancelled.".to_owned(),
+            };
+        }
+        res = oauth.browser_login_with_mode(BrowserOpenMode::OpenSilent) => res,
+    };
+    let (id, envelope) = match login_result {
+        Ok(pair) => pair,
+        Err(err) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Add account failed: {err}"),
+            };
+        }
+    };
+    let id_for_msg = id.clone();
+    let saved = spawn_blocking(move || -> Result<UiSnapshot> {
+        let vault = open_vault(&paths)?;
+        vault.upsert(AccountRecord {
+            id,
+            provider: ProviderKind::Agy,
+            display_name: None,
+            source: AccountSource::Oauth,
+            envelope,
+            last_updated: Utc::now(),
+        })?;
+        load_snapshot(ProviderKind::Agy, &paths, &config)
+    })
+    .await;
+
+    match saved {
+        Ok(Ok((accounts, running_pids))) => BgEvent::StateReloaded {
+            accounts,
+            running_pids,
+            message: Some((
+                BannerSeverity::Success,
+                format!("Added account {id_for_msg} (OAuth)."),
+            )),
+        },
+        Ok(Err(err)) => BgEvent::ActionError {
+            account_id: None,
+            error: format!("Add account failed: {err:#}"),
+        },
+        Err(join_err) => BgEvent::ActionError {
+            account_id: None,
+            error: format!("Add account task failed: {join_err}"),
+        },
+    }
+}
+
+async fn handle_add_cli_account(
+    provider: ProviderKind,
+    paths: RuntimePaths,
+    config: AppConfig,
+) -> BgEvent {
+    let res = spawn_blocking(move || -> Result<(AccountId, UiSnapshot)> {
+        let vault = open_vault(&paths)?;
+        let now = Utc::now();
+        let id = match provider {
+            ProviderKind::Claude => {
+                let store = ClaudeCredentialStore::default_paths()?;
+                super::commands::import_active_session(&vault, &store, provider, now)?
+            }
+            ProviderKind::Codex => {
+                let store = CodexCredentialStore::default_paths()?;
+                super::commands::import_active_session(&vault, &store, provider, now)?
+            }
+            ProviderKind::Agy => {
+                return Err(anyhow::anyhow!("unexpected provider in CLI import path"));
+            }
+        };
+        let snapshot = load_snapshot(provider, &paths, &config)?;
+        Ok((id, snapshot))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((id, (accounts, running_pids)))) => BgEvent::StateReloaded {
+            accounts,
+            running_pids,
+            message: Some((
+                BannerSeverity::Success,
+                format!("Added account {id} (imported active {provider} session)."),
+            )),
+        },
+        Ok(Err(err)) => BgEvent::ActionError {
+            account_id: None,
+            error: format!("Add account failed: {err:#}"),
+        },
+        Err(join_err) => BgEvent::ActionError {
+            account_id: None,
+            error: format!("Add account task failed: {join_err}"),
+        },
+    }
+}
+
 async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
     let caller_handle = std::env::var("ORCA_TERMINAL_HANDLE").ok();
     let current_workspace = std::env::current_dir().ok();
@@ -1114,8 +1561,9 @@ async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
     let res = spawn_blocking(move || -> Result<(String, String, String)> {
         let client = CliOrcaClient::default();
         let terminals = client.list_terminals()?;
-        let target = select_orca_target(
+        let target = select_orca_target_for_provider(
             &terminals,
+            Some(provider),
             caller_handle.as_deref(),
             current_workspace.as_deref(),
         )?;
@@ -1141,8 +1589,13 @@ async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
     }
 }
 
-async fn handle_confirm_orca_reload(provider: ProviderKind, handle: String) -> BgEvent {
-    let res = spawn_blocking(move || -> Result<String> {
+async fn handle_confirm_orca_reload(
+    provider: ProviderKind,
+    paths: RuntimePaths,
+    config: AppConfig,
+    handle: String,
+) -> BgEvent {
+    let res = spawn_blocking(move || -> Result<(String, Option<UiSnapshot>)> {
         let client = CliOrcaClient::default();
         let outcome = reload_orca_pane(
             &client,
@@ -1155,19 +1608,24 @@ async fn handle_confirm_orca_reload(provider: ProviderKind, handle: String) -> B
                 delay: DEFAULT_ORCA_RELOAD_DELAY,
             },
         )?;
-        match outcome {
+        let message = match outcome {
             crate::core::live_switch::OrcaReloadOutcome::Reloaded {
                 handle,
                 resume_command,
-            } => Ok(format!(
-                "Reloaded Orca pane {handle} with `{resume_command}`."
-            )),
-        }
+            } => format!("Reloaded Orca pane {handle} with `{resume_command}`."),
+        };
+        let snapshot = load_snapshot(provider, &paths, &config).ok();
+        Ok((message, snapshot))
     })
     .await;
 
     match res {
-        Ok(Ok(message)) => BgEvent::StatusMessage {
+        Ok(Ok((message, Some((accounts, running_pids))))) => BgEvent::StateReloaded {
+            accounts,
+            running_pids,
+            message: Some((BannerSeverity::Success, message)),
+        },
+        Ok(Ok((message, None))) => BgEvent::StatusMessage {
             severity: BannerSeverity::Success,
             message,
         },
@@ -1260,5 +1718,160 @@ mod tests {
             now,
         );
         assert_eq!(picked, Some(active.id));
+    }
+
+    #[test]
+    fn maybe_reload_on_external_change_skips_when_unchanged_and_reloads_on_update() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = RuntimePaths::resolve_from(
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            crate::cli::PathOverrides {
+                vault: Some(dir.path().join("vault.enc")),
+                config: Some(dir.path().join("config.toml")),
+                cache: Some(dir.path().join("cache.json")),
+                event: Some(dir.path().join("event.json")),
+                update_cache: Some(dir.path().join("update.json")),
+            },
+        );
+        std::fs::write(&paths.vault, b"v1").expect("write vault");
+        let mut last = store_fingerprints(&paths);
+        let mut calls = 0_usize;
+
+        assert!(
+            maybe_reload_on_external_change(&paths, &mut last, || {
+                calls += 1;
+                Ok((Vec::new(), Vec::new()))
+            })
+            .is_none()
+        );
+        assert_eq!(calls, 0);
+
+        std::fs::write(&paths.vault, b"v2-longer").expect("update vault");
+        let reloaded = maybe_reload_on_external_change(&paths, &mut last, || {
+            calls += 1;
+            Ok((Vec::new(), Vec::new()))
+        });
+        assert!(reloaded.is_some());
+        assert_eq!(calls, 1);
+
+        // Immediately checking again with no change must not reload again.
+        assert!(
+            maybe_reload_on_external_change(&paths, &mut last, || {
+                calls += 1;
+                Ok((Vec::new(), Vec::new()))
+            })
+            .is_none()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn reload_with_banner_emits_state_reloaded_even_on_error_and_falls_back_on_reload_err() {
+        let ev = reload_with_banner(
+            || Ok((Vec::new(), vec![77])),
+            BannerSeverity::Error,
+            "boom".to_owned(),
+            BgEvent::ActionError {
+                account_id: None,
+                error: "boom".to_owned(),
+            },
+        )
+        .await;
+        match ev {
+            BgEvent::StateReloaded {
+                running_pids,
+                message: Some((BannerSeverity::Error, msg)),
+                ..
+            } => {
+                assert_eq!(running_pids, vec![77]);
+                assert_eq!(msg, "boom");
+            }
+            other => panic!("expected StateReloaded, got {other:?}"),
+        }
+
+        let fallback = reload_with_banner(
+            || Err(anyhow::anyhow!("reload failed")),
+            BannerSeverity::Error,
+            "boom".to_owned(),
+            BgEvent::ActionError {
+                account_id: None,
+                error: "boom".to_owned(),
+            },
+        )
+        .await;
+        assert!(matches!(fallback, BgEvent::ActionError { .. }));
+    }
+
+    #[test]
+    fn recover_inspect_swap_on_exit_restores_original_account_for_owned_marker() {
+        use std::sync::Mutex;
+
+        use crate::core::ActiveCredential;
+        use crate::infra::crypto::{InMemoryKeyProvider, MasterKey};
+
+        struct MemStore(Mutex<Option<(AccountId, CredentialEnvelope)>>);
+        impl CredentialStore for MemStore {
+            fn read_active(
+                &self,
+                _provider: ProviderKind,
+            ) -> Result<Option<ActiveCredential>, crate::core::AppError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .as_ref()
+                    .map(|(id, env)| ActiveCredential {
+                        account_id: Some(id.clone()),
+                        envelope: env.clone(),
+                    }))
+            }
+            fn write_active(
+                &self,
+                _provider: ProviderKind,
+                account_id: &AccountId,
+                envelope: &CredentialEnvelope,
+            ) -> Result<(), crate::core::AppError> {
+                *self.0.lock().expect("lock") = Some((account_id.clone(), envelope.clone()));
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let orig = make_rec("orig@example.com", now);
+        let temp = make_rec("temp@example.com", now);
+        let vault = VaultStore::new(
+            dir.path().join("vault.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        vault.upsert(orig.clone()).expect("upsert orig");
+        vault.upsert(temp.clone()).expect("upsert temp");
+
+        let coord = InspectSwapCoordinator::new(dir.path().join("inspect_swap.json"))
+            .with_process_name("nonexistent-tokshift-test-proc");
+        let _ = coord
+            .try_acquire(&orig.id, &temp.id, AllowSwap::Force, now)
+            .expect("acquire");
+
+        let store = MemStore(Mutex::new(Some((temp.id.clone(), temp.envelope.clone()))));
+        let restored = recover_inspect_swap_on_exit_with_store(
+            ProviderKind::Agy,
+            &coord,
+            &vault,
+            &store,
+            &dir.path().join("switch.lock"),
+            std::process::id(),
+            now,
+        )
+        .expect("recover");
+
+        assert_eq!(restored, Some(orig.id.clone()));
+        assert_eq!(
+            store.0.lock().expect("lock").as_ref().map(|(id, _)| id),
+            Some(&orig.id)
+        );
+        assert!(!coord.path().exists());
     }
 }

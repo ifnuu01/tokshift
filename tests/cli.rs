@@ -520,3 +520,39 @@ fn add_token_stdin_succeeds_without_warning_and_token_argv_warns() {
         .failure()
         .stderr(contains("cannot be used with"));
 }
+
+#[test]
+fn legacy_v1_migration_does_not_create_temp_plaintext_files() {
+    let dir = TempDir::new().unwrap();
+    let legacy_dir = dir.path().join("legacy");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_path = legacy_dir.join("accounts.json");
+    std::fs::write(
+        &legacy_path,
+        br#"{"accounts":[{"email":"mig@example.com","refresh_token":"rt-mig","source":"cli"}]}"#,
+    )
+    .unwrap();
+
+    let resolved = tokshift::cli::RuntimePaths::resolve_from(
+        dir.path(),
+        dir.path(),
+        dir.path(),
+        tokshift::cli::PathOverrides {
+            vault: Some(dir.path().join("vault.v3.enc")),
+            ..tokshift::cli::PathOverrides::default()
+        },
+    );
+    let mut paths = resolved;
+    paths.legacy_vault = Some(legacy_path);
+    let kp = InMemoryKeyProvider::new(MasterKey::generate());
+    assert!(paths.migrate_legacy_vault_if_needed(&kp).unwrap());
+
+    let entries: Vec<_> = std::fs::read_dir(&legacy_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries.iter().any(|name| name.starts_with(".agy-migrate-")),
+        "unexpected temp migration file in {entries:?}"
+    );
+}

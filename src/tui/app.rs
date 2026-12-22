@@ -34,6 +34,7 @@ pub struct TuiOptions {
     pub ascii: bool,
     pub no_color: bool,
     pub active_provider: ProviderKind,
+    pub force: bool,
 }
 
 impl Default for TuiOptions {
@@ -42,6 +43,7 @@ impl Default for TuiOptions {
             ascii: false,
             no_color: false,
             active_provider: ProviderKind::Agy,
+            force: false,
         }
     }
 }
@@ -88,6 +90,9 @@ pub enum InputMode {
         title: String,
         resume_command: String,
     },
+    ConfirmAdd {
+        provider: ProviderKind,
+    },
     Help,
 }
 
@@ -117,6 +122,7 @@ pub enum BgCommand {
     SwitchBest,
     SyncIde,
     DeleteAccount(AccountId),
+    AddAccount,
     ProbeOrcaReload,
     ConfirmOrcaReload { handle: String },
     SwitchProvider(ProviderKind),
@@ -187,7 +193,7 @@ pub enum Action {
     RefreshAll,
     SyncIde,
     RequestOrcaReload,
-    AddInfo,
+    RequestAdd,
     RequestDelete,
     OpenFilter,
     ToggleHelp,
@@ -255,6 +261,7 @@ impl App {
             | InputMode::ConfirmDelete { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
             | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::ConfirmAdd { .. }
             | InputMode::Help => return (0..self.accounts.len()).collect(),
         };
 
@@ -323,6 +330,7 @@ impl App {
             InputMode::ConfirmDelete { .. } => self.handle_confirm_delete_action(action),
             InputMode::ConfirmGlobalRefresh { .. } => self.handle_confirm_refresh_action(action),
             InputMode::ConfirmOrcaReload { .. } => self.handle_confirm_orca_reload_action(action),
+            InputMode::ConfirmAdd { .. } => self.handle_confirm_add_action(action),
             InputMode::Help => {
                 self.handle_help_action(action);
                 None
@@ -331,6 +339,20 @@ impl App {
     }
 
     fn handle_normal_action(&mut self, action: Action) -> Option<BgCommand> {
+        if self.pending_provider_switches > 0
+            && matches!(
+                action,
+                Action::SwitchBest
+                    | Action::RefreshActive
+                    | Action::RefreshAll
+                    | Action::SyncIde
+                    | Action::RequestOrcaReload
+                    | Action::RequestAdd
+            )
+        {
+            return None;
+        }
+
         match action {
             Action::Up => {
                 self.move_selection(-1);
@@ -366,16 +388,10 @@ impl App {
                 self.set_banner(BannerSeverity::Info, "Inspecting Orca panes...");
                 Some(BgCommand::ProbeOrcaReload)
             }
-            Action::AddInfo => {
-                let msg = if self.options.active_provider == ProviderKind::Agy {
-                    "Add an account from your shell: tokshift add".to_owned()
-                } else {
-                    format!(
-                        "Add an account from your shell: tokshift --provider {} add",
-                        self.options.active_provider
-                    )
+            Action::RequestAdd => {
+                self.mode = InputMode::ConfirmAdd {
+                    provider: self.options.active_provider,
                 };
-                self.set_banner(BannerSeverity::Info, msg);
                 None
             }
             Action::RequestDelete => {
@@ -453,7 +469,7 @@ impl App {
             | Action::RefreshAll
             | Action::SyncIde
             | Action::RequestOrcaReload
-            | Action::AddInfo
+            | Action::RequestAdd
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
@@ -470,6 +486,7 @@ impl App {
             | InputMode::Filter { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
             | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::ConfirmAdd { .. }
             | InputMode::Help => return None,
         };
 
@@ -491,7 +508,7 @@ impl App {
             | Action::RefreshAll
             | Action::SyncIde
             | Action::RequestOrcaReload
-            | Action::AddInfo
+            | Action::RequestAdd
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
@@ -527,7 +544,7 @@ impl App {
             | Action::RefreshAll
             | Action::SyncIde
             | Action::RequestOrcaReload
-            | Action::AddInfo
+            | Action::RequestAdd
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
@@ -546,6 +563,7 @@ impl App {
             | InputMode::Filter { .. }
             | InputMode::ConfirmDelete { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmAdd { .. }
             | InputMode::Help => return None,
         };
 
@@ -568,7 +586,54 @@ impl App {
             | Action::RefreshAll
             | Action::SyncIde
             | Action::RequestOrcaReload
-            | Action::AddInfo
+            | Action::RequestAdd
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::NextProvider
+            | Action::PrevProvider
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => None,
+        }
+    }
+
+    fn handle_confirm_add_action(&mut self, action: Action) -> Option<BgCommand> {
+        let provider = match &self.mode {
+            InputMode::ConfirmAdd { provider } => *provider,
+            InputMode::Normal
+            | InputMode::Filter { .. }
+            | InputMode::ConfirmDelete { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::Help => return None,
+        };
+
+        match action {
+            Action::ConfirmYes => {
+                self.mode = InputMode::Normal;
+                let msg = if provider == ProviderKind::Agy {
+                    "Opening browser to add agy account...".to_owned()
+                } else {
+                    format!("Importing active {provider} session...")
+                };
+                self.set_banner(BannerSeverity::Info, msg);
+                Some(BgCommand::AddAccount)
+            }
+            Action::ConfirmNo | Action::Quit => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Add account cancelled.");
+                None
+            }
+            Action::Up
+            | Action::Down
+            | Action::Select
+            | Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::RequestAdd
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::ToggleHelp
@@ -592,7 +657,7 @@ impl App {
             | Action::RefreshAll
             | Action::SyncIde
             | Action::RequestOrcaReload
-            | Action::AddInfo
+            | Action::RequestAdd
             | Action::RequestDelete
             | Action::OpenFilter
             | Action::NextProvider
@@ -608,8 +673,13 @@ impl App {
         let selected = self.selected_account()?;
         let id = selected.id.clone();
 
-        if selected.token_health.needs_reauth() {
-            let msg = format!("{id}: re-login required: run 'tokshift add' before switching.");
+        if selected.token_health.needs_reauth() && !self.options.force {
+            let add_cmd = if self.options.active_provider == ProviderKind::Agy {
+                "tokshift add".to_owned()
+            } else {
+                format!("tokshift --provider {} add", self.options.active_provider)
+            };
+            let msg = format!("{id}: re-login required: run '{add_cmd}' before switching.");
             self.last_error = Some(msg.clone());
             self.set_banner(BannerSeverity::Error, msg);
             return None;
@@ -669,17 +739,6 @@ impl App {
     fn mark_all_refreshing(&mut self, refreshing: bool) {
         for acc in &mut self.accounts {
             acc.is_refreshing = refreshing;
-        }
-    }
-
-    fn clear_refreshing(&mut self, account_id: Option<&AccountId>) {
-        match account_id {
-            Some(id) => {
-                if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == *id) {
-                    acc.is_refreshing = false;
-                }
-            }
-            None => self.mark_all_refreshing(false),
         }
     }
 
@@ -760,8 +819,11 @@ impl App {
                 self.clamp_selection();
                 self.set_banner(BannerSeverity::Success, message);
             }
-            BgEvent::ActionError { account_id, error } => {
-                self.clear_refreshing(account_id.as_ref());
+            BgEvent::ActionError {
+                account_id: _,
+                error,
+            } => {
+                self.mark_all_refreshing(false);
                 self.last_error = Some(error.clone());
                 self.set_banner(BannerSeverity::Error, error);
             }

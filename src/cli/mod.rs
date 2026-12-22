@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
 use crate::core::session::SwitchSource;
-use crate::core::{AppError, ProviderKind, VaultData, VaultStore};
+use crate::core::{AppError, ProviderKind, VaultData};
 use crate::infra::crypto::{self, KeyProvider, KeyringKeyProvider, MASTER_KEY_LEN, MasterKey};
 use crate::infra::fs as infra_fs;
 
@@ -552,12 +552,12 @@ impl RuntimePaths {
                 let backup_env = crypto::encrypt(&key, &raw)?;
                 let backup_bytes = serde_json::to_vec_pretty(&backup_env)?;
                 infra_fs::write_atomic(&enc_backup, &backup_bytes)?;
-                decode_legacy_via_temp_store(legacy_path, &raw, key_provider)?
+                crate::core::vault::decode_legacy_vault_bytes(&raw)?
             }
             crypto::DetectedVaultFormat::V2Dpapi { .. } => {
                 let v2_backup = append_suffix(&self.vault, ".v2.bak");
                 infra_fs::write_atomic(&v2_backup, &raw)?;
-                decode_legacy_via_temp_store(legacy_path, &raw, key_provider)?
+                crate::core::vault::decode_legacy_vault_bytes(&raw)?
             }
             crypto::DetectedVaultFormat::V3(envelope) => {
                 let plaintext = Zeroizing::new(crypto::decrypt(&key, &envelope)?);
@@ -652,40 +652,6 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn decode_legacy_via_temp_store<K: KeyProvider>(
-    legacy_path: &Path,
-    raw: &[u8],
-    key_provider: &K,
-) -> Result<VaultData, AppError> {
-    use aes_gcm::aead::{OsRng, rand_core::RngCore};
-
-    struct TempCleanup(PathBuf);
-    impl Drop for TempCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_file(append_suffix(&self.0, ".v1-backup.enc"));
-            let _ = std::fs::remove_file(append_suffix(&self.0, ".v2.bak"));
-            let _ = std::fs::remove_file(infra_fs::sidecar_lock_path(&self.0));
-        }
-    }
-
-    let key = key_provider.get_or_create_key()?;
-    let mut nonce = [0_u8; 8];
-    OsRng.fill_bytes(&mut nonce);
-    let parent = legacy_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let tmp_vault = parent.join(format!(".agy-migrate-{}.json", hex::encode(nonce)));
-    let _cleanup = TempCleanup(tmp_vault.clone());
-    infra_fs::write_atomic(&tmp_vault, raw)?;
-    let store = VaultStore::new(
-        tmp_vault,
-        crate::infra::crypto::InMemoryKeyProvider::new(key),
-    );
-    store.load()
-}
-
 fn env_path(var_name: &str) -> Option<PathBuf> {
     std::env::var_os(var_name)
         .filter(|val| !val.is_empty())
@@ -706,11 +672,6 @@ impl RuntimeKeyProvider {
         let Some(raw) = std::env::var_os(ENV_KEY_HEX).filter(|v| !v.is_empty()) else {
             return Ok(Self::Keyring(KeyringKeyProvider::default()));
         };
-
-        #[cfg(not(debug_assertions))]
-        eprintln!(
-            "warning: {ENV_KEY_HEX} is active; environment master key override is intended for isolated testing only"
-        );
 
         let text = Zeroizing::new(raw.to_string_lossy().into_owned());
         Ok(Self::EnvHex(decode_key_hex(&text)?))
@@ -893,6 +854,12 @@ pub async fn run_entrypoint() -> ExitCode {
         && io::stdout().is_terminal();
     if !is_interactive_tui {
         init_tracing(cli.verbose, cli.silent);
+        #[cfg(not(debug_assertions))]
+        if !cli.silent && std::env::var_os(ENV_KEY_HEX).is_some_and(|v| !v.is_empty()) {
+            tracing::warn!(
+                "{ENV_KEY_HEX} is active; environment master key override is intended for isolated testing only"
+            );
+        }
     }
 
     match commands::execute(&cli).await {
@@ -937,6 +904,7 @@ pub fn load_config_or_default(paths: &RuntimePaths) -> Result<crate::core::AppCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::VaultStore;
 
     #[test]
     fn normalize_args_rewrites_numeric_shorthand() {

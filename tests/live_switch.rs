@@ -12,10 +12,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::json;
 use tempfile::TempDir;
 use tokshift::core::live_switch::{
-    LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome, ServerReloadOutcome, ServerReloader,
-    ServerRestartMode, ServerStatus, build_resume_command, coordinate_live_switch,
-    format_provider_resume_shell_command, is_safe_interactive_target, parse_server_status,
-    reload_orca_pane, select_orca_target, validate_conversation_id,
+    DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome,
+    ServerReloadOutcome, ServerReloader, ServerRestartMode, ServerStatus, build_resume_command,
+    coordinate_live_switch, format_provider_resume_shell_command, is_safe_interactive_target,
+    parse_server_status, reload_orca_pane, select_orca_target, select_orca_target_for_provider,
+    validate_conversation_id,
 };
 use tokshift::core::{AppError, ProviderKind, ScoringConfig};
 use tokshift::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
@@ -612,4 +613,146 @@ fn tui_l_shortcut_probes_and_requires_confirmation_before_reload() {
         })
     );
     assert_eq!(app.mode, InputMode::Normal);
+}
+
+#[test]
+fn mode2_conversation_id_rejects_leading_dash_and_at() {
+    for bad in ["-c", "--help", "-123", "@file", "@@token"] {
+        assert!(
+            validate_conversation_id(bad).is_err(),
+            "expected validate_conversation_id to reject {bad:?}"
+        );
+        assert!(
+            format_provider_resume_shell_command(ProviderKind::Agy, Some(bad)).is_err(),
+            "expected format_provider_resume_shell_command to reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn mode3_is_safe_interactive_target_rejects_forbidden_agent_identity() {
+    let mut worker_agent = interactive_terminal("term_w", "Dev Shell", "C:/repo/main");
+    worker_agent.agent_identity = Some("worker-claude".to_owned());
+    assert!(!is_safe_interactive_target(&worker_agent, None));
+
+    let mut orch_agent = interactive_terminal("term_o", "Dev Shell", "C:/repo/main");
+    orch_agent.agent_identity = Some("orchestrator".to_owned());
+    assert!(!is_safe_interactive_target(&orch_agent, None));
+}
+
+#[test]
+fn mode3_select_orca_target_for_provider_narrows_by_agent_identity() {
+    let mut agy = interactive_terminal("term_agy", "Agy CLI", "C:/repo/main");
+    agy.agent_identity = Some("antigravity".to_owned());
+    let mut claude = interactive_terminal("term_claude", "Claude CLI", "C:/repo/main");
+    claude.agent_identity = Some("claude-code".to_owned());
+    let mut codex = interactive_terminal("term_codex", "Codex CLI", "C:/repo/main");
+    codex.agent_identity = Some("codex".to_owned());
+    let terminals = vec![agy, claude, codex];
+
+    assert_eq!(
+        select_orca_target_for_provider(
+            &terminals,
+            Some(ProviderKind::Agy),
+            None,
+            Some(Path::new("C:/repo/main"))
+        )
+        .unwrap()
+        .handle,
+        "term_agy"
+    );
+    assert_eq!(
+        select_orca_target_for_provider(
+            &terminals,
+            Some(ProviderKind::Claude),
+            None,
+            Some(Path::new("C:/repo/main"))
+        )
+        .unwrap()
+        .handle,
+        "term_claude"
+    );
+    assert_eq!(
+        select_orca_target_for_provider(
+            &terminals,
+            Some(ProviderKind::Codex),
+            None,
+            Some(Path::new("C:/repo/main"))
+        )
+        .unwrap()
+        .handle,
+        "term_codex"
+    );
+
+    // Fallback when no pane matches requested provider identity.
+    let mut plain = interactive_terminal("term_plain", "Shell", "C:/repo/main");
+    plain.agent_identity = None;
+    assert_eq!(
+        select_orca_target_for_provider(
+            &[plain],
+            Some(ProviderKind::Claude),
+            None,
+            Some(Path::new("C:/repo/main"))
+        )
+        .unwrap()
+        .handle,
+        "term_plain"
+    );
+}
+
+#[test]
+fn mode3_default_orca_reload_delay_is_2000ms_and_polls_agent_identity() {
+    struct PollingOrcaClient {
+        calls: Mutex<usize>,
+        sent: Mutex<Vec<(String, String)>>,
+    }
+    impl OrcaClient for PollingOrcaClient {
+        fn list_terminals(&self) -> Result<Vec<OrcaTerminal>, AppError> {
+            let mut count = self.calls.lock().unwrap();
+            *count += 1;
+            let mut term = interactive_terminal("term_poll", "Agy", "C:/repo/main");
+            // Initial check (1) and first poll after /exit (2) still running agent; poll (3) cleared.
+            term.agent_identity = if *count <= 2 {
+                Some("antigravity".to_owned())
+            } else {
+                None
+            };
+            Ok(vec![term])
+        }
+        fn send_command(&self, handle: &str, text: &str) -> Result<(), AppError> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((handle.to_owned(), text.to_owned()));
+            Ok(())
+        }
+    }
+
+    assert_eq!(DEFAULT_ORCA_RELOAD_DELAY, Duration::from_millis(2000));
+
+    let client = PollingOrcaClient {
+        calls: Mutex::new(0),
+        sent: Mutex::new(Vec::new()),
+    };
+    let outcome = reload_orca_pane(
+        &client,
+        &OrcaReloadOptions {
+            provider: ProviderKind::Agy,
+            conversation_id: None,
+            explicit_handle: Some("term_poll"),
+            caller_handle: None,
+            current_workspace: None,
+            delay: Duration::from_millis(100),
+        },
+    )
+    .unwrap();
+    assert!(matches!(outcome, OrcaReloadOutcome::Reloaded { .. }));
+    assert!(*client.calls.lock().unwrap() >= 3);
+    assert_eq!(
+        *client.sent.lock().unwrap(),
+        vec![
+            ("term_poll".to_owned(), "/exit".to_owned()),
+            ("term_poll".to_owned(), "agy -c".to_owned()),
+        ]
+    );
 }

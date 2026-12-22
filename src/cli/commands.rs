@@ -363,7 +363,7 @@ where
     Ok(Some(orig_id))
 }
 
-fn recover_stale_inspect_swap_if_needed(
+pub(super) fn recover_stale_inspect_swap_if_needed(
     provider: ProviderKind,
     paths: &RuntimePaths,
     vault: Option<&VaultStore<RuntimeKeyProvider>>,
@@ -501,7 +501,7 @@ fn map_switch_error(err: AppError) -> anyhow::Error {
     }
 }
 
-fn build_oauth_client() -> Result<AgyOAuthClient> {
+pub(super) fn build_oauth_client() -> Result<AgyOAuthClient> {
     let http = HttpClient::new()?;
     Ok(AgyOAuthClient::new(
         http,
@@ -1027,7 +1027,33 @@ async fn inspect_inactive_for_usage(
     Ok(())
 }
 
-fn import_active_session<K, C>(
+fn derive_display_name(provider: ProviderKind, envelope: &CredentialEnvelope) -> Option<String> {
+    if provider == ProviderKind::Claude
+        && let Some(oauth_account) = envelope
+            .extra
+            .get(crate::providers::claude::CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            .or_else(|| {
+                envelope
+                    .extra
+                    .get(crate::providers::claude::LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+            })
+            .and_then(serde_json::Value::as_object)
+    {
+        for key in ["displayName", "fullName"] {
+            if let Some(name) = oauth_account
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn import_active_session<K, C>(
     vault: &VaultStore<K>,
     store: &C,
     provider: ProviderKind,
@@ -1047,10 +1073,11 @@ where
             "could not determine account id from active {provider} session"
         ))
     })?;
+    let display_name = derive_display_name(provider, &active.envelope);
     vault.upsert(AccountRecord {
         id: id.clone(),
         provider,
-        display_name: None,
+        display_name,
         source: AccountSource::Cli,
         envelope: active.envelope,
         last_updated: now,
@@ -1386,7 +1413,7 @@ async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Re
     }
 }
 
-fn remove_account_and_cache<K: KeyProvider>(
+pub(super) fn remove_account_and_cache<K: KeyProvider>(
     vault: &VaultStore<K>,
     cache: &QuotaCache,
     provider: ProviderKind,
@@ -2058,7 +2085,10 @@ mod tests {
         std::fs::write(
             &claude_json_path,
             serde_json::json!({
-                "oauthAccount": { "emailAddress": "claude.user@example.com" }
+                "oauthAccount": {
+                    "emailAddress": "claude.user@example.com",
+                    "displayName": "Claude Dev"
+                }
             })
             .to_string(),
         )
@@ -2067,12 +2097,11 @@ mod tests {
         let imported = import_active_session(&vault, &store, ProviderKind::Claude, now)
             .expect("import active claude session");
         assert_eq!(imported.as_str(), "claude.user@example.com");
-        assert!(
-            vault
-                .find(ProviderKind::Claude, &imported)
-                .expect("find")
-                .is_some()
-        );
+        let stored = vault
+            .find(ProviderKind::Claude, &imported)
+            .expect("find")
+            .expect("record exists");
+        assert_eq!(stored.display_name.as_deref(), Some("Claude Dev"));
     }
 
     #[test]
