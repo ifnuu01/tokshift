@@ -17,6 +17,83 @@ use crate::core::quota::format_countdown;
 use crate::core::{AccountSource, QuotaBucket, TokenHealth};
 
 const WIDE_BREAKPOINT: u16 = 90;
+const MAX_BANNER_ROWS: u16 = 3;
+// Reserve header (1), footer (1), and at least 4 rows for the main body.
+const MIN_MAIN_ROWS: u16 = 6;
+
+fn wrapped_line_count(text: &str, max_width: usize) -> usize {
+    if max_width == 0 {
+        return 1;
+    }
+
+    let mut total_rows: usize = 0;
+    for logical in text.split('\n') {
+        let mut rows: usize = 1;
+        let mut col: usize = 0;
+        let mut rest = logical;
+
+        while !rest.is_empty() {
+            let ws_end = rest
+                .find(|ch: char| !ch.is_whitespace())
+                .unwrap_or(rest.len());
+            let (ws, after_ws) = rest.split_at(ws_end);
+            let word_end = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
+            let (word, tail) = after_ws.split_at(word_end);
+
+            let ws_w = Span::raw(ws).width();
+            let word_w = Span::raw(word).width();
+            let combined = ws_w + word_w;
+
+            if col > 0 && col + combined <= max_width {
+                col += combined;
+            } else {
+                if col > 0 {
+                    rows += 1;
+                }
+                if combined <= max_width {
+                    col = combined;
+                } else {
+                    let extra = combined.saturating_sub(1) / max_width;
+                    rows += extra;
+                    col = combined - extra * max_width;
+                }
+            }
+
+            rest = tail;
+        }
+
+        total_rows += rows;
+    }
+
+    total_rows.max(1)
+}
+
+/// Computes the height of the status bar row(s) for the current mode and banner,
+/// capping wrapped banners to `1..=3` rows so tiny terminals retain body room.
+pub fn status_bar_height(app: &App, width: u16, total_height: u16) -> u16 {
+    match &app.mode {
+        InputMode::Filter { .. } | InputMode::ConfirmDelete { .. } => 1,
+        InputMode::Normal
+        | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::ConfirmOrcaReload { .. }
+        | InputMode::ConfirmAdd { .. }
+        | InputMode::Help => {
+            let Some(banner) = &app.banner else {
+                return 0;
+            };
+            let max_rows = total_height
+                .saturating_sub(MIN_MAIN_ROWS)
+                .clamp(1, MAX_BANNER_ROWS);
+            if width == 0 {
+                return 1;
+            }
+            let needed = wrapped_line_count(&format!(" {}", banner.message), usize::from(width));
+            u16::try_from(needed)
+                .unwrap_or(MAX_BANNER_ROWS)
+                .clamp(1, max_rows)
+        }
+    }
+}
 
 /// Theme palette supporting both Tokyo Night / Zinc color and `NO_COLOR`.
 #[derive(Debug, Clone, Copy)]
@@ -183,12 +260,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let palette = Palette::from_options(app.options.no_color);
     let glyphs = Glyphs::from_ascii(app.options.ascii);
 
-    let has_top_bar = matches!(
-        app.mode,
-        InputMode::Filter { .. } | InputMode::ConfirmDelete { .. }
-    ) || app.banner.is_some();
-
-    let bar_height = u16::from(has_top_bar);
+    let bar_height = status_bar_height(app, area.width, area.height);
     let [header_area, body_area, status_area, footer_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -213,7 +285,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         draw_inspector(app, frame, detail_area, palette, glyphs);
     }
 
-    if has_top_bar {
+    if bar_height > 0 {
         draw_status_bar(app, frame, status_area, palette);
     }
     draw_footer(app, frame, footer_area, palette);
@@ -628,7 +700,7 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         }
     };
 
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {

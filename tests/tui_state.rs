@@ -16,7 +16,7 @@ use tokshift::tui::app::{
     AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode, TuiOptions,
 };
 use tokshift::tui::events::map_key_event;
-use tokshift::tui::ui::render_buffer_snapshot;
+use tokshift::tui::ui::{render_buffer_snapshot, status_bar_height};
 
 fn fixed_now() -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()
@@ -1484,4 +1484,86 @@ fn switch_warning_banner_surfaces_via_state_reloaded_and_switch_completed() {
         rendered.contains("legacy non-unified agy credential"),
         "expected warning text after SwitchCompleted:\n{rendered}"
     );
+}
+
+#[test]
+fn long_warning_banner_wraps_cleanly_at_80x24_and_caps_on_tiny_heights() {
+    let accounts = vec![make_account(
+        "legacy.developer@example.com",
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        vec![],
+        false,
+    )];
+    let mut app = App::new(
+        accounts,
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+
+    // No banner, filter, or confirm-delete -> 0 rows.
+    assert_eq!(status_bar_height(&app, 80, 24), 0);
+
+    // Filter and ConfirmDelete modes -> 1 row.
+    app.mode = InputMode::Filter {
+        query: "legacy".to_owned(),
+    };
+    assert_eq!(status_bar_height(&app, 80, 24), 1);
+    app.mode = InputMode::ConfirmDelete {
+        account_id: AccountId::parse("legacy.developer@example.com").unwrap(),
+    };
+    assert_eq!(status_bar_height(&app, 80, 24), 1);
+    app.mode = InputMode::Normal;
+
+    // Short banner -> 1 row.
+    app.set_banner_at(BannerSeverity::Info, "Short notice", Instant::now());
+    assert_eq!(status_bar_height(&app, 80, 24), 1);
+
+    // Long warning banner (>100 chars) wraps cleanly at 80x24 without clipping.
+    let warn_msg = "Switched to legacy.developer@example.com (warning: legacy non-unified agy credential; re-add via 'tokshift add')";
+    assert!(warn_msg.len() > 100);
+    app.set_banner_at(BannerSeverity::Warning, warn_msg, Instant::now());
+    assert_eq!(status_bar_height(&app, 80, 24), 2);
+    assert_eq!(status_bar_height(&app, 80, 6), 1);
+    assert_eq!(status_bar_height(&app, 40, 5), 1);
+    assert_eq!(status_bar_height(&app, 0, 24), 1);
+
+    let rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
+    let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        normalized.contains("legacy non-unified agy credential"),
+        "expected warning text at 80x24:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("tokshift add"),
+        "expected trailing actionable text 'tokshift add' at 80x24:\n{rendered}"
+    );
+
+    // Extra-long banner (>160 chars) wraps up to 3 rows and keeps trailing action visible.
+    let extra_long = "Switched to legacy.developer@example.com (warning: legacy non-unified agy credential stored in deprecated keyring entry; please migrate this account soon by running 'tokshift add')";
+    assert!(extra_long.len() > 160);
+    app.set_banner_at(BannerSeverity::Warning, extra_long, Instant::now());
+    assert_eq!(status_bar_height(&app, 80, 24), 3);
+    let rendered_long = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
+    let normalized_long = rendered_long
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        normalized_long.contains("legacy non-unified agy credential"),
+        "expected warning text in 3-row banner:\n{rendered_long}"
+    );
+    assert!(
+        rendered_long.contains("tokshift add"),
+        "expected trailing actionable text 'tokshift add' in 3-row banner:\n{rendered_long}"
+    );
+
+    // Tiny viewports render without panicking.
+    app.set_banner_at(BannerSeverity::Warning, warn_msg, Instant::now());
+    for (width, height) in [(80_u16, 6_u16), (40, 5), (20, 4), (10, 3), (0, 0)] {
+        let _ = render_buffer_snapshot(&mut app, width, height);
+    }
 }

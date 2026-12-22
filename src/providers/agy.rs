@@ -199,7 +199,8 @@ pub async fn run_native_agy_login(binary: &Path, mode: AgyNativeLoginMode) -> Re
 }
 
 /// v2.1 parity OAuth client credentials (XOR-masked with `0x5a`), overridable via
-/// `AGY_CLIENT_ID` and `AGY_CLIENT_SECRET`.
+/// `AGY_CLIENT_ID` / `TOKSHIFT_OAUTH_CLIENT_ID` and `AGY_CLIENT_SECRET` /
+/// `TOKSHIFT_OAUTH_CLIENT_SECRET`.
 const DEFAULT_CLIENT_ID_HEX: &str = "6b6a6d6b6a6a6c6a6c6a6f636b772e3732292933346832686b3639283f68696f2c2e35363530326e3d6e6a693f2a743b2a2a29743d35353d363f2f293f283935342e3f342e74393537";
 const DEFAULT_CLIENT_SECRET_HEX: &str =
     "1d1519090a0277116f621c0d086e626c163e16106b371618622902196e206c2b1e1b3c";
@@ -805,21 +806,44 @@ impl OAuthCredentials {
         }
     }
 
-    /// Reads `AGY_CLIENT_ID` and `AGY_CLIENT_SECRET` env overrides, falling back
-    /// to v2.1 parity credentials.
-    pub fn from_env_or_default() -> Self {
-        let env_id = std::env::var("AGY_CLIENT_ID").ok();
-        let env_secret = std::env::var("AGY_CLIENT_SECRET").ok();
-        if let (Some(id), Some(secret)) = (env_id, env_secret)
-            && !id.trim().is_empty()
-            && !secret.trim().is_empty()
-        {
+    /// Resolves OAuth client credentials via `lookup`, checking `AGY_CLIENT_ID`
+    /// then `TOKSHIFT_OAUTH_CLIENT_ID` for client ID, and `AGY_CLIENT_SECRET`
+    /// then `TOKSHIFT_OAUTH_CLIENT_SECRET` for client secret. Trims values and
+    /// ignores empty/whitespace-only entries, falling back to v2.1 parity
+    /// defaults if either credential is missing or blank.
+    pub fn from_lookup<F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let first_non_empty = |lookup: &mut F, keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|key| {
+                lookup(key)
+                    .map(|val| val.trim().to_owned())
+                    .filter(|val| !val.is_empty())
+            })
+        };
+
+        let id = first_non_empty(&mut lookup, &["AGY_CLIENT_ID", "TOKSHIFT_OAUTH_CLIENT_ID"]);
+        let secret = first_non_empty(
+            &mut lookup,
+            &["AGY_CLIENT_SECRET", "TOKSHIFT_OAUTH_CLIENT_SECRET"],
+        );
+
+        if let (Some(id), Some(secret)) = (id, secret) {
             return Self::new(id, secret);
         }
+
         Self::new(
             demask_hex(DEFAULT_CLIENT_ID_HEX),
             demask_hex(DEFAULT_CLIENT_SECRET_HEX),
         )
+    }
+
+    /// Reads `AGY_CLIENT_ID` / `TOKSHIFT_OAUTH_CLIENT_ID` and
+    /// `AGY_CLIENT_SECRET` / `TOKSHIFT_OAUTH_CLIENT_SECRET` env overrides,
+    /// falling back to v2.1 parity credentials.
+    pub fn from_env_or_default() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
     }
 }
 
@@ -2251,5 +2275,90 @@ mod tests {
             ..CredentialEnvelope::default()
         };
         assert!(!is_unified_credential(&manual));
+    }
+
+    #[test]
+    fn oauth_credentials_from_lookup_supports_aliases_precedence_and_trimming() {
+        let default_id = demask_hex(DEFAULT_CLIENT_ID_HEX);
+        let default_secret = demask_hex(DEFAULT_CLIENT_SECRET_HEX);
+
+        let from_map = |pairs: &[(&str, &str)]| {
+            OAuthCredentials::from_lookup(|key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+
+        // Primary AGY_* vars are used and trimmed.
+        let primary = from_map(&[
+            ("AGY_CLIENT_ID", "  agy-id  "),
+            ("AGY_CLIENT_SECRET", "\tagy-secret\n"),
+        ]);
+        assert_eq!(primary.client_id, "agy-id");
+        assert_eq!(primary.client_secret.expose_secret(), "agy-secret");
+
+        // TOKSHIFT_OAUTH_* aliases work when AGY_* vars are absent.
+        let alias = from_map(&[
+            ("TOKSHIFT_OAUTH_CLIENT_ID", " ts-id "),
+            ("TOKSHIFT_OAUTH_CLIENT_SECRET", " ts-secret "),
+        ]);
+        assert_eq!(alias.client_id, "ts-id");
+        assert_eq!(alias.client_secret.expose_secret(), "ts-secret");
+
+        // AGY_* takes precedence over TOKSHIFT_OAUTH_* when both are non-empty.
+        let precedence = from_map(&[
+            ("AGY_CLIENT_ID", "agy-id"),
+            ("TOKSHIFT_OAUTH_CLIENT_ID", "ts-id"),
+            ("AGY_CLIENT_SECRET", "agy-secret"),
+            ("TOKSHIFT_OAUTH_CLIENT_SECRET", "ts-secret"),
+        ]);
+        assert_eq!(precedence.client_id, "agy-id");
+        assert_eq!(precedence.client_secret.expose_secret(), "agy-secret");
+
+        // Blank/whitespace AGY_* falls through to TOKSHIFT_OAUTH_* and mixed pairs resolve.
+        let fallback_alias = from_map(&[
+            ("AGY_CLIENT_ID", "   "),
+            ("TOKSHIFT_OAUTH_CLIENT_ID", "ts-id"),
+            ("AGY_CLIENT_SECRET", "\t"),
+            ("TOKSHIFT_OAUTH_CLIENT_SECRET", "ts-secret"),
+        ]);
+        assert_eq!(fallback_alias.client_id, "ts-id");
+        assert_eq!(fallback_alias.client_secret.expose_secret(), "ts-secret");
+
+        let mixed = from_map(&[
+            ("AGY_CLIENT_ID", "agy-id"),
+            ("TOKSHIFT_OAUTH_CLIENT_SECRET", "ts-secret"),
+        ]);
+        assert_eq!(mixed.client_id, "agy-id");
+        assert_eq!(mixed.client_secret.expose_secret(), "ts-secret");
+
+        // Missing or blank ID or secret falls back to defaults.
+        for incomplete in [
+            &[][..],
+            &[("AGY_CLIENT_ID", "only-id")][..],
+            &[("TOKSHIFT_OAUTH_CLIENT_ID", "only-id")][..],
+            &[("AGY_CLIENT_SECRET", "only-secret")][..],
+            &[("TOKSHIFT_OAUTH_CLIENT_SECRET", "only-secret")][..],
+            &[
+                ("AGY_CLIENT_ID", "   "),
+                ("TOKSHIFT_OAUTH_CLIENT_ID", "\t"),
+                ("AGY_CLIENT_SECRET", "valid-secret"),
+            ][..],
+            &[
+                ("AGY_CLIENT_ID", "valid-id"),
+                ("AGY_CLIENT_SECRET", "  "),
+                ("TOKSHIFT_OAUTH_CLIENT_SECRET", ""),
+            ][..],
+        ] {
+            let creds = from_map(incomplete);
+            assert_eq!(creds.client_id, default_id, "cases={incomplete:?}");
+            assert_eq!(
+                creds.client_secret.expose_secret(),
+                default_secret,
+                "cases={incomplete:?}"
+            );
+        }
     }
 }

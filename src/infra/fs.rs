@@ -28,6 +28,7 @@ pub const SENSITIVE_ENV_VARS: &[&str] = &[
     "AGY_CLIENT_SECRET",
     "AGY_CLIENT_ID",
     "TOKSHIFT_OAUTH_CLIENT_ID",
+    "TOKSHIFT_OAUTH_CLIENT_SECRET",
 ];
 
 /// Writes `bytes` to `path` atomically:
@@ -642,11 +643,14 @@ mod tests {
 
     #[test]
     fn scrub_sensitive_env_removes_all_secrets_for_std_and_tokio() {
+        assert!(SENSITIVE_ENV_VARS.contains(&"TOKSHIFT_OAUTH_CLIENT_SECRET"));
+
         let mut std_cmd = std::process::Command::new("dummy");
         std_cmd.env("AGY_SWITCH_KEY_HEX", "secret1");
         std_cmd.env("AGY_CLIENT_SECRET", "secret2");
         std_cmd.env("AGY_CLIENT_ID", "secret3");
         std_cmd.env("TOKSHIFT_OAUTH_CLIENT_ID", "secret4");
+        std_cmd.env("TOKSHIFT_OAUTH_CLIENT_SECRET", "secret5");
         std_cmd.env("SAFE_VAR", "keep");
         scrub_sensitive_env(&mut std_cmd);
 
@@ -670,6 +674,7 @@ mod tests {
         tokio_cmd.env("AGY_CLIENT_SECRET", "secret2");
         tokio_cmd.env("AGY_CLIENT_ID", "secret3");
         tokio_cmd.env("TOKSHIFT_OAUTH_CLIENT_ID", "secret4");
+        tokio_cmd.env("TOKSHIFT_OAUTH_CLIENT_SECRET", "secret5");
         tokio_cmd.env("SAFE_VAR", "keep");
         scrub_sensitive_env_tokio(&mut tokio_cmd);
 
