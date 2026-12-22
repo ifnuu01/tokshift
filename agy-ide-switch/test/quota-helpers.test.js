@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { execFileSync } = require('child_process');
 
 const {
   formatUserDisplayName,
@@ -475,6 +476,60 @@ describe('Status Bar Quota Helpers (v3)', () => {
         existsSync: p => p === cmdShim
       });
       assert.equal(foundShim, cmdShim);
+    });
+
+    test('resolves Unix custom npm_config_prefix, NPM_CONFIG_PREFIX, and NVM_BIN before /usr/local', () => {
+      const usrLocalNative = '/usr/local/lib/node_modules/tokshift-linux-x64-gnu/bin/tokshift';
+
+      const lowerPrefixNative = '/opt/custom-npm/lib/node_modules/tokshift-linux-x64-gnu/bin/tokshift';
+      assert.equal(
+        getBinaryPath('/ext', {
+          platform: 'linux',
+          arch: 'x64',
+          env: { npm_config_prefix: '/opt/custom-npm' },
+          homedir: '/home/dev',
+          existsSync: p => p === lowerPrefixNative || p === usrLocalNative
+        }),
+        lowerPrefixNative
+      );
+
+      const upperPrefixNested = '/srv/npm/lib/node_modules/tokshift/node_modules/tokshift-linux-x64-gnu/bin/tokshift';
+      assert.equal(
+        getBinaryPath('/ext', {
+          platform: 'linux',
+          arch: 'x64',
+          env: { NPM_CONFIG_PREFIX: '/srv/npm' },
+          homedir: '/home/dev',
+          existsSync: p => p === upperPrefixNested || p === usrLocalNative
+        }),
+        upperPrefixNested
+      );
+
+      const nvmNative = '/home/dev/.nvm/versions/node/v22.0.0/lib/node_modules/tokshift-darwin-arm64/bin/tokshift';
+      const macUsrLocal = '/usr/local/lib/node_modules/tokshift-darwin-arm64/bin/tokshift';
+      assert.equal(
+        getBinaryPath('/ext', {
+          platform: 'darwin',
+          arch: 'arm64',
+          env: { NVM_BIN: '/home/dev/.nvm/versions/node/v22.0.0/bin' },
+          homedir: '/home/dev',
+          existsSync: p => p === nvmNative || p === macUsrLocal
+        }),
+        nvmNative
+      );
+    });
+
+    test('executes a live Windows .cmd shim safely via buildExecInvocation', { skip: process.platform !== 'win32' }, () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokshift cmd smoke '));
+      const shimPath = path.join(tmpDir, 'tokshift.cmd');
+      fs.writeFileSync(shimPath, '@echo off\r\necho {"status":"ok","arg1":"%~1","arg2":"%~2"}\r\n', 'utf8');
+      try {
+        const inv = buildExecInvocation(shimPath, ['status', '--json'], { platform: 'win32' });
+        const stdout = execFileSync(inv.file, inv.args, { encoding: 'utf8', ...inv.options });
+        assert.deepEqual(JSON.parse(stdout.trim()), { status: 'ok', arg1: 'status', arg2: '--json' });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
 
     test('buildExecInvocation runs native directly, .js via node, and .cmd safely without shell injection', () => {

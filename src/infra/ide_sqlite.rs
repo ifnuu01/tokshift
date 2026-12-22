@@ -319,6 +319,28 @@ pub fn parse_ide_secret_payload(plaintext: &[u8]) -> Result<CredentialEnvelope, 
     })
 }
 
+fn merge_ide_token(
+    target: &mut Option<SecretString>,
+    incoming: Option<SecretString>,
+    allow_overwrite: bool,
+) -> bool {
+    if !(allow_overwrite || target.is_none()) {
+        return false;
+    }
+    let Some(new_tok) = incoming.filter(|s| !s.expose_secret().trim().is_empty()) else {
+        return false;
+    };
+    let differs = target
+        .as_ref()
+        .is_none_or(|old| old.expose_secret() != new_tok.expose_secret());
+    if differs {
+        *target = Some(new_tok);
+        true
+    } else {
+        false
+    }
+}
+
 /// Non-destructive merge rule for IDE sync (v2.1 parity):
 /// - Never removes existing accounts.
 /// - Never overwrites `AccountSource::Cli`, `AccountSource::Oauth`, or `AccountSource::Manual`.
@@ -350,22 +372,11 @@ pub fn merge_ide_account(
         };
 
         let mut changed = false;
-        let mut rotated_refresh_token = false;
-        if let Some(new_rt) = incoming
-            .refresh_token
-            .filter(|s| !s.expose_secret().trim().is_empty())
-        {
-            let differs = existing
-                .envelope
-                .refresh_token
-                .as_ref()
-                .is_none_or(|old| old.expose_secret() != new_rt.expose_secret());
-            if differs {
-                existing.envelope.refresh_token = Some(new_rt);
-                rotated_refresh_token = true;
-                changed = true;
-            }
-        }
+        changed |= merge_ide_token(
+            &mut existing.envelope.refresh_token,
+            incoming.refresh_token,
+            incoming_is_fresher_or_equal,
+        );
         if let Some(new_exp) = incoming.expiry
             && existing
                 .envelope
@@ -375,40 +386,16 @@ pub fn merge_ide_account(
             existing.envelope.expiry = Some(new_exp);
             changed = true;
         }
-        if (incoming_is_fresher_or_equal
-            || rotated_refresh_token
-            || existing.envelope.access_token.is_none())
-            && let Some(new_at) = incoming
-                .access_token
-                .filter(|s| !s.expose_secret().trim().is_empty())
-        {
-            let differs = existing
-                .envelope
-                .access_token
-                .as_ref()
-                .is_none_or(|old| old.expose_secret() != new_at.expose_secret());
-            if differs {
-                existing.envelope.access_token = Some(new_at);
-                changed = true;
-            }
-        }
-        if (incoming_is_fresher_or_equal
-            || rotated_refresh_token
-            || existing.envelope.id_token.is_none())
-            && let Some(new_id) = incoming
-                .id_token
-                .filter(|s| !s.expose_secret().trim().is_empty())
-        {
-            let differs = existing
-                .envelope
-                .id_token
-                .as_ref()
-                .is_none_or(|old| old.expose_secret() != new_id.expose_secret());
-            if differs {
-                existing.envelope.id_token = Some(new_id);
-                changed = true;
-            }
-        }
+        changed |= merge_ide_token(
+            &mut existing.envelope.access_token,
+            incoming.access_token,
+            incoming_is_fresher_or_equal,
+        );
+        changed |= merge_ide_token(
+            &mut existing.envelope.id_token,
+            incoming.id_token,
+            incoming_is_fresher_or_equal,
+        );
         if changed {
             existing.last_updated = now;
             return MergeOutcome::Updated;
@@ -601,10 +588,10 @@ mod tests {
         assert_eq!(rec.envelope.expiry, Some(fresh_expiry));
         assert_eq!(rec.last_updated, now - Duration::minutes(10));
 
-        // Undated incoming access/id token without refresh rotation must not overwrite dated tokens.
+        // Undated incoming tokens (including refresh_token) must not overwrite dated tokens.
         let undated = CredentialEnvelope {
             access_token: Some(SecretString::from("undated-at")),
-            refresh_token: Some(SecretString::from("fresh-rt")),
+            refresh_token: Some(SecretString::from("undated-rt")),
             id_token: Some(SecretString::from("undated-id")),
             expiry: None,
             extra: serde_json::Map::new(),
@@ -614,6 +601,13 @@ mod tests {
             MergeOutcome::PreservedExisting
         );
         let rec = vault.find(ProviderKind::Agy, &id).expect("record present");
+        assert_eq!(
+            rec.envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-rt")
+        );
         assert_eq!(
             rec.envelope
                 .access_token

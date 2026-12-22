@@ -379,18 +379,11 @@ fn lossless_credential_envelope_preserves_existing_auth_method_and_extra() {
     assert_eq!(fresh.extra.get("auth_method"), Some(&json!("consumer")));
 }
 
-#[test]
-fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("state.vscdb");
-
-    // Encrypt a fake IDE secret blob with Chromium v10 AES-256-GCM format.
-    let key = [7_u8; 32];
+fn create_test_ide_db(db_path: &std::path::Path, key: &[u8; 32], payload_json: &[u8]) {
     let nonce_bytes = [3_u8; 12];
-    let cipher = Aes256Gcm::new(&key.into());
-    let payload_json = br#"{"access_token":"ide-access","refresh_token":"ide-refresh","expiry_timestamp":1766230000000}"#;
+    let cipher = Aes256Gcm::new(key.into());
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), payload_json.as_slice())
+        .encrypt(Nonce::from_slice(&nonce_bytes), payload_json)
         .expect("encrypt");
     let mut blob = b"v10".to_vec();
     blob.extend_from_slice(&nonce_bytes);
@@ -400,7 +393,7 @@ fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
         r#"secret://{"extensionId":"google.antigravity","key":"ag.account.Ide.User@Example.COM"}"#;
     let val_str = json!({ "data": blob }).to_string();
 
-    let conn = Connection::open(&db_path).expect("create db");
+    let conn = Connection::open(db_path).expect("create db");
     conn.execute(
         "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
         [],
@@ -411,7 +404,15 @@ fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
         [key_str, &val_str],
     )
     .expect("insert row");
-    drop(conn);
+}
+
+#[test]
+fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("state.vscdb");
+    let key = [7_u8; 32];
+    let payload_json = br#"{"access_token":"ide-access","refresh_token":"ide-refresh","expiry_timestamp":1766230000000}"#;
+    create_test_ide_db(&db_path, &key, payload_json);
 
     // Read-only SQLite read.
     let rows = read_encrypted_ide_items_sync(&db_path).expect("read rows");
@@ -473,9 +474,15 @@ fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
         Some("cli-refresh")
     );
 
-    // Updating an existing IDE account refreshes tokens.
+    // Updating an existing IDE account with a fresher expiry refreshes tokens.
+    let fresher_expiry = vault
+        .find(ProviderKind::Agy, &rows[0].email)
+        .and_then(|r| r.envelope.expiry)
+        .expect("existing IDE expiry")
+        + chrono::Duration::hours(1);
     let ide_update = CredentialEnvelope {
         refresh_token: Some(SecretString::from("ide-refresh-v2")),
+        expiry: Some(fresher_expiry),
         ..CredentialEnvelope::default()
     };
     assert_eq!(
@@ -488,13 +495,117 @@ fn ide_sqlite_reads_readonly_and_merges_non_destructively() {
         ),
         MergeOutcome::Updated
     );
+    let rec = vault
+        .find(ProviderKind::Agy, &rows[0].email)
+        .expect("IDE record");
     assert_eq!(
-        vault
-            .find(ProviderKind::Agy, &rows[0].email)
-            .and_then(|r| r.envelope.refresh_token.as_ref())
-            .map(ExposeSecret::expose_secret),
+        secret_opt(rec.envelope.refresh_token.as_ref()),
         Some("ide-refresh-v2")
     );
+    assert_eq!(rec.envelope.expiry, Some(fresher_expiry));
+}
+
+fn secret_opt(s: Option<&SecretString>) -> Option<&str> {
+    s.map(ExposeSecret::expose_secret)
+}
+
+#[test]
+fn ide_sqlite_undated_incoming_does_not_overwrite_dated_refresh_token() {
+    let now = Utc::now();
+    let dated_expiry = now + chrono::Duration::hours(2);
+    let prior_updated = now - chrono::Duration::minutes(15);
+    let id = AccountId::parse("ide.undated@example.com").expect("valid id");
+    let env_of = |at: &str, rt: &str, id_tok: Option<&str>, expiry| CredentialEnvelope {
+        access_token: Some(SecretString::from(at.to_owned())),
+        refresh_token: Some(SecretString::from(rt.to_owned())),
+        id_token: id_tok.map(|s| SecretString::from(s.to_owned())),
+        expiry,
+        extra: serde_json::Map::new(),
+    };
+
+    let mut vault = VaultData::default();
+    vault.upsert(AccountRecord {
+        id: id.clone(),
+        provider: ProviderKind::Agy,
+        display_name: None,
+        source: AccountSource::Ide,
+        envelope: env_of("dated-at", "dated-rt", Some("dated-id"), Some(dated_expiry)),
+        last_updated: prior_updated,
+    });
+
+    // 1. Undated incoming must NOT overwrite a dated vaulted IDE record's tokens.
+    let undated = env_of("undated-at", "undated-rt", Some("undated-id"), None);
+    assert_eq!(
+        merge_ide_account(&mut vault, ProviderKind::Agy, id.clone(), undated, now),
+        MergeOutcome::PreservedExisting
+    );
+    let preserved = vault.find(ProviderKind::Agy, &id).expect("record exists");
+    assert_eq!(
+        secret_opt(preserved.envelope.refresh_token.as_ref()),
+        Some("dated-rt")
+    );
+    assert_eq!(
+        secret_opt(preserved.envelope.access_token.as_ref()),
+        Some("dated-at")
+    );
+    assert_eq!(
+        secret_opt(preserved.envelope.id_token.as_ref()),
+        Some("dated-id")
+    );
+    assert_eq!(preserved.last_updated, prior_updated);
+
+    // 2. Missing refresh_token on a dated record IS backfilled without clobbering dated access_token.
+    if let Some(rec) = vault.find_mut(ProviderKind::Agy, &id) {
+        rec.envelope.refresh_token = None;
+    }
+    let backfill = env_of("undated-at-2", "backfilled-rt", None, None);
+    assert_eq!(
+        merge_ide_account(&mut vault, ProviderKind::Agy, id.clone(), backfill, now),
+        MergeOutcome::Updated
+    );
+    let backfilled = vault.find(ProviderKind::Agy, &id).expect("record exists");
+    assert_eq!(
+        secret_opt(backfilled.envelope.refresh_token.as_ref()),
+        Some("backfilled-rt")
+    );
+    assert_eq!(
+        secret_opt(backfilled.envelope.access_token.as_ref()),
+        Some("dated-at")
+    );
+
+    // 3. Undated vaulted record IS updated by an undated incoming record.
+    let undated_id = AccountId::parse("ide.both-undated@example.com").expect("valid id");
+    vault.upsert(AccountRecord {
+        id: undated_id.clone(),
+        provider: ProviderKind::Agy,
+        display_name: None,
+        source: AccountSource::Ide,
+        envelope: env_of("old-at", "old-rt", None, None),
+        last_updated: prior_updated,
+    });
+    let update = env_of("new-at", "new-rt", None, None);
+    assert_eq!(
+        merge_ide_account(
+            &mut vault,
+            ProviderKind::Agy,
+            undated_id.clone(),
+            update,
+            now
+        ),
+        MergeOutcome::Updated
+    );
+    let merged_rec = vault
+        .find(ProviderKind::Agy, &undated_id)
+        .expect("record exists");
+    assert_eq!(
+        secret_opt(merged_rec.envelope.refresh_token.as_ref()),
+        Some("new-rt")
+    );
+    assert_eq!(
+        secret_opt(merged_rec.envelope.access_token.as_ref()),
+        Some("new-at")
+    );
+    assert_eq!(merged_rec.last_updated, now);
 }
 
 #[test]
