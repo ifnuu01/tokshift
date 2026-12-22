@@ -883,3 +883,105 @@ async fn oauth_callback_handles_idle_preconnect_sockets_concurrently() {
     );
     drop(idle_sockets);
 }
+
+#[test]
+fn is_unified_credential_classifies_unified_compat_and_legacy() {
+    use tokshift::providers::agy::is_unified_credential;
+
+    let mut explicit = CredentialEnvelope::default();
+    explicit.extra.insert("unified".to_owned(), json!(true));
+    assert!(is_unified_credential(&explicit));
+
+    let mut compat = CredentialEnvelope::default();
+    compat
+        .extra
+        .insert("id_token_email".to_owned(), json!("unified@example.com"));
+    assert!(is_unified_credential(&compat));
+
+    let legacy = CredentialEnvelope {
+        id_token: Some(SecretString::from("h.p.s")),
+        ..CredentialEnvelope::default()
+    };
+    assert!(!is_unified_credential(&legacy));
+
+    let manual = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("1//manual")),
+        ..CredentialEnvelope::default()
+    };
+    assert!(!is_unified_credential(&manual));
+}
+
+#[cfg(windows)]
+fn write_mock_login_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(format!("{name}.cmd"));
+    std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).expect("write cmd script");
+    path
+}
+
+#[cfg(unix)]
+fn write_mock_login_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write sh script");
+    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod");
+    path
+}
+
+#[tokio::test]
+async fn run_native_agy_login_background_silent_handles_success_and_sanitizes_stderr() {
+    use tokshift::core::AppError;
+    use tokshift::providers::agy::{AgyNativeLoginMode, run_native_agy_login};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    #[cfg(windows)]
+    let ok_script = write_mock_login_script(
+        dir.path(),
+        "agy-ok",
+        "if \"%1\"==\"login\" exit /b 0\r\nexit /b 2",
+    );
+    #[cfg(unix)]
+    let ok_script = write_mock_login_script(
+        dir.path(),
+        "agy-ok",
+        "if [ \"$1\" = \"login\" ]; then exit 0; fi\nexit 2",
+    );
+    run_native_agy_login(&ok_script, AgyNativeLoginMode::BackgroundSilent)
+        .await
+        .expect("mock login exit 0 should succeed");
+
+    #[cfg(windows)]
+    let fail_script = write_mock_login_script(
+        dir.path(),
+        "agy-fail",
+        "echo Authorization: Bearer ya29.super_secret_token_999 1>&2\r\nexit /b 1",
+    );
+    #[cfg(unix)]
+    let fail_script = write_mock_login_script(
+        dir.path(),
+        "agy-fail",
+        "echo 'Authorization: Bearer ya29.super_secret_token_999' >&2\nexit 1",
+    );
+    let err = run_native_agy_login(&fail_script, AgyNativeLoginMode::BackgroundSilent)
+        .await
+        .expect_err("mock login exit 1 should fail");
+    match err {
+        AppError::Transient(msg) => {
+            assert!(msg.contains("native agy login exited"), "got: {msg}");
+            assert!(
+                !msg.contains("ya29.super_secret_token_999"),
+                "stderr secret leaked: {msg}"
+            );
+        }
+        other => panic!("expected AppError::Transient, got {other:?}"),
+    }
+
+    let missing = dir.path().join("does-not-exist-agy");
+    let err = run_native_agy_login(&missing, AgyNativeLoginMode::BackgroundSilent)
+        .await
+        .expect_err("missing binary must fail");
+    assert!(matches!(err, AppError::Transient(_)));
+}

@@ -1,6 +1,8 @@
 //! Antigravity (`agy`) provider implementation: OS keyring store, Google OAuth 2.0
 //! PKCE S256 client, HTML-escaped local callback server, and JWT `id_token` decoder.
 
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,15 +17,18 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
 use tokio::task::JoinSet;
 use url::Url;
 
 use super::{AccountProvider, IdeSyncSupport, OAuthSupport, ProviderCapabilities, QuotaSupport};
 use crate::core::model::secret_serde;
+use crate::core::quota::sanitize_stderr;
 use crate::core::{
     AccountId, ActiveCredential, AppError, CredentialEnvelope, CredentialStore, ProviderKind,
     RefreshError, TokenRefresher,
 };
+use crate::infra::fs::scrub_sensitive_env_tokio;
 use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
 
 pub const AGY_KEYRING_SERVICE: &str = "gemini:antigravity";
@@ -43,6 +48,9 @@ pub const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CALLBACK_CONNS: usize = 16;
 const DEFAULT_EXPIRES_IN_SECS: i64 = 3_600;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_NATIVE_LOGIN_OUTPUT_BYTES: usize = 64 * 1024;
 
 const KEY_TOKEN: &str = "token";
 const KEY_TOKEN_EXTRA: &str = "token_extra";
@@ -65,6 +73,129 @@ pub enum BrowserOpenMode {
     /// returning [`AppError::Transient`] if the launcher fails.
     OpenSilent,
     PrintOnly,
+}
+
+/// Controls stdio and browser behavior when running native `agy login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyNativeLoginMode {
+    /// Inherit terminal stdio and let `agy login` open the default browser.
+    Interactive,
+    /// Inherit terminal stdio and pass `--no-browser` so `agy login` prints the login URL.
+    NoBrowser,
+    /// Detached/piped stdio (plus `CREATE_NO_WINDOW` on Windows) so ratatui TUI is never corrupted.
+    BackgroundSilent,
+}
+
+fn native_agy_login_args(mode: AgyNativeLoginMode) -> &'static [&'static str] {
+    match mode {
+        AgyNativeLoginMode::Interactive | AgyNativeLoginMode::BackgroundSilent => &["login"],
+        AgyNativeLoginMode::NoBrowser => &["login", "--no-browser"],
+    }
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut scratch = [0_u8; 4096];
+
+    loop {
+        let n = reader.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            buf.extend_from_slice(&scratch[..take]);
+        }
+    }
+
+    Ok(buf)
+}
+
+/// Runs the native `agy login` subprocess so `agy` issues a unified credential.
+pub async fn run_native_agy_login(binary: &Path, mode: AgyNativeLoginMode) -> Result<(), AppError> {
+    let mut cmd = Command::new(binary);
+    cmd.args(native_agy_login_args(mode)).kill_on_drop(true);
+    scrub_sensitive_env_tokio(&mut cmd);
+
+    match mode {
+        AgyNativeLoginMode::Interactive | AgyNativeLoginMode::NoBrowser => {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            let mut child = cmd.spawn().map_err(|err| {
+                AppError::Transient(format!(
+                    "failed to launch native agy login ({}): {err}",
+                    binary.display()
+                ))
+            })?;
+            let status = child.wait().await.map_err(|err| {
+                AppError::Transient(format!("failed waiting for native agy login: {err}"))
+            })?;
+            if !status.success() {
+                return Err(AppError::Transient(format!(
+                    "native agy login exited with {status}; verify sign-in completed or retry `tokshift add`"
+                )));
+            }
+            Ok(())
+        }
+        AgyNativeLoginMode::BackgroundSilent => {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            let mut child = cmd.spawn().map_err(|err| {
+                AppError::Transient(format!(
+                    "failed to launch native agy login ({}): {err}",
+                    binary.display()
+                ))
+            })?;
+            let stdout_pipe = child.stdout.take().ok_or_else(|| {
+                AppError::Transient("failed to capture native agy login stdout".to_owned())
+            })?;
+            let stderr_pipe = child.stderr.take().ok_or_else(|| {
+                AppError::Transient("failed to capture native agy login stderr".to_owned())
+            })?;
+
+            let (stdout_res, stderr_res, status_res) = tokio::join!(
+                read_bounded_pipe(stdout_pipe, MAX_NATIVE_LOGIN_OUTPUT_BYTES),
+                read_bounded_pipe(stderr_pipe, MAX_NATIVE_LOGIN_OUTPUT_BYTES),
+                child.wait()
+            );
+            let stdout = stdout_res.map_err(|err| {
+                AppError::Transient(format!("failed reading native agy login stdout: {err}"))
+            })?;
+            let stderr = stderr_res.map_err(|err| {
+                AppError::Transient(format!("failed reading native agy login stderr: {err}"))
+            })?;
+            let status = status_res.map_err(|err| {
+                AppError::Transient(format!("failed waiting for native agy login: {err}"))
+            })?;
+
+            if !status.success() {
+                let cleaned_stderr = sanitize_stderr(&stderr);
+                let detail = if cleaned_stderr.is_empty() {
+                    sanitize_stderr(&stdout)
+                } else {
+                    cleaned_stderr
+                };
+                if detail.is_empty() {
+                    return Err(AppError::Transient(format!(
+                        "native agy login exited with {status}; try running `tokshift add` from a shell"
+                    )));
+                }
+                return Err(AppError::Transient(format!(
+                    "native agy login exited with {status}: {detail}"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// v2.1 parity OAuth client credentials (XOR-masked with `0x5a`), overridable via
@@ -414,6 +545,11 @@ pub fn is_unified_envelope(envelope: &CredentialEnvelope) -> bool {
             .get(KEY_ID_TOKEN_EMAIL)
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Returns `true` when `envelope` belongs to `agy`'s unified OAuth client.
+pub fn is_unified_credential(envelope: &CredentialEnvelope) -> bool {
+    is_unified_envelope(envelope)
 }
 
 fn build_agy_token_map(envelope: &CredentialEnvelope) -> Map<String, Value> {
@@ -2074,5 +2210,46 @@ mod tests {
         .expect_err("open-silent must fail on opener error");
         assert!(matches!(err, AppError::Transient(_)));
         assert!(err.to_string().contains("no browser"));
+    }
+
+    #[test]
+    fn native_agy_login_args_match_mode() {
+        assert_eq!(
+            native_agy_login_args(AgyNativeLoginMode::Interactive),
+            &["login"]
+        );
+        assert_eq!(
+            native_agy_login_args(AgyNativeLoginMode::NoBrowser),
+            &["login", "--no-browser"]
+        );
+        assert_eq!(
+            native_agy_login_args(AgyNativeLoginMode::BackgroundSilent),
+            &["login"]
+        );
+    }
+
+    #[test]
+    fn is_unified_credential_matches_unified_and_legacy() {
+        let mut explicit = CredentialEnvelope::default();
+        explicit.extra.insert(KEY_UNIFIED.to_owned(), json!(true));
+        assert!(is_unified_credential(&explicit));
+
+        let mut compat = CredentialEnvelope::default();
+        compat
+            .extra
+            .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("unified@example.com"));
+        assert!(is_unified_credential(&compat));
+
+        let legacy = CredentialEnvelope {
+            id_token: Some(SecretString::from("h.p.s")),
+            ..CredentialEnvelope::default()
+        };
+        assert!(!is_unified_credential(&legacy));
+
+        let manual = CredentialEnvelope {
+            refresh_token: Some(SecretString::from("1//manual")),
+            ..CredentialEnvelope::default()
+        };
+        assert!(!is_unified_credential(&manual));
     }
 }
