@@ -4,6 +4,7 @@
 //! 3. Lossless Write
 //! 4. Switch Event Emission (`active_switch.json`)
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -105,6 +106,34 @@ pub struct SwitchEvent {
     /// Trigger origin (`"cli"` or `"ide"`).
     pub source: SwitchSource,
     pub provider: ProviderKind,
+}
+
+/// Resolves the provider-scoped switch event path derived from `base`.
+///
+/// Returns `base` unchanged for [`ProviderKind::Agy`] (`active_switch.json`) so
+/// `agy-ide-switch` continues watching its canonical event file. For non-Agy
+/// providers, returns a sibling `<stem>_<provider>.<ext>` (or `<name>_<provider>`
+/// when `base` has no extension) so Claude/Codex switches never overwrite Agy's
+/// switch event.
+pub fn provider_switch_event_path(base: &Path, provider: ProviderKind) -> PathBuf {
+    match provider {
+        ProviderKind::Agy => return base.to_path_buf(),
+        ProviderKind::Claude | ProviderKind::Codex => {}
+    }
+
+    let Some(stem) = base.file_stem() else {
+        return base.to_path_buf();
+    };
+
+    let mut file_name = OsString::with_capacity(stem.len() + 16);
+    file_name.push(stem);
+    file_name.push("_");
+    file_name.push(provider.as_str());
+    if let Some(ext) = base.extension().filter(|ext| !ext.is_empty()) {
+        file_name.push(".");
+        file_name.push(ext);
+    }
+    base.with_file_name(file_name)
 }
 
 /// Summary returned after a successful account switch.
@@ -236,7 +265,8 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
             provider,
         };
         let encoded = serde_json::to_vec_pretty(&event)?;
-        infra_fs::write_atomic(&self.switch_event_path, &encoded)?;
+        let event_path = provider_switch_event_path(&self.switch_event_path, provider);
+        infra_fs::write_atomic(&event_path, &encoded)?;
 
         Ok(SwitchOutcome {
             account_id: target.id,

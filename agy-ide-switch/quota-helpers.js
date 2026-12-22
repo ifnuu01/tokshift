@@ -634,6 +634,18 @@ function getBinaryPath(baseDir, options = {}) {
     const appData = (env.APPDATA && env.APPDATA.trim()) || pathMod.join(home, 'AppData', 'Roaming');
     npmNodeModulesDirs.push(pathMod.join(appData, 'npm', 'node_modules'));
   } else {
+    const npmPrefix = env.npm_config_prefix && env.npm_config_prefix.trim();
+    if (npmPrefix) {
+      npmNodeModulesDirs.push(pathMod.join(npmPrefix, 'lib', 'node_modules'));
+    }
+    const upperNpmPrefix = env.NPM_CONFIG_PREFIX && env.NPM_CONFIG_PREFIX.trim();
+    if (upperNpmPrefix && upperNpmPrefix !== npmPrefix) {
+      npmNodeModulesDirs.push(pathMod.join(upperNpmPrefix, 'lib', 'node_modules'));
+    }
+    const nvmBin = env.NVM_BIN && env.NVM_BIN.trim();
+    if (nvmBin) {
+      npmNodeModulesDirs.push(pathMod.join(nvmBin, '..', 'lib', 'node_modules'));
+    }
     npmNodeModulesDirs.push(
       '/usr/local/lib/node_modules',
       '/opt/homebrew/lib/node_modules',

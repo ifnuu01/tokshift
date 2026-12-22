@@ -8,7 +8,7 @@ use std::thread;
 use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
-use tokshift::core::session::SwitchSource;
+use tokshift::core::session::{SwitchSource, provider_switch_event_path};
 use tokshift::core::{
     AccountId, AccountRecord, AccountSource, ActiveCredential, AppError, CredentialEnvelope,
     CredentialStore, ProviderKind, RefreshError, SessionManager, SwitchEvent, SwitchOptions,
@@ -1759,4 +1759,129 @@ fn ide_sync_mutate_if_does_not_regress_older_incoming_expiry() {
         Some("rt_fresh")
     );
     assert_eq!(saved.envelope.expiry, Some(fresh_expiry));
+}
+
+#[test]
+fn provider_switch_event_path_scopes_non_agy_and_handles_extensionless() {
+    use std::path::Path;
+
+    assert_eq!(
+        provider_switch_event_path(Path::new("/tmp/active_switch.json"), ProviderKind::Agy),
+        Path::new("/tmp/active_switch.json")
+    );
+    assert_eq!(
+        provider_switch_event_path(Path::new("/tmp/active_switch.json"), ProviderKind::Claude),
+        Path::new("/tmp/active_switch_claude.json")
+    );
+    assert_eq!(
+        provider_switch_event_path(Path::new("/tmp/active_switch.json"), ProviderKind::Codex),
+        Path::new("/tmp/active_switch_codex.json")
+    );
+    assert_eq!(
+        provider_switch_event_path(Path::new("/tmp/active_switch"), ProviderKind::Agy),
+        Path::new("/tmp/active_switch")
+    );
+    assert_eq!(
+        provider_switch_event_path(Path::new("/tmp/active_switch"), ProviderKind::Claude),
+        Path::new("/tmp/active_switch_claude")
+    );
+    assert_eq!(
+        provider_switch_event_path(Path::new("/tmp/active_switch"), ProviderKind::Codex),
+        Path::new("/tmp/active_switch_codex")
+    );
+}
+
+#[test]
+fn claude_switch_writes_provider_scoped_event_without_overwriting_agy_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let agy_id = AccountId::parse("agy@example.com").unwrap();
+    let claude_id = AccountId::parse("claude@example.com").unwrap();
+    let codex_id = AccountId::parse("codex@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            agy_id.as_str(),
+            ProviderKind::Agy,
+            AccountSource::Cli,
+            make_envelope("at_agy", "rt_agy", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            claude_id.as_str(),
+            ProviderKind::Claude,
+            AccountSource::Oauth,
+            make_envelope("at_claude", "rt_claude", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            codex_id.as_str(),
+            ProviderKind::Codex,
+            AccountSource::Oauth,
+            make_envelope("at_codex", "rt_codex", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    let refresher = MockRefresher::new();
+    let base_event_path = dir.path().join("active_switch.json");
+    let mgr = SessionManager::new(&vault, &store, &refresher, base_event_path.clone());
+
+    mgr.switch_to(ProviderKind::Agy, &agy_id, now, SwitchOptions::default())
+        .expect("agy switch succeeds");
+    let agy_raw = fs::read(&base_event_path).expect("read agy active_switch.json");
+    let agy_event: SwitchEvent = serde_json::from_slice(&agy_raw).expect("parse agy event");
+    assert_eq!(agy_event.email, agy_id);
+    assert_eq!(agy_event.provider, ProviderKind::Agy);
+
+    let claude_time = now + Duration::seconds(5);
+    mgr.switch_to(
+        ProviderKind::Claude,
+        &claude_id,
+        claude_time,
+        SwitchOptions::default(),
+    )
+    .expect("claude switch succeeds");
+
+    // Agy's active_switch.json must remain byte-for-byte untouched.
+    assert_eq!(
+        fs::read(&base_event_path).expect("re-read agy active_switch.json"),
+        agy_raw
+    );
+    let claude_event_path = dir.path().join("active_switch_claude.json");
+    let claude_event: SwitchEvent =
+        serde_json::from_slice(&fs::read(&claude_event_path).expect("read claude event"))
+            .expect("parse claude event");
+    assert_eq!(claude_event.email, claude_id);
+    assert_eq!(claude_event.provider, ProviderKind::Claude);
+    assert_eq!(claude_event.timestamp, claude_time.timestamp());
+
+    let codex_time = now + Duration::seconds(10);
+    mgr.switch_to(
+        ProviderKind::Codex,
+        &codex_id,
+        codex_time,
+        SwitchOptions::default(),
+    )
+    .expect("codex switch succeeds");
+    assert_eq!(
+        fs::read(&base_event_path).expect("re-read agy active_switch.json after codex"),
+        agy_raw
+    );
+    let codex_event_path = dir.path().join("active_switch_codex.json");
+    let codex_event: SwitchEvent =
+        serde_json::from_slice(&fs::read(&codex_event_path).expect("read codex event"))
+            .expect("parse codex event");
+    assert_eq!(codex_event.email, codex_id);
+    assert_eq!(codex_event.provider, ProviderKind::Codex);
+    assert_eq!(codex_event.timestamp, codex_time.timestamp());
 }
