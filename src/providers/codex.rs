@@ -26,7 +26,7 @@ use crate::core::{
     QuotaGroup, QuotaReport, QuotaWindow,
 };
 use crate::infra::fs as infra_fs;
-use crate::infra::http::HttpClient;
+use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
 
 pub const CODEX_DIR_NAME: &str = ".codex";
 pub const CODEX_AUTH_FILE_NAME: &str = "auth.json";
@@ -179,12 +179,28 @@ pub fn auth_mode_of(envelope: &CredentialEnvelope) -> CodexAuthMode {
         .extra
         .get(KEY_AUTH_MODE)
         .and_then(Value::as_str)
-        .is_some_and(|mode| mode.eq_ignore_ascii_case(AUTH_MODE_API_KEY));
+        .is_some_and(is_api_key_mode_str);
     if is_api_key_mode {
         CodexAuthMode::ApiKey
     } else {
         CodexAuthMode::ChatGptOAuth
     }
+}
+
+fn is_api_key_mode_str(mode: &str) -> bool {
+    let trimmed = mode.trim();
+    trimmed.eq_ignore_ascii_case(AUTH_MODE_API_KEY) || trimmed.eq_ignore_ascii_case("apikey")
+}
+
+fn has_any_oauth_token(tokens_map: &Map<String, Value>) -> bool {
+    [KEY_ACCESS_TOKEN, KEY_REFRESH_TOKEN, KEY_ID_TOKEN]
+        .iter()
+        .any(|key| {
+            tokens_map
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
 }
 
 /// Derives a deterministic, non-secret [`AccountId`] for a Codex API key
@@ -384,6 +400,27 @@ impl CodexCredentialStore {
         }
     }
 
+    fn has_keyring_entry(&self) -> Result<bool, AppError> {
+        let entry = self.keyring_entry()?;
+        match entry.get_secret() {
+            Ok(_) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(err) => Err(AppError::Keyring(format!(
+                "failed to inspect codex keyring entry: {err}"
+            ))),
+        }
+    }
+
+    fn delete_from_keyring(&self) -> Result<(), AppError> {
+        let entry = self.keyring_entry()?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(AppError::Keyring(format!(
+                "failed to delete stale codex keyring entry: {err}"
+            ))),
+        }
+    }
+
     fn write_to_keyring(&self, encoded: &str) -> Result<(), AppError> {
         let entry = self.keyring_entry()?;
         entry.set_password(encoded).map_err(|err| {
@@ -391,6 +428,54 @@ impl CodexCredentialStore {
                 "failed to write codex credential to keyring: {err}"
             ))
         })
+    }
+}
+
+fn write_auto_with_ops<W, E, D, F>(
+    write_keyring: W,
+    keyring_exists: E,
+    delete_keyring: D,
+    write_file: F,
+) -> Result<(), AppError>
+where
+    W: FnOnce() -> Result<(), AppError>,
+    E: FnOnce() -> Result<bool, AppError>,
+    D: FnOnce() -> Result<(), AppError>,
+    F: FnOnce() -> Result<(), AppError>,
+{
+    let write_err = match write_keyring() {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    match keyring_exists() {
+        Ok(true) => {
+            if let Err(del_err) = delete_keyring() {
+                return Err(AppError::Keyring(format!(
+                    "codex keyring write failed ({write_err}) and failed to delete stale keyring entry before auth.json fallback: {del_err}"
+                )));
+            }
+            tracing::warn!(
+                error = %write_err,
+                "codex keyring write failed in auto mode; deleted stale keyring entry before falling back to auth.json"
+            );
+            write_file()
+        }
+        Ok(false) => {
+            tracing::warn!(
+                error = %write_err,
+                "codex keyring write failed in auto mode; falling back to auth.json"
+            );
+            write_file()
+        }
+        Err(probe_err) => {
+            tracing::warn!(
+                error = %write_err,
+                probe_error = %probe_err,
+                "codex keyring unavailable in auto mode; falling back to auth.json"
+            );
+            write_file()
+        }
     }
 }
 
@@ -443,20 +528,27 @@ impl CredentialStore for CodexCredentialStore {
     ) -> Result<(), AppError> {
         ensure_codex_provider(provider)?;
 
-        let encoded = serialize_codex_auth_json(envelope)?;
         match self.resolve_store_mode()? {
-            CodexStoreMode::File => self.write_to_file(encoded.as_bytes()),
-            CodexStoreMode::Keyring => self.write_to_keyring(&encoded),
-            CodexStoreMode::Auto => match self.write_to_keyring(&encoded) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "codex keyring write failed in auto mode; falling back to auth.json"
-                    );
-                    self.write_to_file(encoded.as_bytes())
-                }
-            },
+            CodexStoreMode::File => {
+                let encoded = serialize_codex_auth_json(envelope)?;
+                self.write_to_file(encoded.as_bytes())
+            }
+            CodexStoreMode::Keyring => {
+                let compact = serialize_codex_keyring_json(envelope)?;
+                self.write_to_keyring(&compact)
+            }
+            CodexStoreMode::Auto => {
+                let compact = serialize_codex_keyring_json(envelope)?;
+                write_auto_with_ops(
+                    || self.write_to_keyring(&compact),
+                    || self.has_keyring_entry(),
+                    || self.delete_from_keyring(),
+                    || {
+                        let encoded = serialize_codex_auth_json(envelope)?;
+                        self.write_to_file(encoded.as_bytes())
+                    },
+                )
+            }
         }
     }
 }
@@ -527,7 +619,14 @@ pub fn parse_codex_auth_json(raw: &str) -> Result<ActiveCredential, AppError> {
         ));
     };
 
-    let has_tokens = root.get(KEY_TOKENS).is_some_and(Value::is_object);
+    let explicit_api_key_mode = root
+        .get(KEY_AUTH_MODE)
+        .and_then(Value::as_str)
+        .is_some_and(is_api_key_mode_str);
+    let has_non_empty_tokens = root
+        .get(KEY_TOKENS)
+        .and_then(Value::as_object)
+        .is_some_and(has_any_oauth_token);
     let api_key_str = root
         .get(KEY_OPENAI_API_KEY)
         .and_then(Value::as_str)
@@ -535,7 +634,16 @@ pub fn parse_codex_auth_json(raw: &str) -> Result<ActiveCredential, AppError> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    if has_tokens {
+    if explicit_api_key_mode {
+        if let Some(api_key) = api_key_str {
+            return Ok(parse_api_key_object(&mut root, api_key));
+        }
+        return Err(AppError::VaultCorrupt(
+            "codex auth.json specifies api_key mode without a non-empty OPENAI_API_KEY".to_owned(),
+        ));
+    }
+
+    if has_non_empty_tokens {
         return parse_oauth_object(&mut root);
     }
 
@@ -655,9 +763,21 @@ fn parse_api_key_object(root: &mut Map<String, Value>, api_key: String) -> Activ
     }
 }
 
-/// Serializes a [`CredentialEnvelope`] back into Codex `auth.json` format,
+/// Serializes a [`CredentialEnvelope`] back into pretty Codex `auth.json` format,
 /// strictly separating `ChatGPT` OAuth and API key envelopes.
 pub fn serialize_codex_auth_json(envelope: &CredentialEnvelope) -> Result<String, AppError> {
+    let out = build_codex_auth_object(envelope)?;
+    serde_json::to_string_pretty(&Value::Object(out)).map_err(AppError::from)
+}
+
+/// Serializes a [`CredentialEnvelope`] as compact single-line JSON for OS keyring storage
+/// (preventing Win32 2560-byte credential blob overflow).
+pub fn serialize_codex_keyring_json(envelope: &CredentialEnvelope) -> Result<String, AppError> {
+    let out = build_codex_auth_object(envelope)?;
+    serde_json::to_string(&Value::Object(out)).map_err(AppError::from)
+}
+
+fn build_codex_auth_object(envelope: &CredentialEnvelope) -> Result<Map<String, Value>, AppError> {
     let mut out = Map::new();
 
     match auth_mode_of(envelope) {
@@ -744,7 +864,7 @@ pub fn serialize_codex_auth_json(envelope: &CredentialEnvelope) -> Result<String
         }
     }
 
-    serde_json::to_string_pretty(&Value::Object(out)).map_err(AppError::from)
+    Ok(out)
 }
 
 fn take_non_empty_secret(map: &mut Map<String, Value>, key: &str) -> Option<SecretString> {
@@ -792,9 +912,15 @@ impl CodexOAuthQuotaFetcher {
 
     /// Builds a fetcher targeting a custom base URL (used by mock-server tests).
     pub fn with_base_url(base_url: &str) -> Result<Self, AppError> {
+        let validated = validate_https_or_loopback_url(base_url)?;
+        if validated.query().is_some() || validated.fragment().is_some() {
+            return Err(AppError::InvalidInput(
+                "Codex API base URL must not contain query or fragment".to_owned(),
+            ));
+        }
         Ok(Self {
             http: HttpClient::new()?.with_max_retries(0),
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: validated.as_str().trim_end_matches('/').to_owned(),
         })
     }
 
@@ -1049,5 +1175,140 @@ cli_auth_credentials_store = "keyring"
         assert!(debug.contains("REDACTED"));
         assert!(!debug.contains("sk-super-secret-codex-key"));
         assert_eq!(auth_mode_of(&env), CodexAuthMode::ApiKey);
+    }
+
+    #[test]
+    fn serialize_codex_keyring_json_is_compact() {
+        let env = CredentialEnvelope {
+            access_token: Some(SecretString::from("at-compact")),
+            refresh_token: Some(SecretString::from("rt-compact")),
+            id_token: Some(SecretString::from("id-compact")),
+            ..CredentialEnvelope::default()
+        };
+        let compact = serialize_codex_keyring_json(&env).expect("compact");
+        assert!(!compact.contains('\n'), "keyring JSON must stay compact");
+        let parsed = parse_codex_auth_json(&compact).expect("round-trip");
+        assert_eq!(
+            parsed
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("at-compact")
+        );
+    }
+
+    #[test]
+    fn write_auto_with_ops_handles_all_fallback_branches() {
+        use std::cell::Cell;
+
+        // 1. Keyring write succeeds -> no probe/delete/file write.
+        let file_written = Cell::new(false);
+        write_auto_with_ops(
+            || Ok(()),
+            || panic!("must not probe"),
+            || panic!("must not delete"),
+            || {
+                file_written.set(true);
+                Ok(())
+            },
+        )
+        .expect("keyring ok");
+        assert!(!file_written.get());
+
+        // 2. Write fails, stale entry exists, delete succeeds -> falls back to file.
+        let deleted = Cell::new(false);
+        let file_written = Cell::new(false);
+        write_auto_with_ops(
+            || Err(AppError::Keyring("blob too large".to_owned())),
+            || Ok(true),
+            || {
+                deleted.set(true);
+                Ok(())
+            },
+            || {
+                file_written.set(true);
+                Ok(())
+            },
+        )
+        .expect("delete then fallback");
+        assert!(deleted.get());
+        assert!(file_written.get());
+
+        // 3. Write fails, stale entry exists, delete fails -> returns Keyring error without writing file.
+        let file_written = Cell::new(false);
+        let err = write_auto_with_ops(
+            || Err(AppError::Keyring("blob too large".to_owned())),
+            || Ok(true),
+            || Err(AppError::Keyring("access denied".to_owned())),
+            || {
+                file_written.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("must refuse split-brain fallback");
+        assert!(matches!(err, AppError::Keyring(_)));
+        assert!(!file_written.get());
+
+        // 4. Write fails, no existing entry -> falls back to file without delete.
+        let file_written = Cell::new(false);
+        write_auto_with_ops(
+            || Err(AppError::Keyring("too large".to_owned())),
+            || Ok(false),
+            || panic!("must not delete absent entry"),
+            || {
+                file_written.set(true);
+                Ok(())
+            },
+        )
+        .expect("absent entry fallback");
+        assert!(file_written.get());
+
+        // 5. Write fails, probe fails (keyring unavailable) -> falls back to file.
+        let file_written = Cell::new(false);
+        write_auto_with_ops(
+            || Err(AppError::Keyring("daemon down".to_owned())),
+            || Err(AppError::Keyring("daemon down".to_owned())),
+            || panic!("must not delete when probe failed"),
+            || {
+                file_written.set(true);
+                Ok(())
+            },
+        )
+        .expect("unavailable keyring fallback");
+        assert!(file_written.get());
+    }
+
+    #[test]
+    fn parse_codex_auth_json_handles_empty_tokens_and_api_key_variants() {
+        for mode in ["api_key", "apikey", "API_KEY", "ApiKey"] {
+            let raw = format!(
+                r#"{{"auth_mode":"{mode}","OPENAI_API_KEY":"sk-valid-key","tokens":{{}}}}"#
+            );
+            let parsed = parse_codex_auth_json(&raw).expect("api key with empty tokens");
+            assert_eq!(auth_mode_of(&parsed.envelope), CodexAuthMode::ApiKey);
+            assert_eq!(
+                parsed
+                    .envelope
+                    .access_token
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret),
+                Some("sk-valid-key")
+            );
+        }
+
+        let err_empty = parse_codex_auth_json(r#"{"auth_mode":"chatgpt","tokens":{}}"#)
+            .expect_err("empty tokens without api key must fail");
+        assert_eq!(err_empty.kind(), "vaultCorrupt");
+
+        let err_ws = parse_codex_auth_json(
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"   ","refresh_token":""}}"#,
+        )
+        .expect_err("blank tokens without api key must fail");
+        assert_eq!(err_ws.kind(), "vaultCorrupt");
+
+        let err_mode_no_key = parse_codex_auth_json(r#"{"auth_mode":"api_key","tokens":{}}"#)
+            .expect_err("api_key mode without key must fail");
+        assert_eq!(err_mode_no_key.kind(), "vaultCorrupt");
     }
 }

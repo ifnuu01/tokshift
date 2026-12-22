@@ -1,6 +1,7 @@
 //! Antigravity (`agy`) provider implementation: OS keyring store, Google OAuth 2.0
 //! PKCE S256 client, HTML-escaped local callback server, and JWT `id_token` decoder.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use aes_gcm::aead::OsRng;
@@ -14,6 +15,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use url::Url;
 
 use super::{AccountProvider, IdeSyncSupport, OAuthSupport, ProviderCapabilities, QuotaSupport};
@@ -22,7 +24,7 @@ use crate::core::{
     AccountId, ActiveCredential, AppError, CredentialEnvelope, CredentialStore, ProviderKind,
     RefreshError, TokenRefresher,
 };
-use crate::infra::http::HttpClient;
+use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
 
 pub const AGY_KEYRING_SERVICE: &str = "gemini:antigravity";
 pub const AGY_KEYRING_USER: &str = "antigravity";
@@ -39,6 +41,7 @@ pub const OAUTH_CALLBACK_PORT_END: u16 = 19950;
 pub const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 pub const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_CALLBACK_CONNS: usize = 16;
 const DEFAULT_EXPIRES_IN_SECS: i64 = 3_600;
 
 const KEY_TOKEN: &str = "token";
@@ -229,11 +232,9 @@ impl CredentialStore for AgyKeyringStore {
             None
         };
 
-        let entry = self.entry()?;
-        entry.set_secret(legacy_encoded.as_bytes()).map_err(|err| {
-            AppError::Keyring(format!("failed to write agy credential to keyring: {err}"))
-        })?;
-
+        // Mutate or clear the unified entry BEFORE writing the legacy entry so a
+        // failure on unified never leaves legacy overwritten with the new account
+        // while unified still points at the old one.
         if let Some(unified_entry) = self.unified_entry()? {
             if let Some(encoded) = unified_encoded {
                 unified_entry
@@ -256,6 +257,11 @@ impl CredentialStore for AgyKeyringStore {
                 }
             }
         }
+
+        let entry = self.entry()?;
+        entry.set_secret(legacy_encoded.as_bytes()).map_err(|err| {
+            AppError::Keyring(format!("failed to write agy credential to keyring: {err}"))
+        })?;
         Ok(())
     }
 }
@@ -624,23 +630,7 @@ pub fn decode_jwt_email(id_token: &str) -> Option<String> {
 /// Validates that an OAuth URL uses `https://`, or `http://` strictly on loopback
 /// hosts (`127.0.0.1`, `localhost`, `[::1]`) for local mock testing.
 pub fn validate_oauth_url(raw: &str) -> Result<Url, AppError> {
-    let url = Url::parse(raw)
-        .map_err(|err| AppError::InvalidInput(format!("invalid oauth URL: {err}")))?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" => {
-            if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
-                Ok(url)
-            } else {
-                Err(AppError::InvalidInput(
-                    "insecure http:// OAuth URL rejected for non-loopback host".to_owned(),
-                ))
-            }
-        }
-        other => Err(AppError::InvalidInput(format!(
-            "unsupported OAuth URL scheme: {other:?}"
-        ))),
-    }
+    validate_https_or_loopback_url(raw)
 }
 
 /// Configurable OAuth endpoint URLs (allows tests to point at local mock listeners).
@@ -803,6 +793,12 @@ impl AgyOAuthClient {
             });
         };
 
+        let token_url = validate_oauth_url(&self.endpoints.token_url).map_err(|err| {
+            RefreshError::Transient {
+                reason: err.to_string(),
+            }
+        })?;
+
         let form_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &self.credentials.client_id)
             .append_pair(
@@ -815,7 +811,7 @@ impl AgyOAuthClient {
 
         let response = self
             .http
-            .post_form(&self.endpoints.token_url, &form_body)
+            .post_form(token_url.as_str(), &form_body)
             .await
             .map_err(|err| RefreshError::Transient {
                 reason: err.to_string(),
@@ -834,14 +830,18 @@ impl AgyOAuthClient {
                 ),
             })?;
 
+        let access_token =
+            non_empty_secret(token.access_token).ok_or_else(|| RefreshError::Transient {
+                reason: "oauth token refresh response missing non-empty access_token".to_owned(),
+            })?;
         let expires_in = token.expires_in.unwrap_or(DEFAULT_EXPIRES_IN_SECS).max(0);
         let mut updated = envelope.clone();
-        updated.access_token = token.access_token;
-        if token.refresh_token.is_some() {
-            updated.refresh_token = token.refresh_token;
+        updated.access_token = Some(access_token);
+        if let Some(refresh_tok) = non_empty_secret(token.refresh_token) {
+            updated.refresh_token = Some(refresh_tok);
         }
-        if token.id_token.is_some() {
-            updated.id_token = token.id_token;
+        if let Some(id_tok) = non_empty_secret(token.id_token) {
+            updated.id_token = Some(id_tok);
         }
         updated.expiry = Some(Utc::now() + chrono::Duration::seconds(expires_in));
         Ok(updated)
@@ -854,6 +854,8 @@ impl AgyOAuthClient {
         redirect_uri: &str,
         code_verifier: &str,
     ) -> Result<CredentialEnvelope, AppError> {
+        let token_url = validate_oauth_url(&self.endpoints.token_url)?;
+
         let form_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &self.credentials.client_id)
             .append_pair(
@@ -866,10 +868,7 @@ impl AgyOAuthClient {
             .append_pair("code_verifier", code_verifier)
             .finish();
 
-        let response = self
-            .http
-            .post_form(&self.endpoints.token_url, &form_body)
-            .await?;
+        let response = self.http.post_form(token_url.as_str(), &form_body).await?;
 
         if !response.is_success() {
             let classified = classify_refresh_error(response.status, &response.body);
@@ -887,12 +886,17 @@ impl AgyOAuthClient {
                 err.column()
             ))
         })?;
+        let access_token = non_empty_secret(token.access_token).ok_or_else(|| {
+            AppError::Transient(
+                "oauth token exchange response missing non-empty access_token".to_owned(),
+            )
+        })?;
         let expires_in = token.expires_in.unwrap_or(DEFAULT_EXPIRES_IN_SECS).max(0);
 
         let mut envelope = CredentialEnvelope {
-            access_token: token.access_token,
-            refresh_token: token.refresh_token,
-            id_token: token.id_token,
+            access_token: Some(access_token),
+            refresh_token: non_empty_secret(token.refresh_token),
+            id_token: non_empty_secret(token.id_token),
             expiry: Some(Utc::now() + chrono::Duration::seconds(expires_in)),
             extra: serde_json::Map::new(),
         };
@@ -905,9 +909,10 @@ impl AgyOAuthClient {
         &self,
         access_token: &SecretString,
     ) -> Result<GoogleUserInfo, AppError> {
+        let userinfo_url = validate_oauth_url(&self.endpoints.userinfo_url)?;
         let response = self
             .http
-            .get_bearer(&self.endpoints.userinfo_url, access_token)
+            .get_bearer(userinfo_url.as_str(), access_token)
             .await?;
         if !response.is_success() {
             return Err(AppError::Transient(format!(
@@ -989,12 +994,15 @@ impl TokenRefresher for AgyOAuthClient {
             });
         }
 
-        let client = self.clone();
+        let endpoints = self.endpoints.clone();
+        let credentials = self.credentials.clone();
+        let max_retries = self.http.max_retries();
+        let retry_base_delay = self.http.retry_base_delay();
         let env_clone = envelope.clone();
 
         // Run inside a dedicated short-lived OS thread with a `current_thread` runtime
-        // so this sync trait method never panics when called from inside an existing
-        // tokio runtime (nor depends on `rt-multi-thread` / `block_in_place`).
+        // and a fresh `HttpClient` so pooled connections are never reused across
+        // dropped tokio runtimes (nor depend on `rt-multi-thread` / `block_in_place`).
         let join = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1002,7 +1010,16 @@ impl TokenRefresher for AgyOAuthClient {
                 .map_err(|err| RefreshError::Transient {
                     reason: format!("failed to create refresh runtime: {err}"),
                 })?;
-            rt.block_on(client.refresh_async(&env_clone))
+            rt.block_on(async move {
+                let http = HttpClient::new()
+                    .map_err(|err| RefreshError::Transient {
+                        reason: err.to_string(),
+                    })?
+                    .with_max_retries(max_retries)
+                    .with_retry_base_delay(retry_base_delay);
+                let client = AgyOAuthClient::new(http, endpoints, credentials);
+                client.refresh_async(&env_clone).await
+            })
         });
         join.join().map_err(|_| RefreshError::Transient {
             reason: "token refresh worker thread panicked".to_owned(),
@@ -1086,6 +1103,9 @@ pub async fn await_oauth_callback(
 }
 
 /// Same as [`await_oauth_callback`] with an explicit per-connection read timeout.
+///
+/// Handles accepted sockets concurrently (up to [`MAX_CONCURRENT_CALLBACK_CONNS`])
+/// so speculative browser preconnect sockets cannot block the real callback.
 pub async fn await_oauth_callback_with_read_timeout(
     listener: &TcpListener,
     expected_state: &str,
@@ -1094,31 +1114,44 @@ pub async fn await_oauth_callback_with_read_timeout(
 ) -> Result<String, AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let local_addr = listener.local_addr()?;
+    let expected_state: Arc<str> = Arc::from(expected_state);
+    let mut tasks: JoinSet<CallbackOutcome> = JoinSet::new();
 
     loop {
-        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
-            return Err(AppError::Transient("oauth callback timed out".to_owned()));
-        };
-        if remaining.is_zero() {
-            return Err(AppError::Transient("oauth callback timed out".to_owned()));
-        }
-
-        let Ok(accept_res) = tokio::time::timeout(remaining, listener.accept()).await else {
-            return Err(AppError::Transient("oauth callback timed out".to_owned()));
-        };
-        let (mut stream, _addr) = accept_res?;
-
-        let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
-            return Err(AppError::Transient("oauth callback timed out".to_owned()));
-        };
-        let conn_timeout = read_timeout.min(left);
-
-        match handle_callback_connection(&mut stream, local_addr, expected_state, conn_timeout)
-            .await
-        {
-            CallbackOutcome::Accepted(code) => return Ok(code),
-            CallbackOutcome::RejectedContinue => {}
-            CallbackOutcome::ProviderError(err) => return Err(err),
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => {
+                tasks.abort_all();
+                return Err(AppError::Transient("oauth callback timed out".to_owned()));
+            }
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                match joined {
+                    Ok(CallbackOutcome::Accepted(code)) => {
+                        tasks.abort_all();
+                        return Ok(code);
+                    }
+                    Ok(CallbackOutcome::ProviderError(err)) => {
+                        tasks.abort_all();
+                        return Err(err);
+                    }
+                    Ok(CallbackOutcome::RejectedContinue) | Err(_) => {}
+                }
+            }
+            accept_res = listener.accept(), if tasks.len() < MAX_CONCURRENT_CALLBACK_CONNS => {
+                let (mut stream, _addr) = accept_res?;
+                let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                    tasks.abort_all();
+                    return Err(AppError::Transient("oauth callback timed out".to_owned()));
+                };
+                if left.is_zero() {
+                    tasks.abort_all();
+                    return Err(AppError::Transient("oauth callback timed out".to_owned()));
+                }
+                let conn_timeout = read_timeout.min(left);
+                let state = Arc::clone(&expected_state);
+                tasks.spawn(async move {
+                    handle_callback_connection(&mut stream, local_addr, &state, conn_timeout).await
+                });
+            }
         }
     }
 }
@@ -1375,6 +1408,10 @@ async fn send_html_response(
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+fn non_empty_secret(value: Option<SecretString>) -> Option<SecretString> {
+    value.filter(|s| !s.expose_secret().trim().is_empty())
 }
 
 fn demask_hex(hex_str: &str) -> String {

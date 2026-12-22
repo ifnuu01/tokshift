@@ -18,8 +18,9 @@ use tokshift::core::{
 };
 use tokshift::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
 use tokshift::providers::claude::{
-    CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore, ClaudeProvider,
-    NoopClaudeRefresher, resolve_claude_paths,
+    CLAUDE_KEYRING_SERVICE, CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore,
+    ClaudeProvider, NoopClaudeRefresher, claude_keychain_service, resolve_claude_keychain_user,
+    resolve_claude_paths,
 };
 use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
@@ -525,7 +526,7 @@ fn store_and_refresher_reject_other_providers() {
 }
 
 #[test]
-fn write_active_merges_oauth_account_without_leaking_previous_identity_fields() {
+fn write_active_builds_fresh_oauth_account_without_leaking_previous_fields() {
     let env = TestEnv::new();
     let now = Utc::now();
     let initial_claude_json = json!({
@@ -554,12 +555,15 @@ fn write_active_merges_oauth_account_without_leaking_previous_identity_fields() 
         .expect("write bob");
 
     let cj = TestEnv::read_json(&env.claude_json_path);
-    assert_eq!(cj["oauthAccount"]["emailAddress"], json!("bob@example.com"));
+    assert_eq!(
+        cj["oauthAccount"],
+        json!({ "emailAddress": "bob@example.com" })
+    );
     assert!(cj["oauthAccount"].get("accountUuid").is_none());
     assert!(cj["oauthAccount"].get("organizationUuid").is_none());
     assert!(cj["oauthAccount"].get("organizationRole").is_none());
     assert!(cj["oauthAccount"].get("workspaceRole").is_none());
-    assert_eq!(cj["oauthAccount"]["customMeta"], json!({ "plan": "max" }));
+    assert!(cj["oauthAccount"].get("customMeta").is_none());
     assert_eq!(cj["projects"], initial_claude_json["projects"]);
 
     // When oauthAccount is missing or non-object, creates a fresh object cleanly.
@@ -576,6 +580,137 @@ fn write_active_merges_oauth_account_without_leaking_previous_identity_fields() 
         json!({ "emailAddress": "bob@example.com" })
     );
     assert_eq!(replaced["keep"], json!(true));
+}
+
+#[test]
+fn write_active_matches_oauth_account_email_case_insensitively() {
+    let env = TestEnv::new();
+    let now = Utc::now();
+    let initial_claude_json = json!({
+        "oauthAccount": {
+            "emailAddress": "Alice@Example.COM",
+            "accountUuid": "uuid-alice",
+            "customMeta": { "plan": "max" }
+        },
+        "projects": { "/repo": { "allowedTools": ["Read"] } }
+    });
+    TestEnv::write_json(&env.claude_json_path, &initial_claude_json);
+
+    let alice_id = AccountId::parse("alice@example.com").expect("alice");
+    let envelope = CredentialEnvelope {
+        access_token: Some(SecretString::from("sk-ant-oat-alice")),
+        refresh_token: Some(SecretString::from("sk-ant-ort-alice")),
+        id_token: None,
+        expiry: Some(now + Duration::hours(1)),
+        extra: Map::new(),
+    };
+    env.store()
+        .write_active(ProviderKind::Claude, &alice_id, &envelope)
+        .expect("write alice");
+
+    let cj = TestEnv::read_json(&env.claude_json_path);
+    assert_eq!(
+        cj["oauthAccount"]["emailAddress"],
+        json!("alice@example.com")
+    );
+    assert_eq!(cj["oauthAccount"]["accountUuid"], json!("uuid-alice"));
+    assert_eq!(cj["oauthAccount"]["customMeta"], json!({ "plan": "max" }));
+}
+
+#[test]
+fn concurrent_read_active_and_write_active_never_mix_accounts() {
+    let env = TestEnv::new();
+    let alice = AccountId::parse("alice@example.com").expect("alice");
+    let bob = AccountId::parse("bob@example.com").expect("bob");
+
+    let make_env = |tag: &str| CredentialEnvelope {
+        access_token: Some(SecretString::from(format!("tok-{tag}"))),
+        refresh_token: Some(SecretString::from(format!("rt-{tag}"))),
+        id_token: None,
+        expiry: Some(Utc::now() + Duration::hours(1)),
+        extra: Map::new(),
+    };
+
+    TestEnv::write_json(
+        &env.claude_json_path,
+        &json!({ "oauthAccount": { "emailAddress": "alice@example.com" } }),
+    );
+    env.store()
+        .write_active(ProviderKind::Claude, &alice, &make_env("alice@example.com"))
+        .expect("seed alice");
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for (id, tag) in [
+        (alice.clone(), "alice@example.com"),
+        (bob.clone(), "bob@example.com"),
+    ] {
+        let store = env.store();
+        let envelope = make_env(tag);
+        writers.push(std::thread::spawn(move || {
+            for _ in 0..25 {
+                store
+                    .write_active(ProviderKind::Claude, &id, &envelope)
+                    .expect("concurrent write");
+            }
+        }));
+    }
+
+    let reader_store = env.store();
+    let reader_done = std::sync::Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        while !reader_done.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(active) = reader_store
+                .read_active(ProviderKind::Claude)
+                .expect("concurrent read")
+            {
+                let email = active
+                    .account_id
+                    .as_ref()
+                    .map(AccountId::as_str)
+                    .expect("account id");
+                let token = active
+                    .envelope
+                    .access_token
+                    .as_ref()
+                    .map(ExposeSecret::expose_secret)
+                    .expect("access token");
+                assert_eq!(
+                    token,
+                    format!("tok-{email}"),
+                    "detected torn read mixing token {token} with account {email}"
+                );
+            }
+        }
+    });
+
+    for w in writers {
+        w.join().expect("writer join");
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    reader.join().expect("reader join");
+}
+
+#[test]
+fn keychain_service_and_user_helpers_follow_contract() {
+    assert_eq!(claude_keychain_service(None), CLAUDE_KEYRING_SERVICE);
+    let custom = claude_keychain_service(Some(OsStr::new("/custom/claude-dir")));
+    assert!(custom.starts_with(&format!("{CLAUDE_KEYRING_SERVICE}-")));
+    let suffix = custom
+        .strip_prefix(&format!("{CLAUDE_KEYRING_SERVICE}-"))
+        .expect("suffix");
+    assert_eq!(suffix.len(), 8);
+    assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+
+    assert_eq!(
+        resolve_claude_keychain_user(Some("  dev  "), Some("log"), Some("os")),
+        "dev"
+    );
+    assert_eq!(
+        resolve_claude_keychain_user(Some(" "), Some(" log "), Some("os")),
+        "log"
+    );
+    assert_eq!(resolve_claude_keychain_user(None, None, None), "claude");
 }
 
 #[test]

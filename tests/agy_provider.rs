@@ -588,3 +588,187 @@ fn constant_time_eq_handles_equal_and_unequal_strings() {
     assert!(!constant_time_eq("abc-123", "abc-124"));
     assert!(!constant_time_eq("abc-123", "abc-1234"));
 }
+
+#[tokio::test]
+async fn refresh_async_rejects_empty_access_token_and_preserves_existing_tokens() {
+    for body in [
+        "{}",
+        r#"{"access_token":"","expires_in":3600}"#,
+        r#"{"access_token":"   \t ","expires_in":3600}"#,
+    ] {
+        let (token_url, _hits, server) = spawn_mock_token_server(vec![(200, body)]).await;
+        let client = test_oauth_client(token_url);
+        let env = CredentialEnvelope {
+            refresh_token: Some(SecretString::from("1//keep-refresh")),
+            ..CredentialEnvelope::default()
+        };
+        let err = client
+            .refresh_async(&env)
+            .await
+            .expect_err("empty access_token must fail");
+        assert!(
+            matches!(err, RefreshError::Transient { .. }),
+            "expected Transient for {body}, got {err:?}"
+        );
+        server.await.expect("server join");
+    }
+
+    let (token_url, _hits, server) = spawn_mock_token_server(vec![(
+        200,
+        r#"{"access_token":"ya29.fresh","refresh_token":"   ","id_token":"","expires_in":3600}"#,
+    )])
+    .await;
+    let client = test_oauth_client(token_url);
+    let env = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("1//keep-refresh")),
+        id_token: Some(SecretString::from("h.p.keep")),
+        ..CredentialEnvelope::default()
+    };
+    let updated = client.refresh_async(&env).await.expect("refresh ok");
+    assert_eq!(
+        updated
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("ya29.fresh")
+    );
+    assert_eq!(
+        updated
+            .refresh_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("1//keep-refresh")
+    );
+    assert_eq!(
+        updated.id_token.as_ref().map(ExposeSecret::expose_secret),
+        Some("h.p.keep")
+    );
+    server.await.expect("server join");
+}
+
+#[tokio::test]
+async fn exchange_code_rejects_empty_access_token_and_filters_blank_optional_tokens() {
+    for body in ["{}", r#"{"access_token":"","expires_in":3600}"#] {
+        let (token_url, _hits, server) = spawn_mock_token_server(vec![(200, body)]).await;
+        let client = test_oauth_client(token_url);
+        let err = client
+            .exchange_code("code-1", "http://127.0.0.1:1/cb", "verifier-1")
+            .await
+            .expect_err("empty access_token must fail");
+        assert!(matches!(err, tokshift::core::AppError::Transient(_)));
+        server.await.expect("server join");
+    }
+
+    let (token_url, _hits, server) = spawn_mock_token_server(vec![(
+        200,
+        r#"{"access_token":"ya29.exchanged","refresh_token":"  ","id_token":"","expires_in":3600}"#,
+    )])
+    .await;
+    let client = test_oauth_client(token_url);
+    let env = client
+        .exchange_code("code-1", "http://127.0.0.1:1/cb", "verifier-1")
+        .await
+        .expect("exchange ok");
+    assert_eq!(
+        env.access_token.as_ref().map(ExposeSecret::expose_secret),
+        Some("ya29.exchanged")
+    );
+    assert!(env.refresh_token.is_none());
+    assert!(env.id_token.is_none());
+    server.await.expect("server join");
+}
+
+#[tokio::test]
+async fn token_refresher_trait_succeeds_repeatedly_inside_async_runtime() {
+    use tokshift::core::TokenRefresher;
+
+    let (token_url, hits, server) = spawn_mock_token_server(vec![
+        (200, r#"{"access_token":"fresh-1","expires_in":3600}"#),
+        (200, r#"{"access_token":"fresh-2","expires_in":3600}"#),
+    ])
+    .await;
+    let client = test_oauth_client(token_url);
+    let id = AccountId::parse("refresh@example.com").expect("id");
+    let env = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("1//rt")),
+        ..CredentialEnvelope::default()
+    };
+
+    let client_for_first = client.clone();
+    let id_for_first = id.clone();
+    let env_for_first = env.clone();
+    let first = tokio::task::spawn_blocking(move || {
+        client_for_first.refresh(ProviderKind::Agy, &id_for_first, &env_for_first)
+    })
+    .await
+    .expect("spawn_blocking join")
+    .expect("first refresh");
+    assert_eq!(
+        first.access_token.as_ref().map(ExposeSecret::expose_secret),
+        Some("fresh-1")
+    );
+
+    let second = tokio::task::spawn_blocking(move || client.refresh(ProviderKind::Agy, &id, &env))
+        .await
+        .expect("spawn_blocking join")
+        .expect("second refresh");
+    assert_eq!(
+        second
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("fresh-2")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.await.expect("server join");
+}
+
+#[tokio::test]
+async fn oauth_callback_handles_idle_preconnect_sockets_concurrently() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind callback");
+    let addr = listener.local_addr().expect("addr");
+    let port = addr.port();
+
+    let server = tokio::spawn(async move {
+        await_oauth_callback_with_read_timeout(
+            &listener,
+            "state-concurrent",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    // Open 3 speculative idle preconnect sockets that send nothing.
+    let mut idle_sockets = Vec::new();
+    for _ in 0..3 {
+        idle_sockets.push(TcpStream::connect(addr).await.expect("preconnect"));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = std::time::Instant::now();
+    let mut real = TcpStream::connect(addr).await.expect("real callback");
+    real.write_all(
+        format!(
+            "GET /callback?state=state-concurrent&code=fast-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write callback");
+
+    let mut resp = String::new();
+    real.read_to_string(&mut resp).await.expect("read resp");
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+    let code = server.await.expect("join").expect("callback code");
+    assert_eq!(code, "fast-code");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "idle preconnect sockets must not block callback (took {:?})",
+        started.elapsed()
+    );
+    drop(idle_sockets);
+}

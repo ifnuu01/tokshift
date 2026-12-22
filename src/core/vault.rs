@@ -280,33 +280,46 @@ impl<K: KeyProvider> VaultStore<K> {
     /// Checks integrity of the primary vault file and its `.bak` fallback without mutating disk.
     ///
     /// Valid migratable legacy v1 plaintext and v2 DPAPI vaults are reported as [`VaultIntegrity::Healthy`].
-    pub fn check_integrity(&self) -> VaultIntegrity {
+    /// Keyring failures are preserved as `Err(AppError::Keyring(_))` without attempting `.bak` fallback.
+    pub fn try_check_integrity(&self) -> Result<VaultIntegrity, AppError> {
         let raw = match infra_fs::read_bounded(&self.path, MAX_VAULT_BYTES) {
             Ok(bytes) => bytes,
             Err(err) if is_not_found(&err) => {
-                return VaultIntegrity::NotInitialized;
+                return Ok(VaultIntegrity::NotInitialized);
             }
             Err(err) => {
-                return VaultIntegrity::Corrupt {
+                return Ok(VaultIntegrity::Corrupt {
                     reason: format!("failed to read primary vault: {err}"),
-                };
+                });
             }
         };
 
         match self.inspect_vault_bytes(&raw) {
-            Ok(data) => VaultIntegrity::Healthy {
+            Ok(data) => Ok(VaultIntegrity::Healthy {
                 account_count: count_accounts(&data),
-            },
+            }),
+            Err(err @ AppError::Keyring(_)) => Err(err),
             Err(primary_err) => match self.load_backup_v3() {
-                Ok(data) => VaultIntegrity::RecoveredFromBackup {
+                Ok(data) => Ok(VaultIntegrity::RecoveredFromBackup {
                     account_count: count_accounts(&data),
                     reason: primary_err.to_string(),
-                },
-                Err(backup_err) => VaultIntegrity::Corrupt {
+                }),
+                Err(err @ AppError::Keyring(_)) => Err(err),
+                Err(backup_err) => Ok(VaultIntegrity::Corrupt {
                     reason: format!("primary: {primary_err}; backup: {backup_err}"),
-                },
+                }),
             },
         }
+    }
+
+    /// Checks integrity of the primary vault file and its `.bak` fallback without mutating disk.
+    ///
+    /// Valid migratable legacy v1 plaintext and v2 DPAPI vaults are reported as [`VaultIntegrity::Healthy`].
+    pub fn check_integrity(&self) -> VaultIntegrity {
+        self.try_check_integrity()
+            .unwrap_or_else(|err| VaultIntegrity::Corrupt {
+                reason: err.to_string(),
+            })
     }
 
     fn load_unlocked(&self) -> Result<VaultData, AppError> {
@@ -434,12 +447,7 @@ impl<K: KeyProvider> VaultStore<K> {
         match crypto::detect_vault_format(raw)? {
             DetectedVaultFormat::V3(envelope) => self.decode_v3_envelope(&envelope),
             DetectedVaultFormat::V1Plaintext(value) => migrate_legacy_v1_json(&value),
-            DetectedVaultFormat::V2Dpapi { protected } => {
-                let plaintext = Zeroizing::new(crypto::decrypt_legacy_dpapi(&protected)?);
-                let value: Value = serde_json::from_slice(&plaintext)
-                    .map_err(|err| redact_json_error("invalid decrypted v2 payload", &err))?;
-                migrate_legacy_v1_json(&value)
-            }
+            DetectedVaultFormat::V2Dpapi { protected } => decode_v2_dpapi_bytes(&protected),
         }
     }
 
@@ -516,6 +524,27 @@ where
     Ok(Some(dt))
 }
 
+/// Decodes legacy v1 plaintext or v2 DPAPI vault bytes entirely in memory
+/// without writing any temporary files to disk.
+///
+/// Rejects v3 encrypted envelopes with [`AppError::VaultCorrupt`].
+pub fn decode_legacy_vault_bytes(raw: &[u8]) -> Result<VaultData, AppError> {
+    match crypto::detect_vault_format(raw)? {
+        DetectedVaultFormat::V1Plaintext(value) => migrate_legacy_v1_json(&value),
+        DetectedVaultFormat::V2Dpapi { protected } => decode_v2_dpapi_bytes(&protected),
+        DetectedVaultFormat::V3(_) => Err(AppError::VaultCorrupt(
+            "expected legacy v1 or v2 vault payload, found v3 encrypted envelope".to_owned(),
+        )),
+    }
+}
+
+fn decode_v2_dpapi_bytes(protected: &str) -> Result<VaultData, AppError> {
+    let plaintext = Zeroizing::new(crypto::decrypt_legacy_dpapi(protected)?);
+    let value: Value = serde_json::from_slice(&plaintext)
+        .map_err(|err| redact_json_error("invalid decrypted v2 payload", &err))?;
+    migrate_legacy_v1_json(&value)
+}
+
 fn migrate_legacy_v1_json(value: &Value) -> Result<VaultData, AppError> {
     let legacy: LegacyVault = serde_json::from_value(value.clone())
         .map_err(|err| redact_json_error("invalid legacy vault json", &err))?;
@@ -574,4 +603,118 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::crypto::{InMemoryKeyProvider, MasterKey};
+
+    struct FailingKeyProvider;
+
+    impl KeyProvider for FailingKeyProvider {
+        fn load_key(&self) -> Result<Option<MasterKey>, AppError> {
+            Err(AppError::Keyring("os keyring locked".to_owned()))
+        }
+
+        fn get_or_create_key(&self) -> Result<MasterKey, AppError> {
+            Err(AppError::Keyring("os keyring locked".to_owned()))
+        }
+    }
+
+    struct MissingKeyProvider;
+
+    impl KeyProvider for MissingKeyProvider {
+        fn load_key(&self) -> Result<Option<MasterKey>, AppError> {
+            Ok(None)
+        }
+
+        fn get_or_create_key(&self) -> Result<MasterKey, AppError> {
+            Err(AppError::Keyring("read-only".to_owned()))
+        }
+    }
+
+    #[test]
+    fn decode_legacy_vault_bytes_decodes_v1_in_memory_and_rejects_v3() {
+        let v1_json = br#"{
+            "accounts": [
+                {
+                    "email": "Alice@Example.COM",
+                    "name": "Alice",
+                    "refresh_token": "rt-secret-1",
+                    "access_token": "at-secret-1",
+                    "expiry": "0001-01-01T00:00:00Z",
+                    "source": "ide"
+                }
+            ]
+        }"#;
+        let decoded = decode_legacy_vault_bytes(v1_json).expect("decode v1");
+        let records = decoded.list(ProviderKind::Agy);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id.as_str(), "alice@example.com");
+        assert_eq!(records[0].source, AccountSource::Ide);
+        assert!(records[0].envelope.expiry.is_none());
+        assert_eq!(
+            records[0].envelope.extra.get("auth_method"),
+            Some(&Value::String("consumer".to_owned()))
+        );
+
+        let key = MasterKey::generate();
+        let envelope = crypto::encrypt(&key, b"{}").expect("encrypt");
+        let v3_bytes = serde_json::to_vec(&envelope).expect("serialize v3");
+        let err = decode_legacy_vault_bytes(&v3_bytes).expect_err("v3 must be rejected");
+        assert!(matches!(err, AppError::VaultCorrupt(_)));
+
+        let bad_json = br#"{"accounts":[{"refresh_token":"NEVER-LEAK-TOKEN", broken"#;
+        let err = decode_legacy_vault_bytes(bad_json).expect_err("corrupt json must fail");
+        assert!(matches!(err, AppError::VaultCorrupt(_)));
+        assert!(!err.to_string().contains("NEVER-LEAK-TOKEN"));
+    }
+
+    #[test]
+    fn try_check_integrity_preserves_keyring_errors_without_backup_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_path = dir.path().join("vault.v3.enc");
+
+        // Missing file -> NotInitialized even if keyring fails.
+        let missing = VaultStore::new(vault_path.clone(), FailingKeyProvider);
+        assert_eq!(
+            missing.try_check_integrity().expect("not initialized"),
+            VaultIntegrity::NotInitialized
+        );
+
+        // Write valid v3 vault.
+        let key = MasterKey::generate();
+        let writer = VaultStore::new(vault_path.clone(), InMemoryKeyProvider::new(key));
+        writer
+            .upsert(AccountRecord {
+                id: AccountId::parse("alice@example.com").expect("id"),
+                provider: ProviderKind::Agy,
+                display_name: None,
+                source: AccountSource::Cli,
+                envelope: CredentialEnvelope::default(),
+                last_updated: Utc::now(),
+            })
+            .expect("write v3");
+
+        // Missing key -> Err(AppError::Keyring).
+        let missing_key = VaultStore::new(vault_path.clone(), MissingKeyProvider);
+        assert!(matches!(
+            missing_key.try_check_integrity(),
+            Err(AppError::Keyring(_))
+        ));
+
+        // Locked keyring -> Err(AppError::Keyring).
+        let locked_key = VaultStore::new(vault_path.clone(), FailingKeyProvider);
+        assert!(matches!(
+            locked_key.try_check_integrity(),
+            Err(AppError::Keyring(_))
+        ));
+
+        // Healthy vault -> Ok(Healthy).
+        assert_eq!(
+            writer.try_check_integrity().expect("healthy"),
+            VaultIntegrity::Healthy { account_count: 1 }
+        );
+    }
 }

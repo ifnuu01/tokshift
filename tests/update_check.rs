@@ -449,3 +449,96 @@ fn passive_hint_suppressed_when_cached_latest_matches_running_version() {
     assert!(!String::from_utf8(out.stdout).unwrap().contains("hint:"));
     assert!(!String::from_utf8(out.stderr).unwrap().contains("hint:"));
 }
+
+#[tokio::test]
+async fn github_release_url_validation_rejects_userinfo_spaces_and_empty_host() {
+    let invalid_bodies = [
+        r#"{"tag_name":"v3.4.0","html_url":"https://user:pass@github.com/ifnuu01/tokshift/releases/tag/v3.4.0"}"#,
+        r#"{"tag_name":"v3.4.0","html_url":"https://github.com/ifnuu01/bad path"}"#,
+        r#"{"tag_name":"v3.4.0","html_url":"https://"}"#,
+    ];
+
+    for body in invalid_bodies {
+        let npm_url = spawn_mock_http("503 Service Unavailable", "{}").await;
+        let github_url = spawn_mock_http("200 OK", body).await;
+
+        let endpoints = UpdateEndpoints {
+            npm_latest_url: npm_url,
+            github_latest_url: github_url,
+        };
+        let res = check_for_update(
+            &fast_http_client(),
+            &endpoints,
+            "3.0.0",
+            InstallMethod::Standalone,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.release_url, None, "expected None for {body}");
+        assert!(
+            res.upgrade_hint.contains(DEFAULT_GITHUB_RELEASES_PAGE),
+            "expected fallback releases page for {body}, got {}",
+            res.upgrade_hint
+        );
+    }
+}
+
+#[tokio::test]
+async fn check_for_update_rejects_non_loopback_http_endpoints() {
+    let endpoints = UpdateEndpoints {
+        npm_latest_url: "http://evil.example.com/latest".to_owned(),
+        github_latest_url: "http://evil.example.com/releases/latest".to_owned(),
+    };
+    let err = check_for_update(
+        &fast_http_client(),
+        &endpoints,
+        "3.0.0",
+        InstallMethod::Standalone,
+        Utc::now(),
+    )
+    .await
+    .expect_err("non-loopback http endpoints must be rejected");
+    let msg = err.to_string();
+    assert!(msg.contains("insecure http://"));
+}
+
+#[test]
+fn detect_install_method_matches_exact_component_and_follows_symlink() {
+    // Substring match like `my_node_modules_backup` must stay Standalone.
+    assert_eq!(
+        detect_install_method(
+            Some(Path::new("/opt/my_node_modules_backup/tokshift")),
+            None
+        ),
+        InstallMethod::Standalone
+    );
+
+    let dir = TempDir::new().unwrap();
+    let real_bin = dir
+        .path()
+        .join("node_modules")
+        .join("tokshift")
+        .join("bin")
+        .join("tokshift");
+    std::fs::create_dir_all(real_bin.parent().unwrap()).unwrap();
+    std::fs::write(&real_bin, b"binary").unwrap();
+
+    let link_path = dir.path().join("bin-tokshift");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_bin, &link_path).unwrap();
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_file(&real_bin, &link_path) {
+        // ERROR_PRIVILEGE_NOT_HELD (1314) when Developer Mode / admin is absent.
+        if err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("unexpected symlink error: {err}");
+    }
+
+    assert_eq!(
+        detect_install_method(Some(&link_path), None),
+        InstallMethod::Npm
+    );
+}

@@ -3,10 +3,12 @@
 //! Never retries HTTP 400/401/403 (such as `invalid_grant` or `invalid_client`)
 //! and never logs tokens, `Authorization` headers, or `client_secret` values.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use reqwest::header::CONTENT_TYPE;
 use secrecy::{ExposeSecret, SecretString};
+use url::{Host, Url};
 
 use crate::core::AppError;
 
@@ -72,6 +74,16 @@ impl HttpClient {
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries.min(MAX_RETRIES);
         self
+    }
+
+    /// Returns the configured maximum retry count.
+    pub fn max_retries(&self) -> u32 {
+        self.max_retries
+    }
+
+    /// Returns the configured exponential backoff base delay.
+    pub fn retry_base_delay(&self) -> Duration {
+        self.retry_base_delay
     }
 
     /// Sends an `application/x-www-form-urlencoded` POST request with bounded retry
@@ -153,7 +165,7 @@ impl HttpClient {
                         attempt += 1;
                         tracing::warn!(
                             method,
-                            target = log_target,
+                            target = %log_target,
                             status,
                             attempt,
                             delay_ms = delay.as_millis(),
@@ -171,7 +183,7 @@ impl HttpClient {
                         attempt += 1;
                         tracing::warn!(
                             method,
-                            target = log_target,
+                            target = %log_target,
                             attempt,
                             delay_ms = delay.as_millis(),
                             timeout = err.is_timeout(),
@@ -219,8 +231,83 @@ fn describe_reqwest_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-fn strip_url_query(url: &str) -> &str {
-    url.split('?').next().unwrap_or(url)
+/// Validates that a URL uses `https://` for remote hosts, or `http://` strictly
+/// on loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) for local mock testing.
+///
+/// Rejects empty strings, whitespace/control characters, embedded userinfo,
+/// missing hosts, non-loopback `http://` URLs, and unsupported schemes.
+pub fn validate_https_or_loopback_url(raw: &str) -> Result<Url, AppError> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::InvalidInput(
+            "URL must not be empty or contain whitespace/control characters".to_owned(),
+        ));
+    }
+
+    let url =
+        Url::parse(raw).map_err(|err| AppError::InvalidInput(format!("invalid URL: {err}")))?;
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "URL must not contain embedded userinfo credentials".to_owned(),
+        ));
+    }
+
+    match url.scheme() {
+        "https" => {
+            if url.host().is_none() {
+                return Err(AppError::InvalidInput(
+                    "https:// URL must include a valid host".to_owned(),
+                ));
+            }
+            Ok(url)
+        }
+        "http" => {
+            let is_loopback = matches!(
+                url.host(),
+                Some(Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+            ) || matches!(
+                url.host(),
+                Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST
+            ) || matches!(
+                url.host(),
+                Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST
+            );
+            if is_loopback {
+                Ok(url)
+            } else {
+                Err(AppError::InvalidInput(
+                    "insecure http:// URL rejected for non-loopback host".to_owned(),
+                ))
+            }
+        }
+        other => Err(AppError::InvalidInput(format!(
+            "unsupported URL scheme: {other:?}"
+        ))),
+    }
+}
+
+/// Strips embedded userinfo (`user:pass@`), `?query`, and `#fragment` from a URL
+/// so secrets never appear in logs or error messages.
+pub fn strip_url_query(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.into();
+    }
+
+    let without_qf = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some((scheme, rest)) = without_qf.split_once("://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            return format!("{scheme}://{host_port}{path}");
+        }
+    }
+    without_qf.to_owned()
 }
 
 async fn read_bounded_text(mut resp: reqwest::Response) -> Result<String, AppError> {
@@ -279,6 +366,56 @@ mod tests {
             strip_url_query("https://oauth2.googleapis.com/token?code=secret&state=abc"),
             "https://oauth2.googleapis.com/token"
         );
+        assert_eq!(
+            strip_url_query("https://user:supersecret@api.example.com/v1/usage?tok=1#frag"),
+            "https://api.example.com/v1/usage"
+        );
+        assert_eq!(
+            strip_url_query("https://useronly@api.example.com/v1#access_token=abc"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            strip_url_query("https://user:pass@bad host:9999/path?secret=1#frag"),
+            "https://bad host:9999/path"
+        );
+        assert_eq!(
+            strip_url_query("not a url/with/@email?token=secret#frag"),
+            "not a url/with/@email"
+        );
+    }
+
+    #[test]
+    fn validate_https_or_loopback_url_enforces_strict_policy() {
+        assert!(validate_https_or_loopback_url("https://api.anthropic.com").is_ok());
+        assert!(validate_https_or_loopback_url("https://chatgpt.com/backend-api").is_ok());
+        assert!(validate_https_or_loopback_url("http://127.0.0.1:8080/api").is_ok());
+        assert!(validate_https_or_loopback_url("http://localhost:8080/api").is_ok());
+        assert!(validate_https_or_loopback_url("http://LOCALHOST:8080/api").is_ok());
+        assert!(validate_https_or_loopback_url("http://[::1]:8080/api").is_ok());
+
+        for invalid in [
+            "",
+            "   ",
+            "https://api.example.com\r\nX-Injected: 1",
+            "https://api.example.com/path with space",
+            "https://api.example.com/\tbad",
+            "https://user:pass@api.example.com",
+            "https://user@api.example.com",
+            "http://evil.example.com/api",
+            "http://0.0.0.0:8080/api",
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1.evil.com/api",
+            "http://user:pass@127.0.0.1:8080/api",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "https://",
+        ] {
+            assert!(
+                validate_https_or_loopback_url(invalid).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]

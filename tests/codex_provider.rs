@@ -17,6 +17,7 @@ use tokshift::infra::crypto::{InMemoryKeyProvider, MasterKey};
 use tokshift::providers::codex::{
     CodexAuthMode, CodexCredentialStore, CodexProvider, CodexStoreMode, api_key_account_id,
     auth_mode_of, envelope_from_api_key, parse_codex_auth_json, resolve_codex_paths,
+    serialize_codex_keyring_json,
 };
 use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
@@ -611,4 +612,75 @@ fn resolve_codex_paths_preserves_non_utf8_codex_home() {
         resolve_codex_paths(Some(raw), None).expect("non-UTF-8 CODEX_HOME should be preserved");
     let base = PathBuf::from(raw);
     assert_eq!(resolved, (base.join("auth.json"), base.join("config.toml")));
+}
+
+#[test]
+fn parse_codex_auth_json_routes_api_key_even_with_empty_or_stale_tokens() {
+    for payload in [
+        json!({
+            "auth_mode": "api_key",
+            "OPENAI_API_KEY": "sk-key-with-empty-tokens",
+            "tokens": {}
+        }),
+        json!({
+            "auth_mode": "apikey",
+            "OPENAI_API_KEY": "sk-key-with-empty-tokens",
+            "tokens": {}
+        }),
+        json!({
+            "auth_mode": "api_key",
+            "OPENAI_API_KEY": "sk-key-with-empty-tokens",
+            "tokens": { "access_token": "stale-oauth-token" }
+        }),
+    ] {
+        let active = parse_codex_auth_json(&payload.to_string()).expect("parse api key");
+        assert_eq!(auth_mode_of(&active.envelope), CodexAuthMode::ApiKey);
+        assert_eq!(
+            active
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("sk-key-with-empty-tokens")
+        );
+        assert!(!active.envelope.extra.contains_key("tokens"));
+    }
+
+    let empty_tokens = json!({ "auth_mode": "chatgpt", "tokens": {} }).to_string();
+    let err = parse_codex_auth_json(&empty_tokens).expect_err("empty tokens must fail");
+    assert!(matches!(err, AppError::VaultCorrupt(_)));
+
+    let ws_tokens = json!({
+        "auth_mode": "chatgpt",
+        "tokens": { "access_token": "  ", "refresh_token": "\t" }
+    })
+    .to_string();
+    let err_ws = parse_codex_auth_json(&ws_tokens).expect_err("whitespace tokens must fail");
+    assert!(matches!(err_ws, AppError::VaultCorrupt(_)));
+}
+
+#[test]
+fn serialize_codex_keyring_json_outputs_compact_round_trippable_json() {
+    let exp = (Utc::now() + Duration::hours(1)).timestamp();
+    let oauth_json = make_codex_oauth_json(&OAuthFixture {
+        email: "compact@example.com",
+        account_id: "org-compact",
+        access: "at-compact-value",
+        refresh: "rt-compact-value",
+        last_refresh: "2026-12-20T12:00:00Z",
+        exp_secs: exp,
+        extra_top: ("meta", json!("ok")),
+        extra_token: ("tmeta", json!(1)),
+    });
+    let active = parse_codex_auth_json(&oauth_json.to_string()).expect("parse oauth");
+    let compact = serialize_codex_keyring_json(&active.envelope).expect("serialize compact");
+    assert!(
+        !compact.contains('\n'),
+        "compact keyring JSON has no newlines"
+    );
+    let reparsed = parse_codex_auth_json(&compact).expect("reparse compact");
+    assert_eq!(
+        reparsed.account_id.as_ref().map(AccountId::as_str),
+        Some("compact@example.com")
+    );
 }

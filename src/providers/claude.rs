@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::{AccountProvider, IdeSyncSupport, OAuthSupport, ProviderCapabilities, QuotaSupport};
 use crate::core::quota::{bucket_from_used_pct, fetch_oauth_usage_json, parse_reset_rfc3339};
@@ -21,7 +22,7 @@ use crate::core::{
     QuotaGroup, QuotaReport, QuotaWindow, RefreshError, TokenRefresher,
 };
 use crate::infra::fs as infra_fs;
-use crate::infra::http::HttpClient;
+use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
 
 /// macOS Keychain service name used by Claude Code.
 pub const CLAUDE_KEYRING_SERVICE: &str = "Claude Code-credentials";
@@ -41,8 +42,6 @@ const EXPIRES_AT_KEY: &str = "expiresAt";
 const EMAIL_ADDRESS_KEY: &str = "emailAddress";
 const ACCOUNT_UUID_KEY: &str = "accountUuid";
 const ORGANIZATION_UUID_KEY: &str = "organizationUuid";
-const ORGANIZATION_ROLE_KEY: &str = "organizationRole";
-const WORKSPACE_ROLE_KEY: &str = "workspaceRole";
 
 /// Claude Code provider metadata and capability matrix.
 #[derive(Debug, Default, Clone, Copy)]
@@ -151,24 +150,96 @@ pub fn resolve_claude_paths(
     Ok((creds_path, claude_json_path))
 }
 
+/// Derives the macOS Keychain service name used by Claude Code.
+///
+/// When `config_dir` (e.g. `CLAUDE_CONFIG_DIR`) is present and non-empty after
+/// trimming whitespace, appends the first 8 lowercase hex chars of
+/// `SHA-256(config_dir)` (`Claude Code-credentials-<hash>`).
+pub fn claude_keychain_service(config_dir: Option<&OsStr>) -> String {
+    let Some(val) =
+        config_dir.filter(|v| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty()))
+    else {
+        return CLAUDE_KEYRING_SERVICE.to_owned();
+    };
+    let bytes = val
+        .to_str()
+        .map_or_else(|| val.as_encoded_bytes(), |s| s.trim().as_bytes());
+    let digest = Sha256::digest(bytes);
+    let hex_digest = hex::encode(digest);
+    let short_hash = hex_digest.get(..8).unwrap_or(hex_digest.as_str());
+    format!("{CLAUDE_KEYRING_SERVICE}-{short_hash}")
+}
+
+/// Resolves the Keychain account name by picking the first non-empty trimmed
+/// candidate from `USER`, `LOGNAME`, or the OS username, falling back to `"claude"`.
+pub fn resolve_claude_keychain_user(
+    user_env: Option<&str>,
+    logname_env: Option<&str>,
+    os_user: Option<&str>,
+) -> String {
+    for candidate in [user_env, logname_env, os_user] {
+        if let Some(trimmed) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            return trimmed.to_owned();
+        }
+    }
+    "claude".to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_keychain_user() -> String {
+    let user_env = std::env::var("USER").ok();
+    let logname_env = std::env::var("LOGNAME").ok();
+    let has_env = [user_env.as_deref(), logname_env.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty());
+    let os_user = if has_env {
+        None
+    } else {
+        std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                dirs::home_dir()
+                    .and_then(|home| home.file_name().map(|n| n.to_string_lossy().into_owned()))
+            })
+    };
+    resolve_claude_keychain_user(
+        user_env.as_deref(),
+        logname_env.as_deref(),
+        os_user.as_deref(),
+    )
+}
+
+fn encode_credentials_for_backend(
+    backend: &CredentialBackend,
+    root: &Map<String, Value>,
+) -> Result<Vec<u8>, AppError> {
+    match backend {
+        CredentialBackend::File { .. } => Ok(serde_json::to_vec_pretty(root)?),
+        CredentialBackend::Keychain { .. } => Ok(serde_json::to_vec(root)?),
+    }
+}
+
 impl ClaudeCredentialStore {
     /// Constructs a store targeting the platform's default Claude Code locations,
     /// honoring `CLAUDE_CONFIG_DIR` when set and non-empty.
     pub fn default_paths() -> Result<Self, AppError> {
-        let (creds_path, claude_json_path) = resolve_claude_paths(
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
-            dirs::home_dir(),
-        )?;
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let (creds_path, claude_json_path) =
+            resolve_claude_paths(config_dir.as_deref(), dirs::home_dir())?;
 
         #[cfg(target_os = "macos")]
         {
             drop(creds_path);
-            let user = std::env::var("USER").unwrap_or_else(|_| "claude".to_owned());
+            let service = claude_keychain_service(config_dir.as_deref());
+            let user = resolve_macos_keychain_user();
             Ok(Self {
-                backend: CredentialBackend::Keychain {
-                    service: CLAUDE_KEYRING_SERVICE.to_owned(),
-                    user,
-                },
+                backend: CredentialBackend::Keychain { service, user },
                 claude_json_path,
             })
         }
@@ -289,6 +360,20 @@ impl ClaudeCredentialStore {
         }
     }
 
+    fn acquire_store_locks(
+        &self,
+    ) -> Result<(Option<infra_fs::FileLock>, infra_fs::FileLock), AppError> {
+        let creds_lock = match &self.backend {
+            CredentialBackend::File { creds_path } => Some(infra_fs::FileLock::acquire(
+                &infra_fs::sidecar_lock_path(creds_path),
+            )?),
+            CredentialBackend::Keychain { .. } => None,
+        };
+        let claude_json_lock =
+            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+        Ok((creds_lock, claude_json_lock))
+    }
+
     fn resolve_account_id(
         oauth_account: Option<&Value>,
         oauth_obj: &Map<String, Value>,
@@ -314,6 +399,18 @@ impl ClaudeCredentialStore {
 impl CredentialStore for ClaudeCredentialStore {
     fn read_active(&self, provider: ProviderKind) -> Result<Option<ActiveCredential>, AppError> {
         ensure_claude_provider(provider)?;
+
+        // Avoid creating `~/.claude/` on machines where neither credentials nor lock exist.
+        if let CredentialBackend::File { creds_path } = &self.backend
+            && !creds_path.exists()
+            && !infra_fs::sidecar_lock_path(creds_path).exists()
+        {
+            return Ok(None);
+        }
+
+        // Acquire locks in the exact same deterministic order as `write_active()` so
+        // concurrent readers never observe mismatched tokens and `oauthAccount`.
+        let _locks = self.acquire_store_locks()?;
 
         let Some(raw) = self.read_raw_credentials()? else {
             return Ok(None);
@@ -354,14 +451,7 @@ impl CredentialStore for ClaudeCredentialStore {
 
         // Acquire sidecar locks in deterministic order before reading to prevent
         // concurrent `watch` + `switch` from clobbering `mcpOAuth` or settings.
-        let _creds_lock = match &self.backend {
-            CredentialBackend::File { creds_path } => Some(infra_fs::FileLock::acquire(
-                &infra_fs::sidecar_lock_path(creds_path),
-            )?),
-            CredentialBackend::Keychain { .. } => None,
-        };
-        let _claude_json_lock =
-            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+        let _locks = self.acquire_store_locks()?;
 
         let mut root = match self.read_raw_credentials()? {
             Some(raw) => parse_json_object(&raw, "Claude credentials")?,
@@ -382,7 +472,7 @@ impl CredentialStore for ClaudeCredentialStore {
         // Ensure `.claude.json` (if present) is valid before mutating `.credentials.json`.
         let claude_json_root = read_json_object_if_exists(&self.claude_json_path)?;
 
-        let encoded = serde_json::to_vec_pretty(&Value::Object(root))?;
+        let encoded = encode_credentials_for_backend(&self.backend, &root)?;
         self.write_raw_credentials(&encoded)?;
 
         if let Some(mut cj_root) = claude_json_root {
@@ -420,8 +510,9 @@ fn build_next_oauth_account(
             .get(EMAIL_ADDRESS_KEY)
             .and_then(Value::as_str)
             .map(str::trim);
-        if (saved_email.is_none_or(str::is_empty) || saved_email != Some(account_id.as_str()))
-            && (!account_id.as_str().starts_with("claude-") || account_id.as_str().contains('@'))
+        if (saved_email.is_none_or(|email| {
+            email.is_empty() || !email.eq_ignore_ascii_case(account_id.as_str())
+        })) && (!account_id.as_str().starts_with("claude-") || account_id.as_str().contains('@'))
         {
             restored.insert(
                 EMAIL_ADDRESS_KEY.to_owned(),
@@ -432,16 +523,17 @@ fn build_next_oauth_account(
     }
 
     let mut account_obj = match existing {
-        Some(Value::Object(map)) => map,
+        Some(Value::Object(map))
+            if map
+                .get(EMAIL_ADDRESS_KEY)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|email| email.eq_ignore_ascii_case(account_id.as_str())) =>
+        {
+            map
+        }
         Some(_) | None => Map::new(),
     };
-    let existing_email = account_obj.get(EMAIL_ADDRESS_KEY).and_then(Value::as_str);
-    if existing_email != Some(account_id.as_str()) {
-        account_obj.remove(ACCOUNT_UUID_KEY);
-        account_obj.remove(ORGANIZATION_UUID_KEY);
-        account_obj.remove(ORGANIZATION_ROLE_KEY);
-        account_obj.remove(WORKSPACE_ROLE_KEY);
-    }
     account_obj.insert(
         EMAIL_ADDRESS_KEY.to_owned(),
         Value::String(account_id.as_str().to_owned()),
@@ -652,9 +744,15 @@ impl ClaudeOAuthQuotaFetcher {
 
     /// Builds a fetcher targeting a custom base URL (used by mock-server tests).
     pub fn with_base_url(base_url: &str) -> Result<Self, AppError> {
+        let validated = validate_https_or_loopback_url(base_url)?;
+        if validated.query().is_some() || validated.fragment().is_some() {
+            return Err(AppError::InvalidInput(
+                "Claude API base URL must not contain query or fragment".to_owned(),
+            ));
+        }
         Ok(Self {
             http: HttpClient::new()?.with_max_retries(0),
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: validated.as_str().trim_end_matches('/').to_owned(),
             user_agent: CLAUDE_USAGE_USER_AGENT.to_owned(),
         })
     }
@@ -750,4 +848,86 @@ pub fn parse_claude_usage(
         }],
         fetched_at: now,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn encode_credentials_uses_compact_json_for_keychain_and_pretty_for_file() {
+        let mut root = Map::new();
+        root.insert(
+            CLAUDE_OAUTH_KEY.to_owned(),
+            json!({ "accessToken": "tok-a", "refreshToken": "rt-a" }),
+        );
+
+        let keychain_backend = CredentialBackend::Keychain {
+            service: CLAUDE_KEYRING_SERVICE.to_owned(),
+            user: "alice".to_owned(),
+        };
+        let compact = encode_credentials_for_backend(&keychain_backend, &root).expect("compact");
+        let compact_str = std::str::from_utf8(&compact).expect("utf8");
+        assert!(
+            !compact_str.contains('\n'),
+            "keychain JSON must be single-line compact"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(compact_str).expect("parse compact"),
+            Value::Object(root.clone())
+        );
+
+        let file_backend = CredentialBackend::File {
+            creds_path: PathBuf::from(".credentials.json"),
+        };
+        let pretty = encode_credentials_for_backend(&file_backend, &root).expect("pretty");
+        let pretty_str = std::str::from_utf8(&pretty).expect("utf8");
+        assert!(pretty_str.contains('\n'), "file JSON must remain pretty");
+    }
+
+    #[test]
+    fn claude_keychain_service_hashes_non_empty_config_dir() {
+        assert_eq!(claude_keychain_service(None), CLAUDE_KEYRING_SERVICE);
+        assert_eq!(
+            claude_keychain_service(Some(OsStr::new(""))),
+            CLAUDE_KEYRING_SERVICE
+        );
+        assert_eq!(
+            claude_keychain_service(Some(OsStr::new("   \t"))),
+            CLAUDE_KEYRING_SERVICE
+        );
+
+        let dir = "/Users/alice/.claude-work";
+        let expected_hash = hex::encode(Sha256::digest(dir.as_bytes()));
+        assert_eq!(
+            claude_keychain_service(Some(OsStr::new(dir))),
+            format!("{CLAUDE_KEYRING_SERVICE}-{}", &expected_hash[..8])
+        );
+        assert_eq!(
+            claude_keychain_service(Some(OsStr::new("  /Users/alice/.claude-work  "))),
+            format!("{CLAUDE_KEYRING_SERVICE}-{}", &expected_hash[..8])
+        );
+    }
+
+    #[test]
+    fn resolve_claude_keychain_user_trims_and_falls_back() {
+        assert_eq!(
+            resolve_claude_keychain_user(Some("  alice  "), Some("bob"), Some("os")),
+            "alice"
+        );
+        assert_eq!(
+            resolve_claude_keychain_user(Some("   "), Some("  bob "), Some("os")),
+            "bob"
+        );
+        assert_eq!(
+            resolve_claude_keychain_user(None, Some(""), Some("  carol  ")),
+            "carol"
+        );
+        assert_eq!(
+            resolve_claude_keychain_user(Some(""), Some("   "), None),
+            "claude"
+        );
+    }
 }

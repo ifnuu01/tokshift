@@ -587,3 +587,44 @@ fn cli_usage_codex_live_fetch_skips_api_key_without_network() {
         .unwrap();
     assert!(api_entry["quota"].is_null());
 }
+
+#[test]
+fn quota_fetchers_validate_https_or_loopback_base_urls() {
+    for valid in [
+        "https://api.anthropic.com",
+        "https://chatgpt.com",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+    ] {
+        assert!(
+            ClaudeOAuthQuotaFetcher::with_base_url(valid).is_ok(),
+            "Claude should accept {valid}"
+        );
+        assert!(
+            CodexOAuthQuotaFetcher::with_base_url(valid).is_ok(),
+            "Codex should accept {valid}"
+        );
+    }
+
+    for invalid in [
+        "http://evil.example.com",
+        "http://0.0.0.0:8080",
+        "https://user:pass@api.anthropic.com",
+        "https://api.anthropic.com?token=secret",
+        "https://api.anthropic.com#frag",
+        "https://api.anthropic.com/bad path",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "",
+    ] {
+        assert!(
+            ClaudeOAuthQuotaFetcher::with_base_url(invalid).is_err(),
+            "Claude should reject {invalid:?}"
+        );
+        assert!(
+            CodexOAuthQuotaFetcher::with_base_url(invalid).is_err(),
+            "Codex should reject {invalid:?}"
+        );
+    }
+}
