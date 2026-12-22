@@ -1898,21 +1898,26 @@ fn resolve_vault_check_target(
     Ok((paths.vault.clone(), RuntimeKeyProvider::from_env()?))
 }
 
+fn check_vault_integrity<K: KeyProvider>(vault: &VaultStore<K>) -> Result<VaultIntegrity> {
+    let integrity = vault.try_check_integrity()?;
+    if let VaultIntegrity::Corrupt { reason } = integrity {
+        return Err(AppError::VaultCorrupt(reason).into());
+    }
+    Ok(integrity)
+}
+
 fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
     let (target_path, key_provider) = resolve_vault_check_target(paths, is_isolated_mode())?;
     let mut display_paths = paths.clone();
     display_paths.vault.clone_from(&target_path);
     let vault = VaultStore::new(target_path, key_provider);
-    let integrity = vault.check_integrity();
-    if let VaultIntegrity::Corrupt { reason } = integrity {
-        return Err(AppError::VaultCorrupt(reason).into());
-    }
+    let integrity = check_vault_integrity(&vault)?;
     output::render_vault_check(cli, &display_paths, &integrity)
 }
 
 async fn cmd_update(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
+    let endpoints = UpdateEndpoints::try_from_env_or_default()?;
     let http = HttpClient::new()?;
-    let endpoints = UpdateEndpoints::from_env_or_default();
     let install_method = detect_current_install_method();
     let result = check_for_update(
         &http,
@@ -3212,5 +3217,103 @@ mod tests {
             apply_hidden_prompt_key(&mut buf, make_key(KeyCode::Enter, KeyModifiers::NONE))
                 .expect("enter")
         );
+    }
+
+    struct FailingKeyProvider;
+
+    impl KeyProvider for FailingKeyProvider {
+        fn load_key(&self) -> Result<Option<MasterKey>, AppError> {
+            Err(AppError::Keyring("keyring locked".to_owned()))
+        }
+
+        fn get_or_create_key(&self) -> Result<MasterKey, AppError> {
+            Err(AppError::Keyring("keyring locked".to_owned()))
+        }
+    }
+
+    struct MissingKeyProvider;
+
+    impl KeyProvider for MissingKeyProvider {
+        fn load_key(&self) -> Result<Option<MasterKey>, AppError> {
+            Ok(None)
+        }
+
+        fn get_or_create_key(&self) -> Result<MasterKey, AppError> {
+            Err(AppError::Keyring("missing key".to_owned()))
+        }
+    }
+
+    #[test]
+    fn check_vault_integrity_propagates_keyring_errors_instead_of_corrupt() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault_path = dir.path().join("vault.v3.enc");
+
+        // Missing file reports NotInitialized even if the keyring fails.
+        let missing = VaultStore::new(vault_path.clone(), FailingKeyProvider);
+        assert_eq!(
+            check_vault_integrity(&missing).expect("missing vault"),
+            VaultIntegrity::NotInitialized
+        );
+
+        // Seed a valid encrypted v3 vault.
+        let writer = VaultStore::new(
+            vault_path.clone(),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        writer
+            .upsert(make_record(
+                ProviderKind::Agy,
+                "alice@example.com",
+                Some("at"),
+                Some("rt"),
+                Some(Utc::now() + Duration::hours(1)),
+            ))
+            .expect("seed vault");
+        assert_eq!(
+            check_vault_integrity(&writer).expect("healthy vault"),
+            VaultIntegrity::Healthy { account_count: 1 }
+        );
+
+        // Locked keyring error propagates as AppError::Keyring, not VaultCorrupt.
+        let locked = VaultStore::new(vault_path.clone(), FailingKeyProvider);
+        let locked_err = check_vault_integrity(&locked).expect_err("locked keyring must error");
+        assert!(
+            matches!(
+                locked_err.downcast_ref::<AppError>(),
+                Some(AppError::Keyring(_))
+            ),
+            "expected AppError::Keyring, got {locked_err:?}"
+        );
+        assert_eq!(crate::cli::error_kind(&locked_err), "keyring");
+
+        // Missing keyring key propagates as AppError::Keyring, not VaultCorrupt.
+        let missing_key = VaultStore::new(vault_path, MissingKeyProvider);
+        let missing_key_err =
+            check_vault_integrity(&missing_key).expect_err("missing key must error");
+        assert!(
+            matches!(
+                missing_key_err.downcast_ref::<AppError>(),
+                Some(AppError::Keyring(_))
+            ),
+            "expected AppError::Keyring, got {missing_key_err:?}"
+        );
+        assert_eq!(crate::cli::error_kind(&missing_key_err), "keyring");
+
+        // Genuine corrupt payload still maps to AppError::VaultCorrupt.
+        let corrupt_path = dir.path().join("corrupt.v3.enc");
+        std::fs::write(&corrupt_path, b"not valid json or vault").expect("write corrupt");
+        let corrupt = VaultStore::new(
+            corrupt_path,
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let corrupt_err = check_vault_integrity(&corrupt).expect_err("corrupt vault must error");
+        assert!(
+            matches!(
+                corrupt_err.downcast_ref::<AppError>(),
+                Some(AppError::VaultCorrupt(_))
+            ),
+            "expected AppError::VaultCorrupt, got {corrupt_err:?}"
+        );
+        assert_eq!(crate::cli::error_kind(&corrupt_err), "vaultCorrupt");
     }
 }

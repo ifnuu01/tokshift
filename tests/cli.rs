@@ -556,3 +556,109 @@ fn legacy_v1_migration_does_not_create_temp_plaintext_files() {
         "unexpected temp migration file in {entries:?}"
     );
 }
+
+#[test]
+fn update_check_rejects_invalid_npm_url_override() {
+    let dir = TempDir::new().unwrap();
+
+    cli_cmd(dir.path())
+        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
+        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
+        .env(
+            "TOKSHIFT_UPDATE_NPM_URL",
+            "http://registry.example.com/tokshift/latest",
+        )
+        .args(["update", "--check"])
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains(
+            "insecure http:// URL rejected for non-loopback host",
+        ));
+
+    let json_out = cli_cmd(dir.path())
+        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
+        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
+        .env(
+            "TOKSHIFT_UPDATE_NPM_URL",
+            "http://registry.example.com/tokshift/latest",
+        )
+        .args(["update", "--check", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["status"], "error");
+    assert_eq!(parsed["kind"], "invalidInput");
+    assert!(
+        parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains("insecure http:// URL rejected for non-loopback host")
+    );
+}
+
+#[test]
+fn update_check_rejects_invalid_github_url_override() {
+    let dir = TempDir::new().unwrap();
+
+    cli_cmd(dir.path())
+        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
+        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
+        .env(
+            "TOKSHIFT_UPDATE_GITHUB_URL",
+            "http://api.example.com/repos/latest",
+        )
+        .args(["update", "--check"])
+        .assert()
+        .failure()
+        .stdout(is_empty())
+        .stderr(contains(
+            "insecure http:// URL rejected for non-loopback host",
+        ));
+
+    let json_out = cli_cmd(dir.path())
+        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
+        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
+        .env(
+            "TOKSHIFT_UPDATE_GITHUB_URL",
+            "http://api.example.com/repos/latest",
+        )
+        .args(["update", "--check", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["status"], "error");
+    assert_eq!(parsed["kind"], "invalidInput");
+    assert!(
+        parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains("insecure http:// URL rejected for non-loopback host")
+    );
+
+    let scheme_out = cli_cmd(dir.path())
+        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
+        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
+        .env(
+            "TOKSHIFT_UPDATE_GITHUB_URL",
+            "ftp://api.example.com/repos/latest",
+        )
+        .args(["update", "--check", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let scheme_parsed: Value = serde_json::from_slice(&scheme_out.stdout).unwrap();
+    assert_eq!(scheme_parsed["status"], "error");
+    assert_eq!(scheme_parsed["kind"], "invalidInput");
+    assert!(
+        scheme_parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported URL scheme")
+    );
+}
