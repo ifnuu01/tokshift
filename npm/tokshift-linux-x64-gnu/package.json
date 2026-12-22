@@ -3,6 +3,11 @@
   "version": "3.3.2",
   "description": "Prebuilt Linux x64 (glibc) binary for tokshift",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ifnuu01/tokshift.git",
+    "directory": "npm/tokshift-linux-x64-gnu"
+  },
   "os": [
     "linux"
   ],

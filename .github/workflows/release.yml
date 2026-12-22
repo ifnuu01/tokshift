@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      skip_npm_publish:
+        description: "Skip publishing packages to npm (GitHub Release / dry-run only)"
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,7 +38,7 @@ jobs:
             pkg: tokshift-darwin-x64
             bin: tokshift
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             pkg: tokshift-linux-x64-gnu
             bin: tokshift
           - target: aarch64-unknown-linux-gnu
@@ -71,12 +76,107 @@ jobs:
           path: npm/${{ matrix.pkg }}/bin/
           if-no-files-found: error
 
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify git tag matches Cargo.toml version
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version="$(node <<'EOF'
+          const fs = require('node:fs');
+          const content = fs.readFileSync('Cargo.toml', 'utf8');
+          const pkgSection = content.split(/^\[/m).find((s) => s.startsWith('package]'));
+          const match = pkgSection && pkgSection.match(/^version\s*=\s*"([^"]+)"/m);
+          if (!match) {
+            console.error('Could not parse [package] version from Cargo.toml');
+            process.exit(1);
+          }
+          console.log(match[1]);
+          EOF
+          )"
+          expected_tag="v${cargo_version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "Tag mismatch: ref '${GITHUB_REF_NAME}' != expected '${expected_tag}'"
+            exit 1
+          fi
+          echo "OK: tag ${GITHUB_REF_NAME} matches Cargo.toml version ${cargo_version}."
+
+      - name: Download staged binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: _artifacts
+
+      - name: Prepare standalone release binaries and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _release
+          assets=(
+            "npm-tokshift-win32-x64/tokshift.exe:tokshift-win32-x64.exe:0"
+            "npm-tokshift-darwin-arm64/tokshift:tokshift-darwin-arm64:1"
+            "npm-tokshift-darwin-x64/tokshift:tokshift-darwin-x64:1"
+            "npm-tokshift-linux-x64-gnu/tokshift:tokshift-linux-x64-gnu:1"
+            "npm-tokshift-linux-arm64-gnu/tokshift:tokshift-linux-arm64-gnu:1"
+          )
+          for entry in "${assets[@]}"; do
+            IFS=':' read -r src_rel dest_name is_posix <<< "${entry}"
+            src="_artifacts/${src_rel}"
+            test -f "${src}" || { echo "Missing artifact: ${src}"; exit 1; }
+            cp "${src}" "_release/${dest_name}"
+            if [ "${is_posix}" = "1" ]; then
+              chmod 755 "_release/${dest_name}"
+            fi
+          done
+          (
+            cd _release
+            sha256sum \
+              tokshift-win32-x64.exe \
+              tokshift-darwin-arm64 \
+              tokshift-darwin-x64 \
+              tokshift-linux-x64-gnu \
+              tokshift-linux-arm64-gnu \
+              > SHA256SUMS.txt
+          )
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists; uploading assets with --clobber..."
+            gh release upload "${GITHUB_REF_NAME}" _release/* --clobber
+          else
+            echo "Creating GitHub Release ${GITHUB_REF_NAME}..."
+            gh release create "${GITHUB_REF_NAME}" _release/* \
+              --title "tokshift ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
+
   publish-npm:
     name: Publish npm Packages
     needs: build
     runs-on: ubuntu-latest
     environment: release
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.skip_npm_publish))
     permissions:
       contents: read
       id-token: write
@@ -135,17 +235,36 @@ jobs:
             fi
           done
 
-      - name: Publish platform and root packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Stage README and LICENSE into root npm package
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+          cp README.md npm/tokshift/README.md
+          if [ -f LICENSE ]; then
+            cp LICENSE npm/tokshift/LICENSE
+          fi
+
+      - name: Publish platform and root packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          SKIP_NPM_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_npm_publish || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${SKIP_NPM_PUBLISH}" = "true" ]; then
+            echo "skip_npm_publish input is true; skipping npm publish."
             exit 0
           fi
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN secret is not configured; cannot publish packages to npm."
+            exit 1
+          fi
           for pkg in tokshift-win32-x64 tokshift-darwin-arm64 tokshift-darwin-x64 tokshift-linux-x64-gnu tokshift-linux-arm64-gnu tokshift; do
-            echo "Publishing ${pkg}..."
+            pkg_version="$(node -p "require('./npm/${pkg}/package.json').version")"
+            if published_version="$(npm view "${pkg}@${pkg_version}" version 2>/dev/null)" && [ "${published_version}" = "${pkg_version}" ]; then
+              echo "Skipping ${pkg}@${pkg_version} (already published)."
+              continue
+            fi
+            echo "Publishing ${pkg}@${pkg_version}..."
             (cd "npm/${pkg}" && npm publish --provenance --access public)
           done

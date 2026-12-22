@@ -9,6 +9,8 @@ const CARGO_TOML = path.join(ROOT_DIR, 'Cargo.toml');
 const NPM_DIR = path.join(ROOT_DIR, 'npm');
 
 const ROOT_PKG = 'tokshift';
+const EXPECTED_REPO_TYPE = 'git';
+const EXPECTED_REPO_URL = 'git+https://github.com/ifnuu01/tokshift.git';
 
 const TARGET_MAP = {
   'x86_64-pc-windows-msvc': { pkg: 'tokshift-win32-x64', bin: 'tokshift.exe', posixExec: false },
@@ -56,6 +58,21 @@ function checkVersions() {
     ) {
       mismatches.push(`${relPath}: forbidden "scripts" entries detected`);
     }
+    const repo = data.repository;
+    const expectedDirectory = `npm/${pkgName}`;
+    if (!repo || typeof repo !== 'object' || Array.isArray(repo)) {
+      mismatches.push(`${relPath}: missing or invalid "repository" object`);
+    } else {
+      if (repo.type !== EXPECTED_REPO_TYPE) {
+        mismatches.push(`${relPath}: repository.type "${repo.type}" !== "${EXPECTED_REPO_TYPE}"`);
+      }
+      if (repo.url !== EXPECTED_REPO_URL) {
+        mismatches.push(`${relPath}: repository.url "${repo.url}" !== "${EXPECTED_REPO_URL}"`);
+      }
+      if (repo.directory !== expectedDirectory) {
+        mismatches.push(`${relPath}: repository.directory "${repo.directory}" !== "${expectedDirectory}"`);
+      }
+    }
   }
 
   const { filePath: rootPath, data: rootData } = readPackageJson(ROOT_PKG);
@@ -75,7 +92,7 @@ function checkVersions() {
     process.exit(1);
   }
 
-  console.log(`OK: all ${allPackages.length} npm package.json files and optionalDependencies match Cargo.toml (${expected}).`);
+  console.log(`OK: all ${allPackages.length} npm package.json files, repository metadata, and optionalDependencies match Cargo.toml (${expected}).`);
 }
 
 function stageBinary(target, explicitBinPath) {

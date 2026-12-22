@@ -3,7 +3,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 
 const PLATFORM_PACKAGES = {
   'win32-x64': { pkg: 'tokshift-win32-x64', bin: 'bin/tokshift.exe' },
@@ -12,6 +12,24 @@ const PLATFORM_PACKAGES = {
   'linux-x64': { pkg: 'tokshift-linux-x64-gnu', bin: 'bin/tokshift' },
   'linux-arm64': { pkg: 'tokshift-linux-arm64-gnu', bin: 'bin/tokshift' },
 };
+
+function isLinuxMusl(
+  platform = process.platform,
+  reportFn = process.platform === 'linux' ? () => process.report?.getReport?.() : null,
+) {
+  if (platform !== 'linux' || typeof reportFn !== 'function') {
+    return false;
+  }
+  try {
+    const report = reportFn();
+    if (!report || typeof report !== 'object' || !report.header || typeof report.header !== 'object') {
+      return false;
+    }
+    return !report.header.glibcVersionRuntime;
+  } catch {
+    return false;
+  }
+}
 
 function resolvePlatformPackage(platform = process.platform, arch = process.arch) {
   const key = `${platform}-${arch}`;
@@ -23,6 +41,7 @@ function resolveBinaryPath(
   arch = process.arch,
   resolveFn = require.resolve,
   existsFn = fs.existsSync,
+  muslCheckFn = () => isLinuxMusl(platform),
 ) {
   const entry = resolvePlatformPackage(platform, arch);
   if (!entry) {
@@ -43,6 +62,14 @@ function resolveBinaryPath(
     if (existsFn(localPath)) {
       return { path: localPath };
     }
+    if (platform === 'linux' && muslCheckFn()) {
+      return {
+        error:
+          `tokshift: unsupported Linux libc (musl) on ${platform}-${arch}.\n` +
+          'Prebuilt Linux binaries currently require glibc (e.g. Debian, Ubuntu, Fedora).\n' +
+          'You can still build from source with Rust: cargo install --path .',
+      };
+    }
     return {
       error:
         `tokshift: missing optional platform package "${entry.pkg}" for ${platform}-${arch}.\n` +
@@ -59,22 +86,33 @@ function main() {
     process.exit(1);
   }
 
-  const result = spawnSync(resolved.path, process.argv.slice(2), { stdio: 'inherit' });
-  if (result.error) {
-    process.stderr.write(`tokshift: failed to launch binary (${resolved.path}): ${result.error.message}\n`);
+  const ignoreSigint = () => {};
+  process.on('SIGINT', ignoreSigint);
+
+  const child = spawn(resolved.path, process.argv.slice(2), { stdio: 'inherit' });
+
+  child.on('error', (err) => {
+    process.off('SIGINT', ignoreSigint);
+    const muslHint =
+      err.code === 'ENOENT' && isLinuxMusl()
+        ? '\nNote: prebuilt Linux binaries require glibc; musl environments must build from source (cargo install --path .).'
+        : '';
+    process.stderr.write(`tokshift: failed to launch binary (${resolved.path}): ${err.message}${muslHint}\n`);
     process.exit(1);
-  }
+  });
 
-  if (result.signal) {
-    process.kill(process.pid, result.signal);
-    return;
-  }
-
-  process.exit(result.status ?? 1);
+  child.on('exit', (code, signal) => {
+    process.off('SIGINT', ignoreSigint);
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.exit(code ?? 1);
+  });
 }
 
 if (require.main === module) {
   main();
 }
 
-module.exports = { PLATFORM_PACKAGES, resolvePlatformPackage, resolveBinaryPath };
+module.exports = { PLATFORM_PACKAGES, isLinuxMusl, resolvePlatformPackage, resolveBinaryPath };
