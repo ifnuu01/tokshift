@@ -1299,7 +1299,7 @@ fn has_custom_oauth_client_override_values(
     has_tokshift || has_agy
 }
 
-fn has_custom_oauth_client_override() -> bool {
+pub(super) fn has_custom_oauth_client_override() -> bool {
     let tokshift_id = std::env::var(ENV_OAUTH_CLIENT_ID).ok();
     let agy_id = std::env::var("AGY_CLIENT_ID").ok();
     let agy_secret = std::env::var("AGY_CLIENT_SECRET").ok();
@@ -1349,7 +1349,7 @@ impl<C: CredentialStore> Drop for RestorePreviousActiveGuard<'_, C> {
     }
 }
 
-fn upsert_agy_preserving_display_name<K: KeyProvider>(
+pub(super) fn upsert_agy_preserving_display_name<K: KeyProvider>(
     vault: &VaultStore<K>,
     id: &AccountId,
     source: AccountSource,
@@ -3861,6 +3861,16 @@ mod tests {
             None,
             None,
             Some("agy-secret-only")
+        ));
+        assert!(!has_custom_oauth_client_override_values(
+            None,
+            Some("agy-id"),
+            Some("   ")
+        ));
+        assert!(has_custom_oauth_client_override_values(
+            Some("tokshift-id"),
+            Some("agy-id"),
+            Some("agy-secret")
         ));
     }
 

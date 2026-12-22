@@ -140,6 +140,7 @@ pub enum BgEvent {
     },
     SwitchCompleted {
         account_id: AccountId,
+        severity: BannerSeverity,
         message: String,
     },
     SwitchFailed {
@@ -617,7 +618,7 @@ impl App {
             Action::ConfirmYes => {
                 self.mode = InputMode::Normal;
                 let msg = if provider == ProviderKind::Agy {
-                    "Opening browser to add agy account...".to_owned()
+                    "Running native agy login to add account...".to_owned()
                 } else {
                     format!("Importing active {provider} session...")
                 };
@@ -791,13 +792,14 @@ impl App {
             }
             BgEvent::SwitchCompleted {
                 account_id,
+                severity,
                 message,
             } => {
                 for acc in &mut self.accounts {
                     acc.is_active = acc.id == account_id;
                 }
                 self.last_error = None;
-                self.set_banner(BannerSeverity::Success, message);
+                self.set_banner(severity, message);
             }
             BgEvent::SwitchFailed { account_id, error } => {
                 if let Some(id) = account_id

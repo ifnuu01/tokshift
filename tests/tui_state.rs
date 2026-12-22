@@ -1339,7 +1339,14 @@ fn add_account_modal_flow_and_rendering_for_all_providers() {
         .expect("y action");
         assert_eq!(app.handle_action(yes), Some(BgCommand::AddAccount));
         assert_eq!(app.mode, InputMode::Normal);
-        assert!(app.banner.is_some());
+        let expected_banner = if provider == ProviderKind::Agy {
+            "Running native agy login to add account...".to_owned()
+        } else {
+            format!("Importing active {provider} session...")
+        };
+        let banner = app.banner.as_ref().expect("banner should be set");
+        assert_eq!(banner.severity, BannerSeverity::Info);
+        assert_eq!(banner.message, expected_banner);
 
         // Help modal documents direct add
         app.handle_action(Action::ToggleHelp);
@@ -1407,4 +1414,74 @@ fn orca_reload_modal_renders_clear_scope_folder_basename_and_safety_at_80x24() {
     for (width, height) in [(40_u16, 16_u16), (20, 10)] {
         let _ = render_buffer_snapshot(&mut app, width, height);
     }
+}
+
+#[test]
+fn switch_warning_banner_surfaces_via_state_reloaded_and_switch_completed() {
+    let accounts = vec![
+        make_account(
+            "active@example.com",
+            true,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+        make_account(
+            "legacy@example.com",
+            false,
+            TokenHealth::Healthy {
+                remaining_secs: 3600,
+            },
+            vec![],
+            false,
+        ),
+    ];
+    let mut app = App::new(
+        accounts.clone(),
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+
+    let warn_msg = "Switched to legacy@example.com (warning: legacy non-unified agy credential; re-add via 'tokshift add')".to_owned();
+    app.apply_event(BgEvent::StateReloaded {
+        accounts,
+        running_pids: vec![],
+        message: Some((BannerSeverity::Warning, warn_msg.clone())),
+    });
+    let banner = app.banner.as_ref().expect("warning banner");
+    assert_eq!(banner.severity, BannerSeverity::Warning);
+    assert_eq!(banner.message, warn_msg);
+    assert_eq!(app.last_error, None);
+    let rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 140, 24));
+    assert!(
+        rendered.contains("legacy non-unified agy credential"),
+        "expected warning text in rendered status bar:\n{rendered}"
+    );
+
+    let legacy_id = AccountId::parse("legacy@example.com").unwrap();
+    let fallback_msg =
+        "Switched to legacy@example.com (warning: legacy non-unified agy credential)".to_owned();
+    app.apply_event(BgEvent::SwitchCompleted {
+        account_id: legacy_id.clone(),
+        severity: BannerSeverity::Warning,
+        message: fallback_msg.clone(),
+    });
+    assert!(
+        app.accounts
+            .iter()
+            .find(|a| a.id == legacy_id)
+            .expect("legacy account")
+            .is_active
+    );
+    let banner = app.banner.as_ref().expect("switch completed banner");
+    assert_eq!(banner.severity, BannerSeverity::Warning);
+    assert_eq!(banner.message, fallback_msg);
+    let rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 140, 24));
+    assert!(
+        rendered.contains("legacy non-unified agy credential"),
+        "expected warning text after SwitchCompleted:\n{rendered}"
+    );
 }

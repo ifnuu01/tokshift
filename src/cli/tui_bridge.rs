@@ -18,8 +18,8 @@ use crate::core::guard::{
 };
 use crate::core::live_switch::{
     AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions,
-    ServerReloadOutcome, format_provider_resume_shell_command, reload_orca_pane, run_server_reload,
-    select_orca_target_for_provider,
+    ServerReloadOutcome, format_provider_resume_shell_command, reload_orca_pane,
+    resolve_provider_binary, run_server_reload, select_orca_target_for_provider,
 };
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
@@ -33,7 +33,7 @@ use crate::infra::fs as infra_fs;
 use crate::infra::ide_sqlite;
 use crate::infra::orca::{CliOrcaClient, OrcaClient};
 use crate::infra::process::find_running_processes_by_name;
-use crate::providers::agy::{AgyKeyringStore, BrowserOpenMode};
+use crate::providers::agy::{AgyKeyringStore, AgyNativeLoginMode, BrowserOpenMode};
 use crate::providers::claude::ClaudeCredentialStore;
 use crate::providers::codex::CodexCredentialStore;
 use crate::tui::{AccountView, App, BannerSeverity, BgCommand, BgEvent, TuiOptions};
@@ -1189,6 +1189,48 @@ async fn finalize_refresh_all(
     }
 }
 
+fn format_switch_banner(
+    account_id: &AccountId,
+    server_reload: Option<&ServerReloadOutcome>,
+    warnings: &[String],
+) -> (BannerSeverity, String) {
+    let mut message = format!("Switched to {account_id}");
+    let mut has_warning = false;
+
+    if let Some(outcome) = server_reload {
+        match outcome {
+            ServerReloadOutcome::Reloaded { forced } => {
+                let mode = if *forced { "forced" } else { "wait" };
+                let _ = write!(message, " (agy server reloaded: {mode})");
+            }
+            ServerReloadOutcome::Failed(err) => {
+                has_warning = true;
+                let _ = write!(message, " (warning: agy server reload failed: {err})");
+            }
+            ServerReloadOutcome::SkippedDisabled
+            | ServerReloadOutcome::SkippedUnsupportedProvider
+            | ServerReloadOutcome::SkippedInactive => {}
+        }
+    }
+
+    let trimmed_warnings: Vec<&str> = warnings
+        .iter()
+        .map(|w| w.trim())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !trimmed_warnings.is_empty() {
+        has_warning = true;
+        let _ = write!(message, " (warning: {})", trimmed_warnings.join("; "));
+    }
+
+    let severity = if has_warning {
+        BannerSeverity::Warning
+    } else {
+        BannerSeverity::Success
+    };
+    (severity, message)
+}
+
 async fn handle_switch(
     provider: ProviderKind,
     paths: RuntimePaths,
@@ -1205,38 +1247,38 @@ async fn handle_switch(
             force,
             SwitchSource::Cli,
         )?;
-        let mut message = format!("Switched to {}", outcome.account_id);
-        if provider == ProviderKind::Agy {
+        let server_reload = if provider == ProviderKind::Agy {
             let live_opts = LiveSwitchOptions {
                 force_server_restart: force,
                 ..LiveSwitchOptions::default()
             };
-            match run_server_reload(provider, &live_opts, &AgyServerReloader::default()) {
-                ServerReloadOutcome::Reloaded { forced } => {
-                    let mode = if forced { "forced" } else { "wait" };
-                    let _ = write!(message, " (agy server reloaded: {mode})");
-                }
-                ServerReloadOutcome::Failed(err) => {
-                    let _ = write!(message, " (warning: agy server reload failed: {err})");
-                }
-                ServerReloadOutcome::SkippedDisabled
-                | ServerReloadOutcome::SkippedUnsupportedProvider
-                | ServerReloadOutcome::SkippedInactive => {}
-            }
-        }
+            Some(run_server_reload(
+                provider,
+                &live_opts,
+                &AgyServerReloader::default(),
+            ))
+        } else {
+            None
+        };
+        let (severity, message) = format_switch_banner(
+            &outcome.account_id,
+            server_reload.as_ref(),
+            &outcome.warnings,
+        );
         let snapshot = load_snapshot(provider, &paths, &config).ok();
-        Ok::<_, anyhow::Error>((message, snapshot))
+        Ok::<_, anyhow::Error>((severity, message, snapshot))
     })
     .await;
 
     match res {
-        Ok(Ok((message, Some((accounts, running_pids))))) => BgEvent::StateReloaded {
+        Ok(Ok((severity, message, Some((accounts, running_pids))))) => BgEvent::StateReloaded {
             accounts,
             running_pids,
-            message: Some((BannerSeverity::Success, message)),
+            message: Some((severity, message)),
         },
-        Ok(Ok((message, None))) => BgEvent::SwitchCompleted {
+        Ok(Ok((severity, message, None))) => BgEvent::SwitchCompleted {
             account_id: target_id,
+            severity,
             message,
         },
         Ok(Err(err)) => BgEvent::SwitchFailed {
@@ -1440,7 +1482,121 @@ async fn handle_add_account(
     }
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn run_add_agy_with_shutdown<Fut, Reload>(
+    mut shutdown_rx: watch::Receiver<bool>,
+    login_fut: Fut,
+    label: &str,
+    reload: Reload,
+) -> BgEvent
+where
+    Fut: std::future::Future<Output = Result<AccountId>>,
+    Reload: FnOnce() -> Result<UiSnapshot> + Send + 'static,
+{
+    let login_result = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            return BgEvent::StatusMessage {
+                severity: BannerSeverity::Info,
+                message: "Add account cancelled.".to_owned(),
+            };
+        }
+        res = login_fut => res,
+    };
+
+    match login_result {
+        Ok(id) => {
+            let message = format!("Added account {id} ({label}).");
+            reload_with_banner(
+                reload,
+                BannerSeverity::Success,
+                message.clone(),
+                BgEvent::StatusMessage {
+                    severity: BannerSeverity::Success,
+                    message,
+                },
+            )
+            .await
+        }
+        Err(err) => {
+            let error = format!("Add account failed: {err:#}");
+            reload_with_banner(
+                reload,
+                BannerSeverity::Error,
+                error.clone(),
+                BgEvent::ActionError {
+                    account_id: None,
+                    error,
+                },
+            )
+            .await
+        }
+    }
+}
+
 async fn handle_add_agy_account(
+    paths: RuntimePaths,
+    config: AppConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> BgEvent {
+    if *shutdown_rx.borrow() {
+        return BgEvent::StatusMessage {
+            severity: BannerSeverity::Info,
+            message: "Add account cancelled.".to_owned(),
+        };
+    }
+
+    if !super::commands::has_custom_oauth_client_override() {
+        match spawn_blocking(|| resolve_provider_binary(ProviderKind::Agy)).await {
+            Ok(Ok(binary)) => {
+                let reload_paths = paths.clone();
+                let reload_cfg = config.clone();
+                return run_add_agy_with_shutdown(
+                    shutdown_rx,
+                    Box::pin(super::commands::add_agy_account_with_native_login(
+                        &paths,
+                        &binary,
+                        AgyNativeLoginMode::BackgroundSilent,
+                    )),
+                    "agy login",
+                    move || load_snapshot(ProviderKind::Agy, &reload_paths, &reload_cfg),
+                )
+                .await;
+            }
+            Ok(Err(crate::core::AppError::NotFound(_))) => {
+                tracing::debug!(
+                    "agy binary not found; falling back to built-in OAuth browser login"
+                );
+            }
+            Ok(Err(err)) => {
+                return BgEvent::ActionError {
+                    account_id: None,
+                    error: format!("Add account failed: {err:#}"),
+                };
+            }
+            Err(join_err) => {
+                return BgEvent::ActionError {
+                    account_id: None,
+                    error: format!("Add account task failed: {join_err}"),
+                };
+            }
+        }
+    }
+
+    handle_add_agy_oauth_fallback(paths, config, shutdown_rx).await
+}
+
+async fn handle_add_agy_oauth_fallback(
     paths: RuntimePaths,
     config: AppConfig,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1456,7 +1612,7 @@ async fn handle_add_agy_account(
     };
     let login_result = tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => {
+        () = wait_for_shutdown(&mut shutdown_rx) => {
             return BgEvent::StatusMessage {
                 severity: BannerSeverity::Info,
                 message: "Add account cancelled.".to_owned(),
@@ -1476,14 +1632,13 @@ async fn handle_add_agy_account(
     let id_for_msg = id.clone();
     let saved = spawn_blocking(move || -> Result<UiSnapshot> {
         let vault = open_vault(&paths)?;
-        vault.upsert(AccountRecord {
-            id,
-            provider: ProviderKind::Agy,
-            display_name: None,
-            source: AccountSource::Oauth,
+        super::commands::upsert_agy_preserving_display_name(
+            &vault,
+            &id,
+            AccountSource::Oauth,
             envelope,
-            last_updated: Utc::now(),
-        })?;
+            Utc::now(),
+        )?;
         load_snapshot(ProviderKind::Agy, &paths, &config)
     })
     .await;
@@ -1889,5 +2044,176 @@ mod tests {
             Some(&orig.id)
         );
         assert!(!coord.path().exists());
+    }
+
+    #[test]
+    fn format_switch_banner_surfaces_warnings_and_reload_status() {
+        let id = AccountId::parse("alice@example.com").expect("valid id");
+
+        let (sev, msg) = format_switch_banner(&id, None, &[]);
+        assert_eq!(sev, BannerSeverity::Success);
+        assert_eq!(msg, "Switched to alice@example.com");
+
+        let (sev, msg) = format_switch_banner(
+            &id,
+            Some(&ServerReloadOutcome::Reloaded { forced: false }),
+            &[],
+        );
+        assert_eq!(sev, BannerSeverity::Success);
+        assert_eq!(
+            msg,
+            "Switched to alice@example.com (agy server reloaded: wait)"
+        );
+
+        let (sev, msg) = format_switch_banner(
+            &id,
+            Some(&ServerReloadOutcome::Reloaded { forced: true }),
+            &[],
+        );
+        assert_eq!(sev, BannerSeverity::Success);
+        assert_eq!(
+            msg,
+            "Switched to alice@example.com (agy server reloaded: forced)"
+        );
+
+        let (sev, msg) = format_switch_banner(
+            &id,
+            Some(&ServerReloadOutcome::Failed("rpc timeout".to_owned())),
+            &[],
+        );
+        assert_eq!(sev, BannerSeverity::Warning);
+        assert!(msg.contains("warning: agy server reload failed: rpc timeout"));
+
+        let legacy_warn = "legacy non-unified agy credential; re-add via 'tokshift add'".to_owned();
+        let (sev, msg) = format_switch_banner(&id, None, std::slice::from_ref(&legacy_warn));
+        assert_eq!(sev, BannerSeverity::Warning);
+        assert!(msg.contains(&legacy_warn));
+
+        let (sev, msg) = format_switch_banner(
+            &id,
+            Some(&ServerReloadOutcome::Reloaded { forced: false }),
+            &legacy_warn
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(sev, BannerSeverity::Warning);
+        assert!(msg.contains("agy server reloaded: wait"));
+        assert!(msg.contains(&legacy_warn));
+
+        let (sev, msg) = format_switch_banner(&id, None, &["   ".to_owned(), String::new()]);
+        assert_eq!(sev, BannerSeverity::Success);
+        assert_eq!(msg, "Switched to alice@example.com");
+    }
+
+    #[tokio::test]
+    async fn run_add_agy_with_shutdown_reloads_on_success_cancels_on_shutdown_and_surfaces_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Success reloads snapshot and emits BannerSeverity::Success.
+        let (_tx, rx) = watch::channel(false);
+        let id = AccountId::parse("alice@example.com").expect("valid id");
+        let ok_event = run_add_agy_with_shutdown(rx, async move { Ok(id) }, "agy login", || {
+            Ok((Vec::new(), vec![101]))
+        })
+        .await;
+        match ok_event {
+            BgEvent::StateReloaded {
+                running_pids,
+                message: Some((BannerSeverity::Success, msg)),
+                ..
+            } => {
+                assert_eq!(running_pids, vec![101]);
+                assert_eq!(msg, "Added account alice@example.com (agy login).");
+            }
+            other => panic!("expected StateReloaded(Success), got {other:?}"),
+        }
+
+        // 2. Sending shutdown=true while login is pending drops future and skips reload.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_guard = DropFlag(Arc::clone(&dropped));
+        let reload_hits = Arc::new(AtomicUsize::new(0));
+        let reload_hits_cb = Arc::clone(&reload_hits);
+        let (tx, rx) = watch::channel(false);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let task = tokio::spawn(run_add_agy_with_shutdown(
+            rx,
+            async move {
+                let _guard = drop_guard;
+                let _ = started_tx.send(());
+                std::future::pending::<Result<AccountId>>().await
+            },
+            "agy login",
+            move || {
+                reload_hits_cb.fetch_add(1, Ordering::SeqCst);
+                Ok((Vec::new(), Vec::new()))
+            },
+        ));
+        started_rx.await.expect("login started");
+        tx.send(true).expect("send shutdown");
+        let cancelled_event = task.await.expect("task joined");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "login future must be dropped on shutdown"
+        );
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+        match cancelled_event {
+            BgEvent::StatusMessage {
+                severity: BannerSeverity::Info,
+                message,
+            } => assert_eq!(message, "Add account cancelled."),
+            other => panic!("expected StatusMessage(Info, cancelled), got {other:?}"),
+        }
+
+        // 3. Pre-signaled shutdown=true cancels immediately without running login.
+        let (tx, rx) = watch::channel(true);
+        drop(tx);
+        let polled = Arc::new(AtomicBool::new(false));
+        let polled_cb = Arc::clone(&polled);
+        let pre_cancelled = run_add_agy_with_shutdown(
+            rx,
+            async move {
+                polled_cb.store(true, Ordering::SeqCst);
+                Err(anyhow::anyhow!("should not run"))
+            },
+            "agy login",
+            || Ok((Vec::new(), Vec::new())),
+        )
+        .await;
+        assert!(!polled.load(Ordering::SeqCst));
+        assert!(matches!(
+            pre_cancelled,
+            BgEvent::StatusMessage {
+                severity: BannerSeverity::Info,
+                ..
+            }
+        ));
+
+        // 4. Error emits StateReloaded with BannerSeverity::Error.
+        let (_tx, rx) = watch::channel(false);
+        let err_event = run_add_agy_with_shutdown(
+            rx,
+            async { Err(anyhow::anyhow!("login exited with 1")) },
+            "agy login",
+            || Ok((Vec::new(), Vec::new())),
+        )
+        .await;
+        match err_event {
+            BgEvent::StateReloaded {
+                message: Some((BannerSeverity::Error, msg)),
+                ..
+            } => {
+                assert!(msg.contains("Add account failed: login exited with 1"));
+            }
+            other => panic!("expected StateReloaded(Error), got {other:?}"),
+        }
     }
 }
