@@ -490,21 +490,25 @@ impl CredentialStore for ClaudeCredentialStore {
     }
 }
 
+fn claude_oauth_account_meta(envelope: &CredentialEnvelope) -> Option<&Map<String, Value>> {
+    envelope
+        .extra
+        .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
+        .and_then(Value::as_object)
+        .or_else(|| {
+            envelope
+                .extra
+                .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+                .and_then(Value::as_object)
+        })
+}
+
 fn build_next_oauth_account(
     existing: Option<Value>,
     account_id: &AccountId,
     envelope: &CredentialEnvelope,
 ) -> Map<String, Value> {
-    if let Some(Value::Object(saved)) =
-        envelope
-            .extra
-            .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            .or_else(|| {
-                envelope
-                    .extra
-                    .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            })
-    {
+    if let Some(saved) = claude_oauth_account_meta(envelope) {
         let mut restored = saved.clone();
         let saved_email = restored
             .get(EMAIL_ADDRESS_KEY)
@@ -699,15 +703,7 @@ pub fn claude_placeholder_account_id(envelope: &CredentialEnvelope) -> Option<Ac
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let from_meta = envelope
-        .extra
-        .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
-        .or_else(|| {
-            envelope
-                .extra
-                .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
-        })
-        .and_then(Value::as_object)
+    let from_meta = claude_oauth_account_meta(envelope)
         .and_then(|obj| obj.get(ACCOUNT_UUID_KEY))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -929,5 +925,119 @@ mod tests {
             resolve_claude_keychain_user(Some(""), Some("   "), None),
             "claude"
         );
+    }
+
+    #[test]
+    fn claude_oauth_account_meta_falls_back_when_current_is_null_or_non_object() {
+        let legacy = json!({
+            "emailAddress": "legacy@example.com",
+            "accountUuid": "legacy-uuid"
+        });
+        let current = json!({
+            "emailAddress": "current@example.com",
+            "accountUuid": "current-uuid"
+        });
+
+        for bad in [
+            Value::Null,
+            json!("bad"),
+            json!(42),
+            json!(true),
+            json!(["x"]),
+        ] {
+            let mut extra = Map::new();
+            extra.insert(CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(), bad.clone());
+            extra.insert(
+                LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(),
+                legacy.clone(),
+            );
+            let envelope = CredentialEnvelope {
+                extra,
+                ..CredentialEnvelope::default()
+            };
+            assert_eq!(
+                claude_oauth_account_meta(&envelope).cloned(),
+                legacy.as_object().cloned(),
+                "expected legacy fallback when current meta is {bad:?}"
+            );
+        }
+
+        // Current valid object takes precedence over legacy object.
+        let mut both_extra = Map::new();
+        both_extra.insert(CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(), current.clone());
+        both_extra.insert(
+            LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(),
+            legacy.clone(),
+        );
+        let both_envelope = CredentialEnvelope {
+            extra: both_extra,
+            ..CredentialEnvelope::default()
+        };
+        assert_eq!(
+            claude_oauth_account_meta(&both_envelope).cloned(),
+            current.as_object().cloned()
+        );
+
+        // Both non-objects or absent return None.
+        let mut neither_extra = Map::new();
+        neither_extra.insert(CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(), Value::Null);
+        neither_extra.insert(
+            LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(),
+            json!("not-an-object"),
+        );
+        assert!(
+            claude_oauth_account_meta(&CredentialEnvelope {
+                extra: neither_extra,
+                ..CredentialEnvelope::default()
+            })
+            .is_none()
+        );
+        assert!(claude_oauth_account_meta(&CredentialEnvelope::default()).is_none());
+    }
+
+    #[test]
+    fn build_next_oauth_account_falls_back_to_legacy_meta_when_current_is_non_object() {
+        let account_id = AccountId::parse("alice@example.com").expect("valid account id");
+        let legacy = json!({
+            "emailAddress": "alice@example.com",
+            "accountUuid": "legacy-uuid",
+            "organizationUuid": "legacy-org",
+            "organizationRole": "admin"
+        });
+        let current = json!({
+            "emailAddress": "alice@example.com",
+            "accountUuid": "current-uuid",
+            "organizationUuid": "current-org",
+            "organizationRole": "owner"
+        });
+
+        for bad in [Value::Null, json!("bad"), json!(123), json!(["a"])] {
+            let mut extra = Map::new();
+            extra.insert(CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(), bad.clone());
+            extra.insert(
+                LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(),
+                legacy.clone(),
+            );
+            let envelope = CredentialEnvelope {
+                extra,
+                ..CredentialEnvelope::default()
+            };
+            let result = build_next_oauth_account(None, &account_id, &envelope);
+            assert_eq!(
+                Value::Object(result),
+                legacy,
+                "expected legacy oauthAccount when current meta is {bad:?}"
+            );
+        }
+
+        let mut both_extra = Map::new();
+        both_extra.insert(CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(), current.clone());
+        both_extra.insert(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY.to_owned(), legacy);
+        let both_envelope = CredentialEnvelope {
+            extra: both_extra,
+            ..CredentialEnvelope::default()
+        };
+        let result = build_next_oauth_account(None, &account_id, &both_envelope);
+        assert_eq!(Value::Object(result), current);
     }
 }

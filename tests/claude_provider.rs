@@ -19,7 +19,8 @@ use tokshift::core::{
 use tokshift::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
 use tokshift::providers::claude::{
     CLAUDE_KEYRING_SERVICE, CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore,
-    ClaudeProvider, NoopClaudeRefresher, claude_keychain_service, resolve_claude_keychain_user,
+    ClaudeProvider, LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY, NoopClaudeRefresher,
+    claude_keychain_service, claude_placeholder_account_id, resolve_claude_keychain_user,
     resolve_claude_paths,
 };
 use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
@@ -994,4 +995,120 @@ fn resolve_claude_paths_preserves_non_utf8_config_dir() {
         resolved,
         (base.join(".credentials.json"), base.join(".claude.json"))
     );
+}
+
+#[test]
+fn write_active_falls_back_to_legacy_meta_when_current_meta_is_null_or_non_object() {
+    let env = TestEnv::new();
+    let now = Utc::now();
+    let projects = json!({ "/repo": { "allowedTools": ["Read"] } });
+    TestEnv::write_json(
+        &env.claude_json_path,
+        &json!({
+            "oauthAccount": { "emailAddress": "seed@example.com" },
+            "projects": projects
+        }),
+    );
+
+    let alice_id = AccountId::parse("alice@example.com").expect("alice");
+    let legacy_account = json!({
+        "emailAddress": "alice@example.com",
+        "accountUuid": "legacy-uuid-alice",
+        "organizationUuid": "legacy-org-alice",
+        "organizationRole": "admin"
+    });
+
+    for bad in [
+        Value::Null,
+        json!("not-an-object"),
+        json!(123),
+        json!(["a"]),
+    ] {
+        let envelope = CredentialEnvelope {
+            access_token: Some(SecretString::from("sk-ant-oat-alice")),
+            refresh_token: Some(SecretString::from("sk-ant-ort-alice")),
+            id_token: None,
+            expiry: Some(now + Duration::hours(1)),
+            extra: extra_with(&[
+                (CLAUDE_OAUTH_ACCOUNT_META_KEY, bad.clone()),
+                (
+                    LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY,
+                    legacy_account.clone(),
+                ),
+            ]),
+        };
+
+        env.store()
+            .write_active(ProviderKind::Claude, &alice_id, &envelope)
+            .expect("write_active should fall back to legacy meta");
+
+        let cj = TestEnv::read_json(&env.claude_json_path);
+        assert_eq!(
+            cj["oauthAccount"], legacy_account,
+            "current meta {bad:?} must fall back to legacy oauthAccount"
+        );
+        assert_eq!(cj["projects"], projects);
+
+        let creds = TestEnv::read_json(&env.creds_path);
+        assert!(
+            creds[CLAUDE_OAUTH_KEY]
+                .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
+                .is_none()
+        );
+        assert!(
+            creds[CLAUDE_OAUTH_KEY]
+                .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn claude_placeholder_account_id_falls_back_to_legacy_meta_when_current_meta_is_null_or_non_object()
+{
+    let legacy = json!({ "accountUuid": "legacy-uuid-123" });
+    for bad in [Value::Null, json!("corrupt"), json!(99), json!([1, 2])] {
+        let envelope = CredentialEnvelope {
+            extra: extra_with(&[
+                (CLAUDE_OAUTH_ACCOUNT_META_KEY, bad.clone()),
+                (LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY, legacy.clone()),
+            ]),
+            ..CredentialEnvelope::default()
+        };
+        assert_eq!(
+            claude_placeholder_account_id(&envelope)
+                .as_ref()
+                .map(AccountId::as_str),
+            Some("claude-legacy-uuid-123"),
+            "current meta {bad:?} must fall back to legacy accountUuid"
+        );
+    }
+
+    // Current valid object takes precedence over legacy object.
+    let both = CredentialEnvelope {
+        extra: extra_with(&[
+            (
+                CLAUDE_OAUTH_ACCOUNT_META_KEY,
+                json!({ "accountUuid": "current-uuid" }),
+            ),
+            (LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY, legacy),
+        ]),
+        ..CredentialEnvelope::default()
+    };
+    assert_eq!(
+        claude_placeholder_account_id(&both)
+            .as_ref()
+            .map(AccountId::as_str),
+        Some("claude-current-uuid")
+    );
+
+    // Non-object in both keys with no top-level accountUuid returns None.
+    let neither = CredentialEnvelope {
+        extra: extra_with(&[
+            (CLAUDE_OAUTH_ACCOUNT_META_KEY, Value::Null),
+            (LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY, json!(42)),
+        ]),
+        ..CredentialEnvelope::default()
+    };
+    assert!(claude_placeholder_account_id(&neither).is_none());
 }
