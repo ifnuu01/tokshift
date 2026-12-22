@@ -39,10 +39,19 @@ pub const DEFAULT_ORCA_RELOAD_DELAY: Duration = Duration::from_millis(2000);
 const ORCA_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum time to poll for `agent_identity` clearing after sending `/exit`.
-const ORCA_EXIT_MAX_WAIT: Duration = Duration::from_secs(6);
+const ORCA_EXIT_MAX_WAIT: Duration = Duration::from_secs(8);
+
+/// Elapsed time after `/exit` before retrying one carriage return if still running.
+const ORCA_EXIT_ENTER_RETRY_AFTER: Duration = Duration::from_millis(1500);
 
 /// Extra settle delay after `agent_identity` clears so the shell prompt is ready.
 const ORCA_PROMPT_SETTLE_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy)]
+enum ExitWaitMode {
+    PollAgentIdentity,
+    FixedDelay,
+}
 
 /// Maximum allowed length (in bytes) for a conversation or session ID.
 pub const MAX_CONVERSATION_ID_LEN: usize = 256;
@@ -521,9 +530,12 @@ pub fn select_orca_target<'a>(
     select_orca_target_for_provider(terminals, None, caller_handle, current_workspace)
 }
 
-/// Selects a single unambiguous interactive Orca pane, preferring panes matching
-/// `current_workspace` and then narrowing by `provider`'s `agent_identity` when
-/// at least one matching candidate exists.
+/// Selects a single unambiguous interactive Orca pane, strictly filtering to
+/// panes matching `provider`'s `agent_identity` when `provider` is `Some(...)`
+/// and then preferring panes matching `current_workspace`.
+///
+/// When `provider` is `Some(...)`, plain shells and other agents are never
+/// selected as a fallback.
 pub fn select_orca_target_for_provider<'a>(
     terminals: &'a [OrcaTerminal],
     provider: Option<ProviderKind>,
@@ -535,14 +547,28 @@ pub fn select_orca_target_for_provider<'a>(
         .filter(|term| is_safe_interactive_target(term, caller_handle))
         .collect();
 
-    if safe_candidates.is_empty() {
-        return Err(AppError::NotFound(
-            "no safe interactive Orca terminal pane found; pass `--orca-terminal <HANDLE>` to target a pane explicitly".to_owned(),
-        ));
-    }
-
-    let workspace_narrowed: Vec<&'a OrcaTerminal> = if let Some(workspace) = current_workspace {
+    let eligible_candidates: Vec<&'a OrcaTerminal> = if let Some(target_provider) = provider {
         let matches: Vec<&'a OrcaTerminal> = safe_candidates
+            .into_iter()
+            .filter(|term| terminal_matches_provider(term, target_provider))
+            .collect();
+        if matches.is_empty() {
+            return Err(AppError::NotFound(format!(
+                "no live {target_provider} agent pane found in Orca (only panes actively running {target_provider} are eligible; plain shells and other agents are never touched)"
+            )));
+        }
+        matches
+    } else {
+        if safe_candidates.is_empty() {
+            return Err(AppError::NotFound(
+                "no safe interactive Orca terminal pane found; pass `--orca-terminal <HANDLE>` to target a pane explicitly".to_owned(),
+            ));
+        }
+        safe_candidates
+    };
+
+    let preferred: Vec<&'a OrcaTerminal> = if let Some(workspace) = current_workspace {
+        let matches: Vec<&'a OrcaTerminal> = eligible_candidates
             .iter()
             .copied()
             .filter(|term| {
@@ -552,27 +578,12 @@ pub fn select_orca_target_for_provider<'a>(
             })
             .collect();
         if matches.is_empty() {
-            safe_candidates
+            eligible_candidates
         } else {
             matches
         }
     } else {
-        safe_candidates
-    };
-
-    let preferred: Vec<&'a OrcaTerminal> = if let Some(target_provider) = provider {
-        let matches: Vec<&'a OrcaTerminal> = workspace_narrowed
-            .iter()
-            .copied()
-            .filter(|term| terminal_matches_provider(term, target_provider))
-            .collect();
-        if matches.is_empty() {
-            workspace_narrowed
-        } else {
-            matches
-        }
-    } else {
-        workspace_narrowed
+        eligible_candidates
     };
 
     if let [single] = preferred.as_slice() {
@@ -690,9 +701,20 @@ pub fn reload_orca_pane<O: OrcaClient>(
         )
     };
 
-    client.send_command(&target_handle, "/exit")?;
+    client.send_exit(&target_handle)?;
     if !opts.delay.is_zero() {
-        wait_for_orca_exit_ready(client, &target_handle, had_agent_identity, opts.delay);
+        let wait_mode = if had_agent_identity {
+            ExitWaitMode::PollAgentIdentity
+        } else {
+            ExitWaitMode::FixedDelay
+        };
+        wait_for_orca_exit_ready(
+            client,
+            &target_handle,
+            wait_mode,
+            opts.delay,
+            &resume_command,
+        )?;
     }
     client.send_command(&target_handle, &resume_command)?;
 
@@ -705,40 +727,58 @@ pub fn reload_orca_pane<O: OrcaClient>(
 fn wait_for_orca_exit_ready<O: OrcaClient>(
     client: &O,
     target_handle: &str,
-    had_agent_identity: bool,
+    wait_mode: ExitWaitMode,
     fallback_delay: Duration,
-) {
-    if !had_agent_identity {
+    resume_command: &str,
+) -> Result<(), AppError> {
+    if matches!(wait_mode, ExitWaitMode::FixedDelay) {
         thread::sleep(fallback_delay);
-        return;
+        return Ok(());
     }
 
     let started = Instant::now();
     let max_wait = ORCA_EXIT_MAX_WAIT.max(fallback_delay);
+    let mut retried_enter = false;
     let mut cleared = false;
 
     while started.elapsed() < max_wait {
         thread::sleep(ORCA_EXIT_POLL_INTERVAL);
         let Ok(terminals) = client.list_terminals() else {
-            let remaining = fallback_delay.saturating_sub(started.elapsed());
-            if !remaining.is_zero() {
-                thread::sleep(remaining);
-            }
-            return;
+            continue;
         };
-        let still_running_agent = terminals
-            .iter()
-            .find(|t| t.handle == target_handle)
-            .is_some_and(has_non_empty_agent_identity);
-        if !still_running_agent {
-            cleared = true;
-            break;
+        match terminals.iter().find(|t| t.handle == target_handle) {
+            Some(term) if has_non_empty_agent_identity(term) => {
+                if !retried_enter && started.elapsed() >= ORCA_EXIT_ENTER_RETRY_AFTER {
+                    retried_enter = true;
+                    if let Err(err) = client.send_enter(target_handle) {
+                        tracing::debug!(
+                            handle = target_handle,
+                            error = %err,
+                            "retry send_enter after /exit failed"
+                        );
+                    }
+                }
+            }
+            Some(_) => {
+                cleared = true;
+                break;
+            }
+            None => {
+                return Err(AppError::Transient(format!(
+                    "target Orca pane {target_handle} disappeared after /exit; aborted sending `{resume_command}`"
+                )));
+            }
         }
     }
 
-    if cleared {
-        thread::sleep(ORCA_PROMPT_SETTLE_DELAY);
+    if !cleared {
+        return Err(AppError::Transient(format!(
+            "target agent in {target_handle} did not exit after /exit; aborted sending `{resume_command}` to avoid typing into active chat"
+        )));
     }
+
+    thread::sleep(ORCA_PROMPT_SETTLE_DELAY);
+    Ok(())
 }
 
 /// User-requested live switching options bundled across all three modes.

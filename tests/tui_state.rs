@@ -1278,7 +1278,7 @@ fn ui_truncate_is_display_width_aware_for_cjk_and_emoji() {
 #[test]
 fn add_account_modal_flow_and_rendering_for_all_providers() {
     for (provider, expected_snippet) in [
-        (ProviderKind::Agy, "Google OAuth"),
+        (ProviderKind::Agy, "agy login"),
         (ProviderKind::Claude, "active CLI session"),
         (ProviderKind::Codex, "active CLI session"),
     ] {
@@ -1309,6 +1309,9 @@ fn add_account_modal_flow_and_rendering_for_all_providers() {
         let modal = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
         assert!(modal.contains("Confirm Add Account"));
         assert!(modal.contains(expected_snippet));
+        if provider == ProviderKind::Agy {
+            assert!(modal.contains("Backs up"));
+        }
         assert!(modal.contains("[y/N]"));
 
         // Cancel with n
@@ -1342,5 +1345,66 @@ fn add_account_modal_flow_and_rendering_for_all_providers() {
         app.handle_action(Action::ToggleHelp);
         let help = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
         assert!(help.contains("Add account [y/N]"));
+    }
+}
+
+#[test]
+fn orca_reload_modal_renders_clear_scope_folder_basename_and_safety_at_80x24() {
+    let mut app = App::new(
+        vec![],
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    app.apply_event(BgEvent::OrcaReloadCandidate {
+        handle: "term_65488770-3b09-47a7-aa9a-e636cf15ed57".to_owned(),
+        title: r"C:\Program Files\PowerShell\7\pwsh.exe".to_owned(),
+        workspace_path: Some(r"C:\Users\dev\projects\tokshift".to_owned()),
+        agent_identity: Some("antigravity".to_owned()),
+        resume_command: "agy -c".to_owned(),
+    });
+
+    let rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
+    assert!(rendered.contains("Confirm Orca Reload"), "{rendered}");
+    assert!(rendered.contains("1 pane ONLY"), "{rendered}");
+    assert!(rendered.contains("antigravity"), "{rendered}");
+    assert!(
+        rendered.contains(r"C:\Users\dev\projects\tokshift"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("pwsh.exe"), "{rendered}");
+    assert!(
+        !rendered.contains(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        "expected executable basename only:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("exit -> wait for shell -> run 'agy -c'"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("NOT be touched"), "{rendered}");
+    assert!(rendered.contains("Proceed? [y/N]"), "{rendered}");
+
+    // cmd.exe title reduces to basename cleanly and long folder keeps its tail.
+    app.mode = InputMode::Normal;
+    app.apply_event(BgEvent::OrcaReloadCandidate {
+        handle: "term_cmd_1".to_owned(),
+        title: r"C:\Windows\System32\cmd.exe".to_owned(),
+        workspace_path: Some(
+            r"C:\Users\very-long-user-name\workspaces\organization\repositories\tokshift-main-branch"
+                .to_owned(),
+        ),
+        agent_identity: Some("antigravity".to_owned()),
+        resume_command: "agy -c".to_owned(),
+    });
+    let cmd_rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
+    assert!(cmd_rendered.contains("cmd.exe"), "{cmd_rendered}");
+    assert!(
+        cmd_rendered.contains("tokshift-main-branch"),
+        "{cmd_rendered}"
+    );
+
+    // Narrow viewports render without panicking.
+    for (width, height) in [(40_u16, 16_u16), (20, 10)] {
+        let _ = render_buffer_snapshot(&mut app, width, height);
     }
 }

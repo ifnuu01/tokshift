@@ -35,6 +35,32 @@ const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
 /// Poll interval while waiting for a child process with timeout.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
+/// Delay between sending raw `/exit` and raw `\r` to an Orca terminal pane.
+const ORCA_EXIT_ENTER_DELAY: Duration = Duration::from_millis(150);
+
+/// Hardcoded raw control sequences permitted without `--enter`.
+#[derive(Debug, Clone, Copy)]
+enum RawControlSequence {
+    ExitCommand,
+    CarriageReturn,
+}
+
+impl RawControlSequence {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExitCommand => "/exit",
+            Self::CarriageReturn => "\r",
+        }
+    }
+}
+
+/// Controls whether `orca terminal send` appends `--enter`.
+#[derive(Debug, Clone, Copy)]
+enum SendEnterMode {
+    WithEnter,
+    Raw,
+}
+
 /// Windows process creation flag preventing a flashing console window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -154,6 +180,16 @@ pub trait OrcaClient: Send + Sync {
 
     /// Sends `text` followed by Enter to the specified Orca terminal handle.
     fn send_command(&self, handle: &str, text: &str) -> Result<(), AppError>;
+
+    /// Sends `/exit` to terminate an interactive CLI agent in the target pane.
+    fn send_exit(&self, handle: &str) -> Result<(), AppError> {
+        self.send_command(handle, "/exit")
+    }
+
+    /// Sends a raw carriage return (`\r`) to the target pane.
+    fn send_enter(&self, _handle: &str) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// Production [`OrcaClient`] backed by the `orca` CLI executable in `PATH`.
@@ -172,6 +208,52 @@ impl CliOrcaClient {
     /// Creates a CLI client enforcing `timeout` on every `orca` subprocess call.
     pub fn new(timeout: Duration) -> Self {
         Self { timeout }
+    }
+
+    fn send_raw_sequence(&self, handle: &str, seq: RawControlSequence) -> Result<(), AppError> {
+        let safe_handle = validate_orca_terminal_handle(handle)?;
+        self.exec_terminal_send(safe_handle, seq.as_str(), SendEnterMode::Raw)
+    }
+
+    fn exec_terminal_send(
+        &self,
+        safe_handle: &str,
+        text: &str,
+        mode: SendEnterMode,
+    ) -> Result<(), AppError> {
+        let binary = resolve_binary_in_path("orca")?;
+        let mut cmd = Command::new(binary);
+        cmd.args([
+            "terminal",
+            "send",
+            "--terminal",
+            safe_handle,
+            "--text",
+            text,
+        ]);
+        if matches!(mode, SendEnterMode::WithEnter) {
+            cmd.arg("--enter");
+        }
+        cmd.arg("--json");
+        scrub_sensitive_env(&mut cmd);
+
+        let output = run_command_with_timeout(&mut cmd, self.timeout)?;
+        if !output.status.success() {
+            let clean_err = sanitize_stderr(&output.stderr);
+            return Err(AppError::Transient(format!(
+                "orca terminal send exited with {}: {clean_err}",
+                output.status
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let cleaned = stdout.trim_start_matches('\u{FEFF}').trim();
+        if !cleaned.is_empty() {
+            let value: Value = serde_json::from_str(cleaned)?;
+            check_orca_ok_envelope(&value, "terminal send")?;
+        }
+
+        Ok(())
     }
 }
 
@@ -198,38 +280,17 @@ impl OrcaClient for CliOrcaClient {
     fn send_command(&self, handle: &str, text: &str) -> Result<(), AppError> {
         let safe_handle = validate_orca_terminal_handle(handle)?;
         let safe_text = validate_send_text(text)?;
+        self.exec_terminal_send(safe_handle, safe_text, SendEnterMode::WithEnter)
+    }
 
-        let binary = resolve_binary_in_path("orca")?;
-        let mut cmd = Command::new(binary);
-        cmd.args([
-            "terminal",
-            "send",
-            "--terminal",
-            safe_handle,
-            "--text",
-            safe_text,
-            "--enter",
-            "--json",
-        ]);
-        scrub_sensitive_env(&mut cmd);
+    fn send_exit(&self, handle: &str) -> Result<(), AppError> {
+        self.send_raw_sequence(handle, RawControlSequence::ExitCommand)?;
+        thread::sleep(ORCA_EXIT_ENTER_DELAY);
+        self.send_enter(handle)
+    }
 
-        let output = run_command_with_timeout(&mut cmd, self.timeout)?;
-        if !output.status.success() {
-            let clean_err = sanitize_stderr(&output.stderr);
-            return Err(AppError::Transient(format!(
-                "orca terminal send exited with {}: {clean_err}",
-                output.status
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let cleaned = stdout.trim_start_matches('\u{FEFF}').trim();
-        if !cleaned.is_empty() {
-            let value: Value = serde_json::from_str(cleaned)?;
-            check_orca_ok_envelope(&value, "terminal send")?;
-        }
-
-        Ok(())
+    fn send_enter(&self, handle: &str) -> Result<(), AppError> {
+        self.send_raw_sequence(handle, RawControlSequence::CarriageReturn)
     }
 }
 
@@ -375,5 +436,25 @@ mod tests {
             .expect_err("command must time out");
         assert!(matches!(err, AppError::Transient(_)));
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn raw_control_sequences_are_hardcoded() {
+        assert_eq!(RawControlSequence::ExitCommand.as_str(), "/exit");
+        assert_eq!(RawControlSequence::CarriageReturn.as_str(), "\r");
+    }
+
+    #[test]
+    fn send_exit_and_send_enter_validate_handle_immediately() {
+        let client = CliOrcaClient::default();
+        let exit_err = client
+            .send_exit("bad;handle")
+            .expect_err("invalid handle must fail");
+        assert!(matches!(exit_err, AppError::InvalidInput(_)));
+
+        let enter_err = client
+            .send_enter("bad;handle")
+            .expect_err("invalid handle must fail");
+        assert!(matches!(enter_err, AppError::InvalidInput(_)));
     }
 }

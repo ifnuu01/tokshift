@@ -226,9 +226,18 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         InputMode::ConfirmOrcaReload {
             handle,
             title,
+            workspace_path,
+            agent_identity,
             resume_command,
         } => {
-            draw_orca_reload_modal(frame, area, handle, title, resume_command, palette);
+            let data = OrcaReloadModalData {
+                handle,
+                title,
+                workspace_path: workspace_path.as_deref(),
+                agent_identity: agent_identity.as_deref(),
+                resume_command,
+            };
+            draw_orca_reload_modal(frame, area, &data, palette);
         }
         InputMode::ConfirmAdd { provider } => {
             draw_add_account_modal(frame, area, *provider, palette);
@@ -718,22 +727,46 @@ fn draw_global_refresh_modal(
     );
 }
 
+struct OrcaReloadModalData<'a> {
+    handle: &'a str,
+    title: &'a str,
+    workspace_path: Option<&'a str>,
+    agent_identity: Option<&'a str>,
+    resume_command: &'a str,
+}
+
 fn draw_orca_reload_modal(
     frame: &mut Frame,
     area: Rect,
-    handle: &str,
-    title: &str,
-    resume_command: &str,
+    data: &OrcaReloadModalData<'_>,
     palette: Palette,
 ) {
-    let popup = centered_rect(area, 64, 10);
+    let popup = centered_rect(area, 72, 12);
     frame.render_widget(Clear, popup);
 
-    let display_title = if title.trim().is_empty() {
-        "(untitled)"
-    } else {
-        title.trim()
-    };
+    let inner_width = usize::from(popup.width.saturating_sub(2));
+    // Each row prefix ("  Scope:   ", "  Folder:  ", ...) occupies 11 columns.
+    let value_width = inner_width.saturating_sub(11);
+
+    let agent = data
+        .agent_identity
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let folder = data
+        .workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(unknown)");
+
+    let scope_val = truncate(&format!("1 pane ONLY (agent: {agent})"), value_width);
+    let folder_val = truncate_left_to_width(folder, value_width);
+    let pane_val = format_pane_summary(data.handle, data.title, value_width);
+    let action_val = truncate(
+        &format!("exit -> wait for shell -> run '{}'", data.resume_command),
+        value_width,
+    );
+    let safe_val = truncate("Other terminals & agents will NOT be touched.", value_width);
 
     let lines = vec![
         Line::from(Span::styled(
@@ -741,12 +774,15 @@ fn draw_orca_reload_modal(
             palette.accent_style(),
         )),
         Line::from(""),
-        Line::from(format!("  Target:  {handle} ({display_title})")),
-        Line::from(format!(
-            "  Action:  send `/exit`, wait, then `{resume_command}`"
-        )),
+        Line::from(format!("  Scope:   {scope_val}")),
+        Line::from(format!("  Folder:  {folder_val}")),
+        Line::from(format!("  Pane:    {pane_val}")),
+        Line::from(format!("  Action:  {action_val}")),
+        Line::from(vec![
+            Span::raw("  Safe:    "),
+            Span::styled(safe_val, palette.level_style(palette.good)),
+        ]),
         Line::from(""),
-        Line::from("  This restarts the CLI session inside that pane."),
         Line::from("  Proceed? [y/N]"),
     ];
 
@@ -758,10 +794,69 @@ fn draw_orca_reload_modal(
     frame.render_widget(
         Paragraph::new(lines)
             .style(palette.text_style())
-            .wrap(Wrap { trim: false })
             .block(block),
         popup,
     );
+}
+
+fn short_pane_title(title: &str) -> &str {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "(untitled)";
+    }
+    let bytes = trimmed.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let looks_like_exe_path = trimmed.contains('\\')
+        || trimmed.starts_with('/')
+        || is_windows_drive
+        || (trimmed.contains('/') && trimmed.to_ascii_lowercase().ends_with(".exe"));
+    if !looks_like_exe_path {
+        return trimmed;
+    }
+    trimmed
+        .rsplit(['\\', '/'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn format_pane_summary(handle: &str, title: &str, max_cols: usize) -> String {
+    let short_title = short_pane_title(title);
+    let full = format!("{handle} ({short_title})");
+    if Span::raw(full.as_str()).width() <= max_cols {
+        return full;
+    }
+    // Reserve 3 columns for " (" and ")".
+    let avail = max_cols.saturating_sub(3);
+    let title_w = Span::raw(short_title).width();
+    let title_budget = (max_cols / 3).max(12).min(title_w).min(avail);
+    let handle_budget = avail.saturating_sub(title_budget);
+    let short_handle = truncate_to_width(handle, handle_budget);
+    let clipped_title = truncate_to_width(short_title, title_budget);
+    truncate_to_width(&format!("{short_handle} ({clipped_title})"), max_cols)
+}
+
+fn truncate_left_to_width(text: &str, max_cols: usize) -> String {
+    if Span::raw(text).width() <= max_cols {
+        return text.to_owned();
+    }
+    if max_cols <= 3 {
+        return truncate_to_width(text, max_cols);
+    }
+    let budget = max_cols - 3;
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for ch in text.chars().rev() {
+        let w = char_display_width(ch);
+        if used + w > budget {
+            break;
+        }
+        kept.push(ch);
+        used += w;
+    }
+    kept.reverse();
+    let mut out = String::from("...");
+    out.extend(kept);
+    out
 }
 
 fn draw_add_account_modal(
@@ -776,8 +871,8 @@ fn draw_add_account_modal(
     let (heading, body_line_1, body_line_2) = if provider == crate::core::ProviderKind::Agy {
         (
             "Add Antigravity (agy) account",
-            "  Opens your default browser to complete Google OAuth",
-            "  sign-in and saves the account into the vault.",
+            "  Backs up your current account, then runs native `agy login`",
+            "  to sign in and save the new account into the vault.",
         )
     } else {
         (

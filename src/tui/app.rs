@@ -88,6 +88,8 @@ pub enum InputMode {
     ConfirmOrcaReload {
         handle: String,
         title: String,
+        workspace_path: Option<String>,
+        agent_identity: Option<String>,
         resume_command: String,
     },
     ConfirmAdd {
@@ -164,6 +166,8 @@ pub enum BgEvent {
     OrcaReloadCandidate {
         handle: String,
         title: String,
+        workspace_path: Option<String>,
+        agent_identity: Option<String>,
         resume_command: String,
     },
     ProviderSwitched {
@@ -835,6 +839,8 @@ impl App {
             BgEvent::OrcaReloadCandidate {
                 handle,
                 title,
+                workspace_path,
+                agent_identity,
                 resume_command,
             } => {
                 if self.mode == InputMode::Normal {
@@ -842,6 +848,8 @@ impl App {
                     self.mode = InputMode::ConfirmOrcaReload {
                         handle,
                         title,
+                        workspace_path,
+                        agent_identity,
                         resume_command,
                     };
                 }

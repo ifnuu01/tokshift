@@ -586,6 +586,8 @@ fn tui_l_shortcut_probes_and_requires_confirmation_before_reload() {
     app.apply_event(BgEvent::OrcaReloadCandidate {
         handle: "term_user_1".to_owned(),
         title: "Interactive Dev".to_owned(),
+        workspace_path: Some("C:/repo/main".to_owned()),
+        agent_identity: Some("antigravity".to_owned()),
         resume_command: "agy -c".to_owned(),
     });
     assert!(matches!(app.mode, InputMode::ConfirmOrcaReload { .. }));
@@ -603,6 +605,8 @@ fn tui_l_shortcut_probes_and_requires_confirmation_before_reload() {
     app.apply_event(BgEvent::OrcaReloadCandidate {
         handle: "term_user_1".to_owned(),
         title: "Interactive Dev".to_owned(),
+        workspace_path: Some("C:/repo/main".to_owned()),
+        agent_identity: Some("antigravity".to_owned()),
         resume_command: "agy -c".to_owned(),
     });
     let confirm = map_key_event(press_key(KeyCode::Char('y')), &app.mode).expect("confirm");
@@ -684,19 +688,184 @@ fn mode3_select_orca_target_for_provider_narrows_by_agent_identity() {
         "term_codex"
     );
 
-    // Fallback when no pane matches requested provider identity.
+    // Strictly refuse when no pane matches requested provider identity.
     let mut plain = interactive_terminal("term_plain", "Shell", "C:/repo/main");
     plain.agent_identity = None;
-    assert_eq!(
-        select_orca_target_for_provider(
-            &[plain],
-            Some(ProviderKind::Claude),
+    let err = select_orca_target_for_provider(
+        &[plain],
+        Some(ProviderKind::Claude),
+        None,
+        Some(Path::new("C:/repo/main")),
+    )
+    .unwrap_err();
+    assert!(matches!(err, AppError::NotFound(_)));
+    assert!(err.to_string().contains("no live claude agent pane found"));
+}
+
+#[test]
+fn mode3_select_orca_target_for_provider_strictly_refuses_non_matching_panes() {
+    let mut plain = interactive_terminal("term_pwsh", "pwsh.exe", "C:/repo/main");
+    plain.agent_identity = None;
+    let mut claude = interactive_terminal("term_claude", "Claude Code", "C:/repo/main");
+    claude.agent_identity = Some("claude-code".to_owned());
+
+    for panes in [
+        vec![plain.clone()],
+        vec![claude.clone()],
+        vec![plain.clone(), claude.clone()],
+    ] {
+        let err = select_orca_target_for_provider(
+            &panes,
+            Some(ProviderKind::Agy),
             None,
-            Some(Path::new("C:/repo/main"))
+            Some(Path::new("C:/repo/main")),
         )
-        .unwrap()
-        .handle,
-        "term_plain"
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, AppError::NotFound(_)));
+        assert!(msg.contains("no live agy agent pane found in Orca"));
+        assert!(msg.contains("plain shells and other agents are never touched"));
+    }
+
+    // Provider filtering happens before workspace narrowing so a plain shell
+    // in the current workspace never hides a matching agent in another workspace.
+    let mut agy_other_ws = interactive_terminal("term_agy_other", "Agy CLI", "C:/repo/other");
+    agy_other_ws.agent_identity = Some("antigravity".to_owned());
+    let mixed = [plain, agy_other_ws];
+    let selected = select_orca_target_for_provider(
+        &mixed,
+        Some(ProviderKind::Agy),
+        None,
+        Some(Path::new("C:/repo/main")),
+    )
+    .unwrap();
+    assert_eq!(selected.handle, "term_agy_other");
+}
+
+#[test]
+fn mode3_reload_orca_pane_aborts_without_sending_resume_when_agent_never_exits() {
+    struct StuckAgentOrcaClient {
+        exit_calls: Mutex<usize>,
+        enter_calls: Mutex<usize>,
+        sent_commands: Mutex<Vec<(String, String)>>,
+    }
+    impl OrcaClient for StuckAgentOrcaClient {
+        fn list_terminals(&self) -> Result<Vec<OrcaTerminal>, AppError> {
+            let mut term = interactive_terminal("term_stuck", "Agy", "C:/repo/main");
+            term.agent_identity = Some("antigravity".to_owned());
+            Ok(vec![term])
+        }
+        fn send_command(&self, handle: &str, text: &str) -> Result<(), AppError> {
+            self.sent_commands
+                .lock()
+                .unwrap()
+                .push((handle.to_owned(), text.to_owned()));
+            Ok(())
+        }
+        fn send_exit(&self, _handle: &str) -> Result<(), AppError> {
+            *self.exit_calls.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn send_enter(&self, _handle: &str) -> Result<(), AppError> {
+            *self.enter_calls.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    let client = StuckAgentOrcaClient {
+        exit_calls: Mutex::new(0),
+        enter_calls: Mutex::new(0),
+        sent_commands: Mutex::new(Vec::new()),
+    };
+    let err = reload_orca_pane(
+        &client,
+        &OrcaReloadOptions {
+            provider: ProviderKind::Agy,
+            conversation_id: None,
+            explicit_handle: Some("term_stuck"),
+            caller_handle: None,
+            current_workspace: None,
+            delay: Duration::from_millis(100),
+        },
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, AppError::Transient(_)));
+    assert!(msg.contains("did not exit after /exit"));
+    assert!(msg.contains("aborted sending `agy -c`"));
+    assert_eq!(*client.exit_calls.lock().unwrap(), 1);
+    assert_eq!(*client.enter_calls.lock().unwrap(), 1);
+    assert!(client.sent_commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn mode3_reload_orca_pane_succeeds_once_agent_identity_clears() {
+    struct ClearingAgentOrcaClient {
+        list_calls: Mutex<usize>,
+        exit_calls: Mutex<usize>,
+        enter_calls: Mutex<usize>,
+        sent_commands: Mutex<Vec<(String, String)>>,
+    }
+    impl OrcaClient for ClearingAgentOrcaClient {
+        fn list_terminals(&self) -> Result<Vec<OrcaTerminal>, AppError> {
+            let mut count = self.list_calls.lock().unwrap();
+            *count += 1;
+            let mut term = interactive_terminal("term_clear", "Agy", "C:/repo/main");
+            // Initial selection (1) and first poll (2) still running; poll (3) cleared to shell.
+            term.agent_identity = if *count <= 2 {
+                Some("antigravity".to_owned())
+            } else {
+                None
+            };
+            Ok(vec![term])
+        }
+        fn send_command(&self, handle: &str, text: &str) -> Result<(), AppError> {
+            self.sent_commands
+                .lock()
+                .unwrap()
+                .push((handle.to_owned(), text.to_owned()));
+            Ok(())
+        }
+        fn send_exit(&self, _handle: &str) -> Result<(), AppError> {
+            *self.exit_calls.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn send_enter(&self, _handle: &str) -> Result<(), AppError> {
+            *self.enter_calls.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    let client = ClearingAgentOrcaClient {
+        list_calls: Mutex::new(0),
+        exit_calls: Mutex::new(0),
+        enter_calls: Mutex::new(0),
+        sent_commands: Mutex::new(Vec::new()),
+    };
+    let outcome = reload_orca_pane(
+        &client,
+        &OrcaReloadOptions {
+            provider: ProviderKind::Agy,
+            conversation_id: None,
+            explicit_handle: None,
+            caller_handle: None,
+            current_workspace: Some(Path::new("C:/repo/main")),
+            delay: Duration::from_millis(100),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        OrcaReloadOutcome::Reloaded {
+            handle: "term_clear".to_owned(),
+            resume_command: "agy -c".to_owned(),
+        }
+    );
+    assert_eq!(*client.exit_calls.lock().unwrap(), 1);
+    assert_eq!(*client.enter_calls.lock().unwrap(), 0);
+    assert_eq!(
+        *client.sent_commands.lock().unwrap(),
+        vec![("term_clear".to_owned(), "agy -c".to_owned())]
     );
 }
 

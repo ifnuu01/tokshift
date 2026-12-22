@@ -1554,11 +1554,19 @@ async fn handle_add_cli_account(
     }
 }
 
+struct OrcaReloadProbe {
+    handle: String,
+    title: String,
+    workspace_path: Option<String>,
+    agent_identity: Option<String>,
+    resume_command: String,
+}
+
 async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
     let caller_handle = std::env::var("ORCA_TERMINAL_HANDLE").ok();
     let current_workspace = std::env::current_dir().ok();
 
-    let res = spawn_blocking(move || -> Result<(String, String, String)> {
+    let res = spawn_blocking(move || -> Result<OrcaReloadProbe> {
         let client = CliOrcaClient::default();
         let terminals = client.list_terminals()?;
         let target = select_orca_target_for_provider(
@@ -1568,15 +1576,23 @@ async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
             current_workspace.as_deref(),
         )?;
         let resume_command = format_provider_resume_shell_command(provider, None)?;
-        Ok((target.handle.clone(), target.title.clone(), resume_command))
+        Ok(OrcaReloadProbe {
+            handle: target.handle.clone(),
+            title: target.title.clone(),
+            workspace_path: target.workspace_path.clone(),
+            agent_identity: target.agent_identity.clone(),
+            resume_command,
+        })
     })
     .await;
 
     match res {
-        Ok(Ok((handle, title, resume_command))) => BgEvent::OrcaReloadCandidate {
-            handle,
-            title,
-            resume_command,
+        Ok(Ok(probe)) => BgEvent::OrcaReloadCandidate {
+            handle: probe.handle,
+            title: probe.title,
+            workspace_path: probe.workspace_path,
+            agent_identity: probe.agent_identity,
+            resume_command: probe.resume_command,
         },
         Ok(Err(err)) => BgEvent::StatusMessage {
             severity: BannerSeverity::Warning,
