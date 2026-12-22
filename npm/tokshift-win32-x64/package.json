@@ -3,6 +3,11 @@
   "version": "3.3.2",
   "description": "Prebuilt Windows x64 binary for tokshift",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ifnuu01/tokshift.git",
+    "directory": "npm/tokshift-win32-x64"
+  },
   "os": [
     "win32"
   ],

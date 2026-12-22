@@ -14,8 +14,12 @@ permissions:
 
 jobs:
   check:
-    name: Format, Clippy, Test & npm Checks
-    runs-on: ubuntu-latest
+    name: Build, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -34,9 +38,11 @@ jobs:
           node-version: "22"
 
       - name: Install Linux D-Bus dev headers
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
@@ -50,6 +56,10 @@ jobs:
 
       - name: Run npm launcher tests
         run: node --test tests/npm_launcher.test.mjs
+
+      - name: Run IDE extension tests
+        shell: bash
+        run: node --test agy-ide-switch/test/*.test.js
 
   audit:
     name: Security Audit

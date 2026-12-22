@@ -3,6 +3,11 @@
   "version": "3.3.2",
   "description": "Prebuilt macOS arm64 (Apple Silicon) binary for tokshift",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ifnuu01/tokshift.git",
+    "directory": "npm/tokshift-darwin-arm64"
+  },
   "os": [
     "darwin"
   ],

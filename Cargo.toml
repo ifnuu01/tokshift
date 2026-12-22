@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.89"
 description = "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex"
 license = "MIT"
+repository = "https://github.com/ifnuu01/tokshift"
+homepage = "https://github.com/ifnuu01/tokshift"
+readme = "README.md"
 
 [dependencies]
 aes-gcm = "0.10"

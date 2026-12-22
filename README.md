@@ -38,7 +38,7 @@ If you install with `--no-optional` or `--omit=optional`, the native binary will
 
 ### Dynamic Quota (Zero Hardcoded Models)
 
-`tokshift` parses, caches, scores, and displays whatever `groups[] -> buckets[]` payload the provider returns live (preferring native `agy usage --json` with fallback to `agy -p "/quota" --output-format json`). When upstream providers add, rename, or remove models, scoring weights rebalance automatically without needing a binary update.
+`tokshift` parses, caches, scores, and displays whatever `groups[] -> buckets[]` payload the provider returns live (`agy` prefers native `agy usage --json` with fallback to `agy -p "/quota" --output-format json`; `claude` and `codex` ChatGPT OAuth fetch live OAuth usage endpoints, while Codex API key mode reports `N/A`). When upstream providers add, rename, or remove models, scoring weights rebalance automatically without needing a binary update.
 
 - Real `0.0%` readings are preserved as exhausted (never treated as missing).
 - Optional overrides live in `config.toml` under `[guard]` and `[scoring.group_weights]`.
@@ -72,7 +72,8 @@ Run `tokshift` with no subcommand to open the Ratatui interface:
 
 | Key | Action |
 | :--- | :--- |
-| `↑` / `↓` | Move selection |
+| `↑` / `↓` / `j` / `k` | Move selection |
+| `Tab` / `Shift+Tab` | Switch provider (`agy` / `claude` / `codex`) |
 | `Enter` | Switch to selected account |
 | `b` | Switch to best healthy account |
 | `r` | Refresh active account quota |
@@ -108,13 +109,13 @@ Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|te
 
 ---
 
-## Multi-Provider Support
+## Multi-Provider Support (Current: v3.3.2)
 
-| Provider | Status | Notes |
+| Provider | Since | Notes |
 | :--- | :--- | :--- |
-| `agy` (Antigravity) | **v3.2.0** | Windows/macOS/Linux OS keychain (UTF-8), nested JSON schema, dynamic `usage --json`, OAuth PKCE, IDE SQLite sync, `agy server` reload |
-| `claude` (Claude Code) | **v3.2.0** | Capture-Before-Switch for rotating OAuth tokens, lossless `oauthAccount` merge with sidecar file locking, native session enrollment |
-| `codex` (OpenAI Codex) | **v3.2.0** | ChatGPT OAuth and multi-profile API key switching with unique IDs and isolated namespaces |
+| `agy` (Antigravity) | **Since v3.2.0** | Windows/macOS/Linux OS keychain (UTF-8), nested JSON schema, dynamic `usage --json`, OAuth PKCE, IDE SQLite sync, `agy server` reload |
+| `claude` (Claude Code) | **Since v3.2.0** | Capture-Before-Switch for rotating OAuth tokens, lossless `oauthAccount` merge with sidecar file locking, native session enrollment, live OAuth quota `usage` & `guard` |
+| `codex` (OpenAI Codex) | **Since v3.2.0** | ChatGPT OAuth (with live OAuth quota `usage` & `guard`) and multi-profile API key switching (`usage`/`guard` report `N/A` in API key mode) with unique IDs and isolated namespaces |
 
 ### Provider Guides (`agy`, `claude`, `codex`)
 
@@ -140,12 +141,12 @@ tokshift 2 --resume
 tokshift --provider claude switch 2 --resume
 ```
 
-`tokshift` preserves the full `oauthAccount` snapshot in `~/.claude.json` under a sidecar file lock so switching accounts never clobbers organization or role metadata. Note: live quota `usage` queries are currently `agy`-only.
+`tokshift` preserves the full `oauthAccount` snapshot in `~/.claude.json` under a sidecar file lock so switching accounts never clobbers organization or role metadata. Live OAuth quota `usage` and `guard` checks are supported for Claude Code OAuth sessions (`tokshift --provider claude usage` / `guard`).
 
 #### `codex` (OpenAI Codex)
 
-- **ChatGPT OAuth:** Automatically captured from `~/.codex/auth.json` (with OS keyring fallback) when running `tokshift --provider codex status` or launching the TUI.
-- **API key profile:** Import a key safely over stdin:
+- **ChatGPT OAuth:** Automatically captured from `~/.codex/auth.json` (with OS keyring fallback) when running `tokshift --provider codex status` or launching the TUI. Supports live OAuth quota `usage` and `guard` checks (`tokshift --provider codex usage` / `guard`).
+- **API key profile:** Import a key safely over stdin (note: live quota `usage` and `guard` report `N/A` for API key profiles):
 
 ```bash
 echo "$OPENAI_API_KEY" | tokshift --provider codex add --token-stdin

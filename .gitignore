@@ -8,7 +8,11 @@ dist/
 bin/
 !npm/tokshift/bin/
 target/
-npm/*/bin/tokshift*
+npm/tokshift-*/bin/
+npm/tokshift/README.md
+npm/tokshift/LICENSE
+node_modules/
+*.vsix
 
 # Local state & accounts data
 accounts.json
