@@ -1027,32 +1027,6 @@ async fn inspect_inactive_for_usage(
     Ok(())
 }
 
-fn derive_display_name(provider: ProviderKind, envelope: &CredentialEnvelope) -> Option<String> {
-    if provider == ProviderKind::Claude
-        && let Some(oauth_account) = envelope
-            .extra
-            .get(crate::providers::claude::CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            .or_else(|| {
-                envelope
-                    .extra
-                    .get(crate::providers::claude::LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            })
-            .and_then(serde_json::Value::as_object)
-    {
-        for key in ["displayName", "fullName"] {
-            if let Some(name) = oauth_account
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(name.to_owned());
-            }
-        }
-    }
-    None
-}
-
 pub(super) fn import_active_session<K, C>(
     vault: &VaultStore<K>,
     store: &C,
@@ -1073,7 +1047,7 @@ where
             "could not determine account id from active {provider} session"
         ))
     })?;
-    let display_name = derive_display_name(provider, &active.envelope);
+    let display_name = crate::core::session::derive_display_name(provider, &active.envelope);
     vault.upsert(AccountRecord {
         id: id.clone(),
         provider,

@@ -280,27 +280,35 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
     }
 }
 
-fn derive_display_name(provider: ProviderKind, envelope: &CredentialEnvelope) -> Option<String> {
-    if provider == ProviderKind::Claude
-        && let Some(oauth_account) = envelope
-            .extra
-            .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            .or_else(|| {
-                envelope
-                    .extra
-                    .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            })
-            .and_then(Value::as_object)
-    {
-        for key in ["displayName", "fullName"] {
-            if let Some(name) = oauth_account
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(name.to_owned());
-            }
+/// Derives a trimmed display name from Claude OAuth account metadata
+/// (`displayName`, falling back to `fullName`) across current and legacy keys.
+pub(crate) fn derive_display_name(
+    provider: ProviderKind,
+    envelope: &CredentialEnvelope,
+) -> Option<String> {
+    if provider != ProviderKind::Claude {
+        return None;
+    }
+
+    let oauth_account = envelope
+        .extra
+        .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
+        .and_then(Value::as_object)
+        .or_else(|| {
+            envelope
+                .extra
+                .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
+                .and_then(Value::as_object)
+        })?;
+
+    for key in ["displayName", "fullName"] {
+        if let Some(name) = oauth_account
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
         }
     }
     None
@@ -1113,5 +1121,115 @@ mod tests {
             Some("orig-id")
         );
         assert_eq!(target.expiry, Some(now + Duration::hours(1)));
+    }
+
+    #[test]
+    fn derive_display_name_covers_current_legacy_fallback_and_non_claude_providers() {
+        use serde_json::json;
+
+        let make_envelope = |entries: &[(&str, Value)]| {
+            let mut extra = serde_json::Map::new();
+            for (k, v) in entries {
+                extra.insert((*k).to_owned(), v.clone());
+            }
+            CredentialEnvelope {
+                extra,
+                ..CredentialEnvelope::default()
+            }
+        };
+
+        // Current key `displayName` trimmed and preferred over `fullName`.
+        let current_display = make_envelope(&[(
+            CLAUDE_OAUTH_ACCOUNT_META_KEY,
+            json!({
+                "displayName": "  Ada Lovelace  ",
+                "fullName": "Augusta Ada"
+            }),
+        )]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &current_display).as_deref(),
+            Some("Ada Lovelace")
+        );
+
+        // `fullName` fallback when `displayName` is missing.
+        let current_full_missing = make_envelope(&[(
+            CLAUDE_OAUTH_ACCOUNT_META_KEY,
+            json!({ "fullName": "  Grace Hopper  " }),
+        )]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &current_full_missing).as_deref(),
+            Some("Grace Hopper")
+        );
+
+        // `fullName` fallback when `displayName` is blank/whitespace.
+        let current_full_blank = make_envelope(&[(
+            CLAUDE_OAUTH_ACCOUNT_META_KEY,
+            json!({ "displayName": "   ", "fullName": "Katherine Johnson" }),
+        )]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &current_full_blank).as_deref(),
+            Some("Katherine Johnson")
+        );
+
+        // Missing or blank for both keys returns None.
+        let both_blank = make_envelope(&[(
+            CLAUDE_OAUTH_ACCOUNT_META_KEY,
+            json!({ "displayName": "  ", "fullName": "\t\n" }),
+        )]);
+        assert_eq!(derive_display_name(ProviderKind::Claude, &both_blank), None);
+        let both_missing = make_envelope(&[(CLAUDE_OAUTH_ACCOUNT_META_KEY, json!({}))]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &both_missing),
+            None
+        );
+
+        // Legacy key fallback when current key is absent.
+        let legacy_only = make_envelope(&[(
+            LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY,
+            json!({ "displayName": "Legacy User" }),
+        )]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &legacy_only).as_deref(),
+            Some("Legacy User")
+        );
+
+        // Legacy key fallback when current key is non-object (null).
+        let current_null_legacy_valid = make_envelope(&[
+            (CLAUDE_OAUTH_ACCOUNT_META_KEY, Value::Null),
+            (
+                LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY,
+                json!({ "fullName": "Legacy Fallback" }),
+            ),
+        ]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &current_null_legacy_valid).as_deref(),
+            Some("Legacy Fallback")
+        );
+
+        // Current valid object takes precedence over legacy key.
+        let both_keys = make_envelope(&[
+            (
+                CLAUDE_OAUTH_ACCOUNT_META_KEY,
+                json!({ "displayName": "Current User" }),
+            ),
+            (
+                LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY,
+                json!({ "displayName": "Legacy User" }),
+            ),
+        ]);
+        assert_eq!(
+            derive_display_name(ProviderKind::Claude, &both_keys).as_deref(),
+            Some("Current User")
+        );
+
+        // Non-Claude providers always return None even when Claude metadata exists.
+        assert_eq!(
+            derive_display_name(ProviderKind::Agy, &current_display),
+            None
+        );
+        assert_eq!(
+            derive_display_name(ProviderKind::Codex, &current_display),
+            None
+        );
     }
 }
