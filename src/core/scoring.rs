@@ -44,7 +44,11 @@ pub fn score_report(report: &QuotaReport, config: &ScoringConfig) -> ScoreSummar
     for group in &report.groups {
         let group_weight = resolve_group_weight(group, config);
         for bucket in &group.buckets {
-            let pct = bucket.remaining_pct.clamp(0.0, 100.0);
+            let pct = if bucket.remaining_pct.is_finite() {
+                bucket.remaining_pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
             let bucket_weight =
                 window_weight(&bucket.window, &config.window_weights) * group_weight;
 
@@ -138,10 +142,10 @@ pub fn normalized_bucket_weights(report: &QuotaReport, config: &ScoringConfig) -
         .collect()
 }
 
-/// Selects the highest-scoring usable, non-exhausted account.
+/// Selects the highest-scoring switchable, non-exhausted account.
 ///
-/// - Ignores accounts whose [`TokenHealth::is_usable`] is `false`.
-/// - Ignores accounts with zero composite quota (`<= 0.0%`).
+/// - Ignores accounts whose [`TokenHealth::is_switchable`] is `false`.
+/// - Ignores accounts with zero or non-finite composite quota (`<= 0.0%`).
 /// - Prefers non-excluded accounts over excluded accounts.
 /// - Breaks ties deterministically by `composite_pct`, `lowest_pct`, then `account_id`.
 pub fn find_best_account(
@@ -151,12 +155,12 @@ pub fn find_best_account(
     let mut best: Option<(bool, BestAccountMatch)> = None;
 
     for candidate in candidates {
-        if !candidate.health.is_usable() {
+        if !candidate.health.is_switchable() {
             continue;
         }
 
         let score = score_report(candidate.report, config);
-        if score.composite_pct <= 0.0 {
+        if !score.composite_pct.is_finite() || score.composite_pct <= 0.0 {
             continue;
         }
 
@@ -220,5 +224,8 @@ fn clamp_weight(value: f64) -> f64 {
 }
 
 pub(crate) fn round_one_decimal(pct: f64) -> f64 {
+    if !pct.is_finite() {
+        return 0.0;
+    }
     (pct.clamp(0.0, 100.0) * 10.0).round() / 10.0
 }

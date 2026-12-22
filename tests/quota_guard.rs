@@ -390,71 +390,100 @@ fn guard_reports_exhausted_with_nearest_future_reset() {
     );
 }
 
+fn cand<'a>(
+    account_id: &'a AccountId,
+    health: &'a TokenHealth,
+    report: &'a QuotaReport,
+    excluded: bool,
+) -> AccountCandidate<'a> {
+    AccountCandidate {
+        account_id,
+        health,
+        report,
+        excluded,
+    }
+}
+
+fn single_5h_report(id: &AccountId, frac: f64, now: DateTime<Utc>) -> QuotaReport {
+    make_report(
+        id,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini Models".to_owned(),
+            description: None,
+            buckets: vec![QuotaBucket::new(
+                "g-5h",
+                "5h",
+                QuotaWindow::FiveHour,
+                frac,
+                None,
+                None,
+            )],
+        }],
+        now,
+    )
+}
+
 #[test]
-fn find_best_account_ignores_unusable_and_exhausted_and_prefers_non_excluded() {
+fn find_best_account_allows_refreshable_and_unknown_and_ignores_reauth_transient_and_exhausted() {
     let now = fixed_now();
-    let expired_id = account("expired@example.com");
+    let reauth_id = account("reauth@example.com");
+    let transient_id = account("transient@example.com");
     let zero_id = account("zero@example.com");
     let excluded_id = account("excluded@example.com");
+    let expired_id = account("expired@example.com");
+    let unknown_id = account("unknown@example.com");
     let chosen_id = account("chosen@example.com");
 
-    let make_single = |id: &AccountId, frac: f64| {
-        make_report(
-            id,
-            vec![QuotaGroup {
-                id: "gemini".to_owned(),
-                name: "Gemini Models".to_owned(),
-                description: None,
-                buckets: vec![QuotaBucket::new(
-                    "g-5h",
-                    "5h",
-                    QuotaWindow::FiveHour,
-                    frac,
-                    None,
-                    None,
-                )],
-            }],
-            now,
-        )
+    let reauth_report = single_5h_report(&reauth_id, 1.0, now);
+    let transient_report = single_5h_report(&transient_id, 1.0, now);
+    let zero_report = single_5h_report(&zero_id, 0.0, now);
+    let excluded_report = single_5h_report(&excluded_id, 0.99, now);
+    let expired_report = single_5h_report(&expired_id, 0.80, now);
+    let unknown_report = single_5h_report(&unknown_id, 0.70, now);
+    let chosen_report = single_5h_report(&chosen_id, 0.60, now);
+
+    let reauth_h = TokenHealth::NeedsReauth {
+        reason: "invalid_grant".to_owned(),
     };
+    let transient_h = TokenHealth::TransientError {
+        reason: "timeout".to_owned(),
+    };
+    let expired_h = TokenHealth::ExpiredRefreshable;
+    let unknown_h = TokenHealth::Unknown;
+    let ok_h = healthy();
 
-    let expired_report = make_single(&expired_id, 1.0);
-    let zero_report = make_single(&zero_id, 0.0);
-    let excluded_report = make_single(&excluded_id, 0.99);
-    let chosen_report = make_single(&chosen_id, 0.60);
-
-    let expired_health = TokenHealth::ExpiredRefreshable;
-    let ok_health = healthy();
-
+    // ExpiredRefreshable must be eligible (refreshed on switch) and beats lower-scored Healthy.
     let candidates = [
-        AccountCandidate {
-            account_id: &expired_id,
-            health: &expired_health,
-            report: &expired_report,
-            excluded: false,
-        },
-        AccountCandidate {
-            account_id: &zero_id,
-            health: &ok_health,
-            report: &zero_report,
-            excluded: false,
-        },
-        AccountCandidate {
-            account_id: &excluded_id,
-            health: &ok_health,
-            report: &excluded_report,
-            excluded: true,
-        },
-        AccountCandidate {
-            account_id: &chosen_id,
-            health: &ok_health,
-            report: &chosen_report,
-            excluded: false,
-        },
+        cand(&reauth_id, &reauth_h, &reauth_report, false),
+        cand(&transient_id, &transient_h, &transient_report, false),
+        cand(&zero_id, &ok_h, &zero_report, false),
+        cand(&excluded_id, &ok_h, &excluded_report, true),
+        cand(&expired_id, &expired_h, &expired_report, false),
+        cand(&unknown_id, &unknown_h, &unknown_report, false),
+        cand(&chosen_id, &ok_h, &chosen_report, false),
     ];
-
     let best = find_best_account(&candidates, &ScoringConfig::default()).expect("best account");
-    assert_eq!(best.account_id, chosen_id);
+    assert_eq!(best.account_id, expired_id);
+
+    // Without ExpiredRefreshable, Unknown is eligible and beats lower-scored Healthy.
+    let without_expired = [
+        cand(&reauth_id, &reauth_h, &reauth_report, false),
+        cand(&transient_id, &transient_h, &transient_report, false),
+        cand(&excluded_id, &ok_h, &excluded_report, true),
+        cand(&unknown_id, &unknown_h, &unknown_report, false),
+        cand(&chosen_id, &ok_h, &chosen_report, false),
+    ];
+    let best_unknown =
+        find_best_account(&without_expired, &ScoringConfig::default()).expect("best unknown");
+    assert_eq!(best_unknown.account_id, unknown_id);
+
+    // Only NeedsReauth and TransientError left -> None.
+    let blocked_only = [
+        cand(&reauth_id, &reauth_h, &reauth_report, false),
+        cand(&transient_id, &transient_h, &transient_report, false),
+    ];
+    assert!(find_best_account(&blocked_only, &ScoringConfig::default()).is_none());
 }
 
 #[test]
@@ -914,4 +943,306 @@ fn quota_cache_parses_legacy_v2_flat_map_and_wrapper_with_fallback_and_snapshot(
         .get_stale(ProviderKind::Agy, &alice)
         .expect("wrapper without version parses");
     assert!((wrapper_stale.groups[0].buckets[0].remaining_pct - 75.0).abs() < 1e-9);
+}
+
+#[test]
+fn guard_switches_to_expired_refreshable_and_tracks_its_nearest_reset() {
+    let now = fixed_now();
+    let active_id = account("active@example.com");
+    let refreshable_id = account("refreshable@example.com");
+    let sooner = now + chrono::Duration::minutes(20);
+
+    let active_report = make_report(
+        &active_id,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            description: None,
+            buckets: vec![QuotaBucket::new(
+                "g-5h",
+                "5h",
+                QuotaWindow::FiveHour,
+                0.0,
+                Some(now + chrono::Duration::hours(4)),
+                None,
+            )],
+        }],
+        now,
+    );
+    let refreshable_report = make_report(
+        &refreshable_id,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            description: None,
+            buckets: vec![QuotaBucket::new(
+                "g-5h",
+                "5h",
+                QuotaWindow::FiveHour,
+                0.85,
+                Some(sooner),
+                None,
+            )],
+        }],
+        now,
+    );
+
+    let expired_health = TokenHealth::ExpiredRefreshable;
+    let candidates = [AccountCandidate {
+        account_id: &refreshable_id,
+        health: &expired_health,
+        report: &refreshable_report,
+        excluded: false,
+    }];
+    let decision = evaluate_guard(&GuardContext {
+        active_id: &active_id,
+        active_report: &active_report,
+        candidates: &candidates,
+        guard: &GuardConfig::default(),
+        scoring: &ScoringConfig::default(),
+        mode: GuardMode::Apply,
+        now,
+    });
+    assert!(matches!(decision, GuardDecision::Switch { target, .. } if target == refreshable_id));
+
+    // When all candidates are 0.0%, ExpiredRefreshable reset times still contribute to nearest_reset.
+    let zero_refreshable = make_report(
+        &refreshable_id,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            description: None,
+            buckets: vec![QuotaBucket::new(
+                "g-5h",
+                "5h",
+                QuotaWindow::FiveHour,
+                0.0,
+                Some(sooner),
+                None,
+            )],
+        }],
+        now,
+    );
+    let zero_candidates = [AccountCandidate {
+        account_id: &refreshable_id,
+        health: &expired_health,
+        report: &zero_refreshable,
+        excluded: false,
+    }];
+    let exhausted = evaluate_guard(&GuardContext {
+        active_id: &active_id,
+        active_report: &active_report,
+        candidates: &zero_candidates,
+        guard: &GuardConfig::default(),
+        scoring: &ScoringConfig::default(),
+        mode: GuardMode::Apply,
+        now,
+    });
+    assert_eq!(
+        exhausted,
+        GuardDecision::Exhausted {
+            nearest_reset: Some(sooner),
+        }
+    );
+}
+
+#[test]
+fn scoring_and_guard_handle_nan_and_non_finite_remaining_pct() {
+    let now = fixed_now();
+    let nan_id = account("nan@example.com");
+    let ok_id = account("ok@example.com");
+
+    let mut nan_bucket = QuotaBucket::new("g-5h", "5h", QuotaWindow::FiveHour, 0.5, None, None);
+    nan_bucket.remaining_pct = f64::NAN;
+    let nan_report = make_report(
+        &nan_id,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            description: None,
+            buckets: vec![nan_bucket],
+        }],
+        now,
+    );
+
+    let summary = score_report(&nan_report, &ScoringConfig::default());
+    assert_eq!(summary.composite_pct, 0.0);
+    assert_eq!(summary.lowest_pct, 0.0);
+    assert_eq!(summary.primary_5h_pct, Some(0.0));
+
+    let ok_report = make_report(
+        &ok_id,
+        vec![QuotaGroup {
+            id: "gemini".to_owned(),
+            name: "Gemini".to_owned(),
+            description: None,
+            buckets: vec![QuotaBucket::new(
+                "g-5h",
+                "5h",
+                QuotaWindow::FiveHour,
+                0.7,
+                None,
+                None,
+            )],
+        }],
+        now,
+    );
+    let h = healthy();
+    let candidates = [
+        AccountCandidate {
+            account_id: &nan_id,
+            health: &h,
+            report: &nan_report,
+            excluded: false,
+        },
+        AccountCandidate {
+            account_id: &ok_id,
+            health: &h,
+            report: &ok_report,
+            excluded: false,
+        },
+    ];
+    let best = find_best_account(&candidates, &ScoringConfig::default()).expect("ok wins over NaN");
+    assert_eq!(best.account_id, ok_id);
+
+    // Target-group guard with NaN bucket treats it as 0.0% and fails over cleanly.
+    let guard = GuardConfig {
+        threshold_pct: 15.0,
+        target_group: Some("gemini".to_owned()),
+    };
+    let decision = evaluate_guard(&GuardContext {
+        active_id: &nan_id,
+        active_report: &nan_report,
+        candidates: &candidates,
+        guard: &guard,
+        scoring: &ScoringConfig::default(),
+        mode: GuardMode::Apply,
+        now,
+    });
+    assert!(matches!(decision, GuardDecision::Switch { target, .. } if target == ok_id));
+}
+
+struct RotatingInspectStore {
+    active: Mutex<Option<ActiveCredential>>,
+    target_to_rotate: AccountId,
+    rotated_rt: String,
+}
+
+impl CredentialStore for RotatingInspectStore {
+    fn read_active(&self, _provider: ProviderKind) -> Result<Option<ActiveCredential>, AppError> {
+        Ok(self.active.lock().unwrap().clone())
+    }
+
+    fn write_active(
+        &self,
+        _provider: ProviderKind,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+    ) -> Result<(), AppError> {
+        let mut env = envelope.clone();
+        if *account_id == self.target_to_rotate {
+            env.refresh_token = Some(SecretString::from(self.rotated_rt.clone()));
+            env.expiry = env.expiry.map(|dt| dt + chrono::Duration::hours(1));
+        }
+        *self.active.lock().unwrap() = Some(ActiveCredential {
+            account_id: Some(account_id.clone()),
+            envelope: env,
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn inspect_inactive_accounts_recovers_stale_original_and_captures_refreshed_inspected_token()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = Utc::now();
+    let real_orig = account("real-orig@example.com");
+    let crashed = account("crashed@example.com");
+    let other = account("other@example.com");
+
+    let vault = Arc::new(VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    ));
+    let orig_rec = make_account_rec(&real_orig, "at-orig", "rt-orig", now);
+    let crashed_rec = make_account_rec(&crashed, "at-crashed", "rt-crashed", now);
+    let other_rec = make_account_rec(&other, "at-other", "rt-other-old", now);
+    vault.upsert(orig_rec.clone()).unwrap();
+    vault.upsert(crashed_rec.clone()).unwrap();
+    vault.upsert(other_rec.clone()).unwrap();
+
+    // Seed stale marker from a crashed previous inspect that left `crashed` active.
+    let marker_path = dir.path().join("inspect_swap.json");
+    let stale_marker = InspectSwapMarker {
+        owner_pid: 999_999_999,
+        original_account: real_orig.clone(),
+        inspecting_account: crashed.clone(),
+        started_at: now - chrono::Duration::minutes(10),
+        user_switched_to: None,
+    };
+    fs::write(
+        &marker_path,
+        serde_json::to_vec(&stale_marker).expect("serialize stale marker"),
+    )
+    .expect("write stale marker");
+
+    // Caller observed `crashed` as active before recovery!
+    let store = Arc::new(RotatingInspectStore {
+        active: Mutex::new(Some(ActiveCredential {
+            account_id: Some(crashed.clone()),
+            envelope: crashed_rec.envelope.clone(),
+        })),
+        target_to_rotate: other.clone(),
+        rotated_rt: "rt-other-refreshed".to_owned(),
+    });
+    let cache = Arc::new(QuotaCache::new(
+        dir.path().join("cache.json"),
+        Duration::from_secs(300),
+    ));
+    let coord = Arc::new(
+        InspectSwapCoordinator::new(marker_path)
+            .with_process_name("__TOKSHIFT_nonexistent_test_proc__"),
+    );
+
+    let mut results = HashMap::new();
+    results.insert(other.clone(), Ok(single_5h_report(&other, 0.5, now)));
+    let fetcher = MockInspectFetcher { results };
+
+    let summary = inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::clone(&coord),
+            vault: Arc::clone(&vault),
+            store: Arc::clone(&store),
+            cache: Arc::clone(&cache),
+            fetcher: &fetcher,
+            provider: ProviderKind::Agy,
+            original_active: crashed.clone(),
+            allow: AllowSwap::OnlyIfIdle,
+            switch_lock_path: dir.path().join("switch-agy.lock"),
+        },
+        &[orig_rec, other_rec],
+    )
+    .await
+    .expect("inspect recovers stale original");
+
+    assert_eq!(summary.recovered_stale_original, Some(real_orig.clone()));
+    assert_eq!(summary.reports.len(), 1);
+    assert_eq!(summary.reports[0].0, other);
+
+    // Real original must remain active (NOT overwritten by crashed account).
+    let final_active = store.read_active(ProviderKind::Agy).unwrap().unwrap();
+    assert_eq!(final_active.account_id, Some(real_orig));
+
+    // Refreshed token of the inspected account must be captured into the vault before restore.
+    let saved_other = vault.find(ProviderKind::Agy, &other).unwrap().unwrap();
+    assert_eq!(
+        saved_other
+            .envelope
+            .refresh_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some("rt-other-refreshed")
+    );
+    assert!(!coord.path().exists());
 }

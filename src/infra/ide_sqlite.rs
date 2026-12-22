@@ -335,8 +335,26 @@ pub fn merge_ide_account(
             return MergeOutcome::PreservedExisting;
         }
 
+        let incoming_is_strictly_older = match (incoming.expiry, existing.envelope.expiry) {
+            (Some(new_exp), Some(old_exp)) => new_exp < old_exp,
+            _ => false,
+        };
+        if incoming_is_strictly_older {
+            return MergeOutcome::PreservedExisting;
+        }
+
+        let incoming_is_fresher_or_equal = match (incoming.expiry, existing.envelope.expiry) {
+            (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
+            (Some(_) | None, None) => true,
+            (None, Some(_)) => false,
+        };
+
         let mut changed = false;
-        if let Some(new_rt) = incoming.refresh_token {
+        let mut rotated_refresh_token = false;
+        if let Some(new_rt) = incoming
+            .refresh_token
+            .filter(|s| !s.expose_secret().trim().is_empty())
+        {
             let differs = existing
                 .envelope
                 .refresh_token
@@ -344,10 +362,26 @@ pub fn merge_ide_account(
                 .is_none_or(|old| old.expose_secret() != new_rt.expose_secret());
             if differs {
                 existing.envelope.refresh_token = Some(new_rt);
+                rotated_refresh_token = true;
                 changed = true;
             }
         }
-        if let Some(new_at) = incoming.access_token {
+        if let Some(new_exp) = incoming.expiry
+            && existing
+                .envelope
+                .expiry
+                .is_none_or(|old_exp| new_exp > old_exp)
+        {
+            existing.envelope.expiry = Some(new_exp);
+            changed = true;
+        }
+        if (incoming_is_fresher_or_equal
+            || rotated_refresh_token
+            || existing.envelope.access_token.is_none())
+            && let Some(new_at) = incoming
+                .access_token
+                .filter(|s| !s.expose_secret().trim().is_empty())
+        {
             let differs = existing
                 .envelope
                 .access_token
@@ -358,7 +392,13 @@ pub fn merge_ide_account(
                 changed = true;
             }
         }
-        if let Some(new_id) = incoming.id_token {
+        if (incoming_is_fresher_or_equal
+            || rotated_refresh_token
+            || existing.envelope.id_token.is_none())
+            && let Some(new_id) = incoming
+                .id_token
+                .filter(|s| !s.expose_secret().trim().is_empty())
+        {
             let differs = existing
                 .envelope
                 .id_token
@@ -368,12 +408,6 @@ pub fn merge_ide_account(
                 existing.envelope.id_token = Some(new_id);
                 changed = true;
             }
-        }
-        if let Some(new_exp) = incoming.expiry
-            && existing.envelope.expiry != Some(new_exp)
-        {
-            existing.envelope.expiry = Some(new_exp);
-            changed = true;
         }
         if changed {
             existing.last_updated = now;
@@ -505,4 +539,139 @@ struct IdeSecretPayload {
     id_token: Option<SecretString>,
     #[serde(default)]
     expiry_timestamp: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    fn seed_ide_vault(
+        id: &AccountId,
+        expiry: DateTime<Utc>,
+        last_updated: DateTime<Utc>,
+    ) -> VaultData {
+        let mut vault = VaultData::default();
+        vault.upsert(AccountRecord {
+            id: id.clone(),
+            provider: ProviderKind::Agy,
+            display_name: None,
+            source: AccountSource::Ide,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from("fresh-at")),
+                refresh_token: Some(SecretString::from("fresh-rt")),
+                id_token: Some(SecretString::from("fresh-id")),
+                expiry: Some(expiry),
+                extra: serde_json::Map::new(),
+            },
+            last_updated,
+        });
+        vault
+    }
+
+    #[test]
+    fn merge_ide_account_guards_against_older_and_undated_regressions() {
+        let now = Utc::now();
+        let fresh_expiry = now + Duration::hours(2);
+        let old_expiry = now + Duration::minutes(30);
+        let id = AccountId::parse("ide.guard@example.com").expect("valid id");
+        let mut vault = seed_ide_vault(&id, fresh_expiry, now - Duration::minutes(10));
+
+        // Strictly older incoming expiry must not regress vaulted tokens or last_updated.
+        let older = CredentialEnvelope {
+            access_token: Some(SecretString::from("old-at")),
+            refresh_token: Some(SecretString::from("old-rt")),
+            id_token: Some(SecretString::from("old-id")),
+            expiry: Some(old_expiry),
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            merge_ide_account(&mut vault, ProviderKind::Agy, id.clone(), older, now),
+            MergeOutcome::PreservedExisting
+        );
+        let rec = vault.find(ProviderKind::Agy, &id).expect("record present");
+        assert_eq!(
+            rec.envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-at")
+        );
+        assert_eq!(rec.envelope.expiry, Some(fresh_expiry));
+        assert_eq!(rec.last_updated, now - Duration::minutes(10));
+
+        // Undated incoming access/id token without refresh rotation must not overwrite dated tokens.
+        let undated = CredentialEnvelope {
+            access_token: Some(SecretString::from("undated-at")),
+            refresh_token: Some(SecretString::from("fresh-rt")),
+            id_token: Some(SecretString::from("undated-id")),
+            expiry: None,
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            merge_ide_account(&mut vault, ProviderKind::Agy, id.clone(), undated, now),
+            MergeOutcome::PreservedExisting
+        );
+        let rec = vault.find(ProviderKind::Agy, &id).expect("record present");
+        assert_eq!(
+            rec.envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-at")
+        );
+        assert_eq!(
+            rec.envelope
+                .id_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-id")
+        );
+    }
+
+    #[test]
+    fn merge_ide_account_updates_fresher_expiry_and_ignores_blank_tokens() {
+        let now = Utc::now();
+        let fresh_expiry = now + Duration::hours(2);
+        let newer_expiry = now + Duration::hours(4);
+        let id = AccountId::parse("ide.fresh@example.com").expect("valid id");
+        let mut vault = seed_ide_vault(&id, fresh_expiry, now - Duration::minutes(10));
+
+        let fresher = CredentialEnvelope {
+            access_token: Some(SecretString::from("newer-at")),
+            refresh_token: Some(SecretString::from("newer-rt")),
+            id_token: Some(SecretString::from("   ")),
+            expiry: Some(newer_expiry),
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            merge_ide_account(&mut vault, ProviderKind::Agy, id.clone(), fresher, now),
+            MergeOutcome::Updated
+        );
+        let rec = vault.find(ProviderKind::Agy, &id).expect("record present");
+        assert_eq!(
+            rec.envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("newer-at")
+        );
+        assert_eq!(
+            rec.envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("newer-rt")
+        );
+        assert_eq!(
+            rec.envelope
+                .id_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("fresh-id")
+        );
+        assert_eq!(rec.envelope.expiry, Some(newer_expiry));
+        assert_eq!(rec.last_updated, now);
+    }
 }

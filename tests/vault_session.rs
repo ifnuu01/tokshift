@@ -1512,3 +1512,251 @@ fn remove_skips_rewrite_and_backup_when_missing_and_persists_when_found() {
     assert_eq!(fs::read(&vault_path).unwrap(), raw_v3);
     assert_eq!(fs::read(vault.backup_path()).unwrap(), raw_v2);
 }
+
+#[test]
+fn switch_to_upserts_unknown_active_account_without_discarding_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let unknown_id = AccountId::parse("unvaulted@example.com").unwrap();
+    let target_id = AccountId::parse("target@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            "target@example.com",
+            ProviderKind::Agy,
+            AccountSource::Oauth,
+            make_envelope("at_target", "rt_target", now + Duration::hours(1), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    store.set(
+        ProviderKind::Agy,
+        unknown_id.clone(),
+        make_envelope(
+            "at_unknown",
+            "rt_unknown",
+            now + Duration::hours(2),
+            vec![("auth_method", json!("enterprise"))],
+        ),
+    );
+    let refresher = MockRefresher::new();
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    let outcome = mgr
+        .switch_to(ProviderKind::Agy, &target_id, now, SwitchOptions::default())
+        .expect("switch succeeds");
+    assert_eq!(outcome.captured_previous.as_ref(), Some(&unknown_id));
+
+    let captured = vault
+        .find(ProviderKind::Agy, &unknown_id)
+        .unwrap()
+        .expect("unknown active account must be persisted in vault");
+    assert_eq!(captured.source, AccountSource::Cli);
+    assert_eq!(
+        secret_str(captured.envelope.refresh_token.as_ref()),
+        Some("rt_unknown")
+    );
+    assert_eq!(
+        captured.envelope.extra.get("auth_method"),
+        Some(&json!("enterprise"))
+    );
+}
+
+#[test]
+fn switch_to_reconciles_claude_placeholder_account_during_capture() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let uuid = "11223344-5566-7788-99aa-bbccddeeff00";
+    let placeholder_id = AccountId::parse(&format!("claude-{uuid}")).unwrap();
+    let real_id = AccountId::parse("claude.real@example.com").unwrap();
+    let target_id = AccountId::parse("claude.target@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            placeholder_id.as_str(),
+            ProviderKind::Claude,
+            AccountSource::Oauth,
+            make_envelope("old_at", "old_rt", now + Duration::minutes(30), vec![]),
+            now,
+        ))
+        .unwrap();
+    vault
+        .upsert(make_record(
+            target_id.as_str(),
+            ProviderKind::Claude,
+            AccountSource::Oauth,
+            make_envelope("target_at", "target_rt", now + Duration::hours(2), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    store.set(
+        ProviderKind::Claude,
+        real_id.clone(),
+        make_envelope(
+            "fresh_at",
+            "fresh_rt",
+            now + Duration::hours(3),
+            vec![(
+                "__tokshift_claude_oauth_account",
+                json!({
+                    "accountUuid": uuid,
+                    "displayName": "Real Claude"
+                }),
+            )],
+        ),
+    );
+    let refresher = MockRefresher::new();
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    let outcome = mgr
+        .switch_to(
+            ProviderKind::Claude,
+            &target_id,
+            now,
+            SwitchOptions::default(),
+        )
+        .expect("claude switch succeeds");
+    assert_eq!(outcome.captured_previous.as_ref(), Some(&real_id));
+
+    assert!(
+        vault
+            .find(ProviderKind::Claude, &placeholder_id)
+            .unwrap()
+            .is_none()
+    );
+    let migrated = vault
+        .find(ProviderKind::Claude, &real_id)
+        .unwrap()
+        .expect("migrated email account present");
+    assert_eq!(migrated.display_name.as_deref(), Some("Real Claude"));
+    assert_eq!(migrated.source, AccountSource::Oauth);
+    assert_eq!(
+        secret_str(migrated.envelope.refresh_token.as_ref()),
+        Some("fresh_rt")
+    );
+}
+
+#[test]
+fn switch_to_ignores_blank_tokens_returned_by_refresher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let id = AccountId::parse("blank-refresh@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            id.as_str(),
+            ProviderKind::Agy,
+            AccountSource::Oauth,
+            make_envelope("at_orig", "rt_orig", now - Duration::minutes(1), vec![]),
+            now,
+        ))
+        .unwrap();
+
+    let store = MockCredentialStore::default();
+    let refresher = MockRefresher::new().with_behavior(
+        id.clone(),
+        MockRefreshBehavior::Succeed(CredentialEnvelope {
+            access_token: Some(SecretString::from("   ")),
+            refresh_token: Some(SecretString::from("")),
+            id_token: Some(SecretString::from("\t")),
+            expiry: Some(now + Duration::hours(1)),
+            extra: Map::new(),
+        }),
+    );
+    let mgr = SessionManager::new(
+        &vault,
+        &store,
+        &refresher,
+        dir.path().join("active_switch.json"),
+    );
+
+    mgr.switch_to(ProviderKind::Agy, &id, now, SwitchOptions::default())
+        .expect("switch succeeds");
+    let active = store.get(ProviderKind::Agy).unwrap();
+    assert_eq!(
+        secret_str(active.envelope.access_token.as_ref()),
+        Some("at_orig")
+    );
+    assert_eq!(
+        secret_str(active.envelope.refresh_token.as_ref()),
+        Some("rt_orig")
+    );
+}
+
+#[test]
+fn ide_sync_mutate_if_does_not_regress_older_incoming_expiry() {
+    use tokshift::infra::ide_sqlite::{DecryptedIdeAccounts, merge_ide_accounts_into_vault};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_path = dir.path().join("vault.v3.enc");
+    let vault = VaultStore::new(
+        vault_path.clone(),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    );
+    let now = Utc::now();
+    let fresh_expiry = now + Duration::hours(3);
+    let stale_expiry = now + Duration::minutes(15);
+    let ide_id = AccountId::parse("ide.fresh@example.com").unwrap();
+
+    vault
+        .upsert(make_record(
+            ide_id.as_str(),
+            ProviderKind::Agy,
+            AccountSource::Ide,
+            make_envelope("at_fresh", "rt_fresh", fresh_expiry, vec![]),
+            now,
+        ))
+        .unwrap();
+    let raw_before = fs::read(&vault_path).unwrap();
+
+    let older_batch = DecryptedIdeAccounts {
+        discovered: 1,
+        skipped: 0,
+        accounts: vec![(
+            ide_id.clone(),
+            make_envelope("at_stale", "rt_stale", stale_expiry, vec![]),
+        )],
+    };
+    let report = vault
+        .mutate_if(|data| {
+            let report = merge_ide_accounts_into_vault(older_batch, data, ProviderKind::Agy, now);
+            Ok((report.added > 0 || report.updated > 0, report))
+        })
+        .unwrap();
+    assert_eq!(report.updated, 0);
+    assert_eq!(report.preserved, 1);
+    assert_eq!(fs::read(&vault_path).unwrap(), raw_before);
+
+    let saved = vault.find(ProviderKind::Agy, &ide_id).unwrap().unwrap();
+    assert_eq!(
+        secret_str(saved.envelope.refresh_token.as_ref()),
+        Some("rt_fresh")
+    );
+    assert_eq!(saved.envelope.expiry, Some(fresh_expiry));
+}

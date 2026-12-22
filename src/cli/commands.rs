@@ -1,6 +1,7 @@
 //! Command execution handlers bridging [`crate::cli::Cli`] to core domain APIs.
 
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +33,7 @@ use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
     CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
-    classify_token_health, merge_active_envelope,
+    capture_active_if_fresher, classify_token_health,
 };
 use crate::core::update::{
     UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
@@ -43,6 +44,7 @@ use crate::core::{
     AccountId, AppConfig, AppError, CredentialEnvelope, GuardConfig, ProviderKind, QuotaReport,
     TokenHealth,
 };
+use crate::infra::crypto::{self, KeyProvider, KeyringKeyProvider};
 use crate::infra::fs as infra_fs;
 use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
@@ -54,7 +56,6 @@ use crate::providers::agy::{
 };
 use crate::providers::claude::{
     CLAUDE_API_BASE_URL, ClaudeCredentialStore, ClaudeOAuthQuotaFetcher, NoopClaudeRefresher,
-    claude_placeholder_account_id,
 };
 use crate::providers::codex::{
     CODEX_API_BASE_URL, CodexAuthMode, CodexCredentialStore, CodexOAuthQuotaFetcher,
@@ -108,7 +109,7 @@ pub async fn execute(cli: &Cli) -> Result<ExitCode> {
         } => cmd_switch(cli, provider, &paths, target, source.to_core(), live),
         Command::Best { live } => cmd_best(cli, provider, &paths, live),
         Command::Next { live } => cmd_next(cli, provider, &paths, live),
-        Command::Run { args } => cmd_run(provider, args),
+        Command::Run { args } => cmd_run(provider, &paths, args),
         Command::Usage { target, all } => cmd_usage(cli, provider, &paths, target.as_deref(), *all)
             .await
             .map(|()| ExitCode::SUCCESS),
@@ -307,32 +308,6 @@ pub(super) fn read_active_email(provider: ProviderKind) -> Option<AccountId> {
     }
 }
 
-fn derive_display_name(provider: ProviderKind, envelope: &CredentialEnvelope) -> Option<String> {
-    if provider == ProviderKind::Claude
-        && let Some(oauth_account) = envelope
-            .extra
-            .get(crate::providers::claude::CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            .or_else(|| {
-                envelope
-                    .extra
-                    .get(crate::providers::claude::LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
-            })
-            .and_then(serde_json::Value::as_object)
-    {
-        for key in ["displayName", "fullName"] {
-            if let Some(name) = oauth_account
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(name.to_owned());
-            }
-        }
-    }
-    None
-}
-
 fn auto_capture_with_store<K, C>(
     provider: ProviderKind,
     store: &C,
@@ -341,61 +316,97 @@ fn auto_capture_with_store<K, C>(
     now: chrono::DateTime<Utc>,
 ) -> Result<Option<AccountId>, AppError>
 where
-    K: crate::infra::crypto::KeyProvider,
+    K: KeyProvider,
     C: CredentialStore,
 {
     if isolated {
         return Ok(None);
     }
-    let Some(active) = store.read_active(provider)? else {
+    capture_active_if_fresher(vault, store, provider, now)
+}
+
+fn recover_stale_inspect_swap_with_store<K, C>(
+    provider: ProviderKind,
+    coord: &InspectSwapCoordinator,
+    vault: &VaultStore<K>,
+    store: &C,
+    switch_lock_path: &Path,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<AccountId>, AppError>
+where
+    K: KeyProvider,
+    C: CredentialStore,
+{
+    if provider != ProviderKind::Agy {
+        return Ok(None);
+    }
+    let _switch_lock = infra_fs::FileLock::acquire(switch_lock_path)?;
+    let Some(orig_id) = coord.recover_stale(now)? else {
         return Ok(None);
     };
-    let Some(id) = active.account_id else {
-        return Ok(None);
-    };
-    let placeholder_id = if provider == ProviderKind::Claude && id.as_str().contains('@') {
-        claude_placeholder_account_id(&active.envelope).filter(|pid| *pid != id)
+    if let Err(err) = capture_active_if_fresher(vault, store, provider, now) {
+        tracing::warn!(
+            provider = %provider,
+            error = %err,
+            "failed to capture active token during stale inspect_swap recovery"
+        );
+    }
+    if let Some(record) = vault.find(provider, &orig_id)? {
+        store.write_active(provider, &record.id, &record.envelope)?;
     } else {
-        None
+        tracing::warn!(
+            provider = %provider,
+            account = %orig_id,
+            "stale inspect_swap original account not found in vault; skipping restore"
+        );
+    }
+    Ok(Some(orig_id))
+}
+
+fn recover_stale_inspect_swap_if_needed(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    vault: Option<&VaultStore<RuntimeKeyProvider>>,
+) {
+    if provider != ProviderKind::Agy || is_isolated_mode() || !paths.inspect_swap_path().exists() {
+        return;
+    }
+    let owned_vault;
+    let vault_ref = match vault {
+        Some(v) => v,
+        None => match open_vault(paths) {
+            Ok(v) => {
+                owned_vault = v;
+                &owned_vault
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to open vault for stale inspect_swap recovery");
+                return;
+            }
+        },
     };
-    let display_name = derive_display_name(provider, &active.envelope);
-    let id_for_insert = id.clone();
-    let changed = vault.mutate_if_changed(|data| {
-        let removed_placeholder = placeholder_id
-            .as_ref()
-            .and_then(|pid| data.remove(provider, pid));
-        if let Some(existing_rec) = data.find_mut(provider, &id_for_insert) {
-            let mut modified = removed_placeholder.is_some();
-            if merge_active_envelope(existing_rec, &active.envelope, now) {
-                modified = true;
-            }
-            let candidate_name =
-                display_name.or_else(|| removed_placeholder.and_then(|old| old.display_name));
-            if existing_rec.display_name.is_none()
-                && let Some(name) = candidate_name
-            {
-                existing_rec.display_name = Some(name);
-                existing_rec.last_updated = now;
-                modified = true;
-            }
-            return Ok(modified);
+    let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
+    let store = AgyKeyringStore::default();
+    let lock_path = paths.provider_switch_lock_path(provider);
+    match recover_stale_inspect_swap_with_store(
+        provider,
+        &coord,
+        vault_ref,
+        &store,
+        &lock_path,
+        Utc::now(),
+    ) {
+        Ok(Some(restored)) => {
+            tracing::warn!(
+                account = %restored,
+                "recovered stale inspect_swap marker and restored original agy account"
+            );
         }
-        let source = removed_placeholder
-            .as_ref()
-            .map_or(AccountSource::Cli, |old| old.source.clone());
-        let resolved_display_name =
-            display_name.or_else(|| removed_placeholder.and_then(|old| old.display_name));
-        data.upsert(AccountRecord {
-            id: id_for_insert.clone(),
-            provider,
-            display_name: resolved_display_name,
-            source,
-            envelope: active.envelope,
-            last_updated: now,
-        });
-        Ok(true)
-    })?;
-    Ok(changed.then_some(id))
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to recover stale inspect_swap marker on startup");
+        }
+    }
 }
 
 /// Imports the currently logged-in native CLI account into `vault` if missing,
@@ -585,13 +596,15 @@ fn build_session_and_switch(
     }
 }
 
-fn cmd_run(provider: ProviderKind, args: &[String]) -> Result<ExitCode> {
+fn cmd_run(provider: ProviderKind, paths: &RuntimePaths, args: &[String]) -> Result<ExitCode> {
+    recover_stale_inspect_swap_if_needed(provider, paths, None);
     Ok(launch_provider_command(provider, args)?)
 }
 
 fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
     let config = load_config_or_default(paths)?;
     let vault = open_vault(paths)?;
+    recover_stale_inspect_swap_if_needed(provider, paths, Some(&vault));
     auto_capture_active_if_missing(provider, paths, &vault);
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let cache = open_cache(paths, &config);
@@ -644,6 +657,7 @@ fn cmd_switch(
 ) -> Result<ExitCode> {
     let _ = build_live_switch_options(cli, live)?;
     let vault = open_vault(paths)?;
+    recover_stale_inspect_swap_if_needed(provider, paths, Some(&vault));
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let record = resolve_target(&accounts, target)?;
     build_session_and_switch(cli, provider, paths, &record.id, source, live)
@@ -754,6 +768,7 @@ fn cmd_next(
 ) -> Result<ExitCode> {
     let _ = build_live_switch_options(cli, live)?;
     let vault = open_vault(paths)?;
+    recover_stale_inspect_swap_if_needed(provider, paths, Some(&vault));
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let active_id = read_active_email(provider);
 
@@ -1162,8 +1177,44 @@ fn read_token_from_stdin() -> Result<SecretString, AppError> {
     read_hidden_prompt("Enter token/API key (input hidden): ")
 }
 
+fn apply_hidden_prompt_key(
+    secret: &mut Zeroizing<String>,
+    key: ratatui::crossterm::event::KeyEvent,
+) -> Result<bool, AppError> {
+    use ratatui::crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+
+    if key.kind != KeyEventKind::Press {
+        return Ok(false);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return Err(AppError::InvalidInput("token input cancelled".to_owned()));
+    }
+    match key.code {
+        KeyCode::Enter => Ok(true),
+        KeyCode::Backspace => {
+            secret.pop();
+            Ok(false)
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            if u64::try_from(secret.len()).unwrap_or(u64::MAX) >= MAX_STDIN_TOKEN_BYTES {
+                return Err(AppError::InvalidInput(
+                    "token exceeds maximum allowed size of 64 KiB".to_owned(),
+                ));
+            }
+            secret.push(ch);
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
-    use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::event::{self, Event};
     use ratatui::crossterm::terminal;
 
     struct RawModeGuard;
@@ -1185,28 +1236,14 @@ fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
 
     loop {
         if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                drop(raw_guard);
-                let _ = writeln!(io::stderr().lock());
-                return Err(AppError::InvalidInput("token input cancelled".to_owned()));
-            }
-            match key.code {
-                KeyCode::Enter => break,
-                KeyCode::Backspace => {
-                    secret.pop();
+            match apply_hidden_prompt_key(&mut secret, key) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    drop(raw_guard);
+                    let _ = writeln!(io::stderr().lock());
+                    return Err(err);
                 }
-                KeyCode::Char(ch) => {
-                    if u64::try_from(secret.len()).unwrap_or(u64::MAX) >= MAX_STDIN_TOKEN_BYTES {
-                        return Err(AppError::InvalidInput(
-                            "token exceeds maximum allowed size of 64 KiB".to_owned(),
-                        ));
-                    }
-                    secret.push(ch);
-                }
-                _ => {}
             }
         }
     }
@@ -1349,12 +1386,32 @@ async fn cmd_sync(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Re
     }
 }
 
+fn remove_account_and_cache<K: KeyProvider>(
+    vault: &VaultStore<K>,
+    cache: &QuotaCache,
+    provider: ProviderKind,
+    target_id: &AccountId,
+) -> Result<(), AppError> {
+    vault.remove(provider, target_id)?;
+    if let Err(err) = cache.remove(provider, target_id) {
+        tracing::warn!(
+            provider = %provider,
+            account = %target_id,
+            error = %err,
+            "failed to remove account from quota cache"
+        );
+    }
+    Ok(())
+}
+
 fn cmd_remove(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths, target: &str) -> Result<()> {
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let record = resolve_target(&accounts, target)?;
     let removed_id = record.id.clone();
-    vault.remove(provider, &removed_id)?;
+    let config = load_config_or_default(paths).unwrap_or_default();
+    let cache = open_cache(paths, &config);
+    remove_account_and_cache(&vault, &cache, provider, &removed_id)?;
 
     if cli.effective_format() == OutputFormat::Json {
         output::write_json(&serde_json::json!({
@@ -1628,13 +1685,16 @@ async fn fetch_active_oauth_guard_report(
         return Ok(report);
     }
 
+    let mut last_err: Option<AppError> = None;
     if let (Some(client), Some(rec)) = (oauth_client, accounts.iter().find(|a| a.id == *active_id))
     {
         match client.refresh_and_cache(cache, rec, now).await {
             Ok(Some(live)) => return Ok(live),
             Ok(None) => {}
+            Err(err @ AppError::AuthRequired(_)) => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(account = %active_id, error = %err, "live guard quota fetch failed; falling back to cache");
+                last_err = Some(err);
             }
         }
     }
@@ -1644,12 +1704,16 @@ async fn fetch_active_oauth_guard_report(
     let cached = spawn_blocking(move || cache_clone.get_stale(provider, &active_clone))
         .await
         .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
-    cached.ok_or_else(|| {
-        AppError::Unsupported(format!(
-            "no cached quota exists and live quota fetch is unavailable for provider '{provider}'"
-        ))
-        .into()
-    })
+    if let Some(report) = cached {
+        return Ok(report);
+    }
+    if let Some(err) = last_err {
+        return Err(err.into());
+    }
+    Err(AppError::Unsupported(format!(
+        "no cached quota exists and live quota fetch is unavailable for provider '{provider}'"
+    ))
+    .into())
 }
 
 #[allow(
@@ -1772,21 +1836,51 @@ async fn cmd_watch(
     Ok(())
 }
 
+fn resolve_vault_check_target(
+    paths: &RuntimePaths,
+    isolated: bool,
+) -> Result<(PathBuf, RuntimeKeyProvider)> {
+    if paths.vault.exists() {
+        return Ok((paths.vault.clone(), RuntimeKeyProvider::from_env()?));
+    }
+    if let Some(ref legacy) = paths.legacy_aisw_v3_vault {
+        let kp = if isolated {
+            RuntimeKeyProvider::from_env()?
+        } else {
+            RuntimeKeyProvider::Keyring(KeyringKeyProvider::new(
+                crypto::LEGACY_AISW_KEYRING_SERVICE,
+                crypto::KEYRING_USER,
+            ))
+        };
+        return Ok((legacy.clone(), kp));
+    }
+    if let Some(ref legacy) = paths.legacy_v3_vault {
+        let kp = if isolated {
+            RuntimeKeyProvider::from_env()?
+        } else {
+            RuntimeKeyProvider::Keyring(KeyringKeyProvider::new(
+                crypto::LEGACY_KEYRING_SERVICE,
+                crypto::KEYRING_USER,
+            ))
+        };
+        return Ok((legacy.clone(), kp));
+    }
+    if let Some(ref legacy) = paths.legacy_vault {
+        return Ok((legacy.clone(), RuntimeKeyProvider::from_env()?));
+    }
+    Ok((paths.vault.clone(), RuntimeKeyProvider::from_env()?))
+}
+
 fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
-    let key_provider = RuntimeKeyProvider::from_env()?;
-    let target_path = if !paths.vault.exists()
-        && let Some(ref legacy) = paths.legacy_vault
-    {
-        legacy.clone()
-    } else {
-        paths.vault.clone()
-    };
+    let (target_path, key_provider) = resolve_vault_check_target(paths, is_isolated_mode())?;
+    let mut display_paths = paths.clone();
+    display_paths.vault.clone_from(&target_path);
     let vault = VaultStore::new(target_path, key_provider);
     let integrity = vault.check_integrity();
     if let VaultIntegrity::Corrupt { reason } = integrity {
         return Err(AppError::VaultCorrupt(reason).into());
     }
-    output::render_vault_check(cli, paths, &integrity)
+    output::render_vault_check(cli, &display_paths, &integrity)
 }
 
 async fn cmd_update(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
@@ -2705,5 +2799,389 @@ mod tests {
         .expect("fallback to stale cache on 429");
         assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
         assert!((fallback.groups[0].buckets[0].remaining_pct - 40.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn active_oauth_guard_report_propagates_auth_required_and_real_errors() {
+        use crate::core::{QuotaBucket, QuotaGroup, QuotaWindow};
+
+        let dir = TempDir::new().expect("tempdir");
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let now = Utc::now();
+        let rec = make_record(
+            ProviderKind::Claude,
+            "auth@example.com",
+            Some("expired-secret-token"),
+            None,
+            Some(now + Duration::hours(1)),
+        );
+
+        // 1. Without stale cache, HTTP 429 returns real Transient error (never fabricated Unsupported).
+        let (rl_url, _) = spawn_mock_http(429, "{}").await;
+        let rl_client =
+            OAuthQuotaClient::with_base_url(ProviderKind::Claude, &rl_url).expect("rl client");
+        let err = fetch_active_oauth_guard_report(
+            ProviderKind::Claude,
+            &cache,
+            &rec.id,
+            std::slice::from_ref(&rec),
+            Some(&rl_client),
+            now,
+        )
+        .await
+        .expect_err("429 without cache must return Transient");
+        assert!(
+            matches!(err.downcast_ref::<AppError>(), Some(AppError::Transient(_))),
+            "expected AppError::Transient, got {err:?}"
+        );
+
+        // 2. Even WITH stale cache present, HTTP 401/403 must propagate AuthRequired immediately.
+        cache
+            .insert(
+                QuotaReport {
+                    provider: ProviderKind::Claude,
+                    account_id: rec.id.clone(),
+                    groups: vec![QuotaGroup {
+                        id: "claude".to_owned(),
+                        name: "Claude Code".to_owned(),
+                        description: None,
+                        buckets: vec![QuotaBucket::new(
+                            "five_hour",
+                            "five hour",
+                            QuotaWindow::FiveHour,
+                            0.9,
+                            None,
+                            None,
+                        )],
+                    }],
+                    fetched_at: now - Duration::hours(1),
+                },
+                now - Duration::hours(1),
+            )
+            .expect("seed stale cache");
+
+        let (auth_url, _) = spawn_mock_http(401, r#"{"error":"unauthorized"}"#).await;
+        let auth_client =
+            OAuthQuotaClient::with_base_url(ProviderKind::Claude, &auth_url).expect("auth client");
+        let err = fetch_active_oauth_guard_report(
+            ProviderKind::Claude,
+            &cache,
+            &rec.id,
+            std::slice::from_ref(&rec),
+            Some(&auth_client),
+            now,
+        )
+        .await
+        .expect_err("401 must propagate AuthRequired instead of stale cache");
+        assert!(
+            matches!(
+                err.downcast_ref::<AppError>(),
+                Some(AppError::AuthRequired(_))
+            ),
+            "expected AppError::AuthRequired, got {err:?}"
+        );
+    }
+
+    struct CaptureMockStore {
+        active: std::sync::Mutex<Option<crate::core::ActiveCredential>>,
+    }
+
+    impl CredentialStore for CaptureMockStore {
+        fn read_active(
+            &self,
+            _provider: ProviderKind,
+        ) -> Result<Option<crate::core::ActiveCredential>, AppError> {
+            Ok(self.active.lock().expect("lock").clone())
+        }
+
+        fn write_active(
+            &self,
+            _provider: ProviderKind,
+            account_id: &AccountId,
+            envelope: &CredentialEnvelope,
+        ) -> Result<(), AppError> {
+            *self.active.lock().expect("lock") = Some(crate::core::ActiveCredential {
+                account_id: Some(account_id.clone()),
+                envelope: envelope.clone(),
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn recover_stale_inspect_swap_captures_active_and_restores_original() {
+        use crate::core::guard::InspectSwapMarker;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let orig = make_record(
+            ProviderKind::Agy,
+            "orig@example.com",
+            Some("orig-at"),
+            Some("orig-rt"),
+            Some(now + Duration::hours(2)),
+        );
+        let crashed = make_record(
+            ProviderKind::Agy,
+            "crashed@example.com",
+            Some("crashed-old-at"),
+            Some("crashed-old-rt"),
+            Some(now + Duration::hours(1)),
+        );
+        vault.upsert(orig.clone()).expect("upsert orig");
+        vault.upsert(crashed.clone()).expect("upsert crashed");
+
+        let marker_path = dir.path().join("inspect_swap.json");
+        let stale_marker = InspectSwapMarker {
+            owner_pid: 999_999_999,
+            original_account: orig.id.clone(),
+            inspecting_account: crashed.id.clone(),
+            started_at: now - Duration::minutes(10),
+            user_switched_to: None,
+        };
+        std::fs::write(
+            &marker_path,
+            serde_json::to_vec(&stale_marker).expect("serialize"),
+        )
+        .expect("write stale marker");
+
+        let store = CaptureMockStore {
+            active: std::sync::Mutex::new(Some(crate::core::ActiveCredential {
+                account_id: Some(crashed.id.clone()),
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("crashed-rotated-at")),
+                    refresh_token: Some(SecretString::from("crashed-rotated-rt")),
+                    id_token: None,
+                    expiry: Some(now + Duration::hours(3)),
+                    extra: serde_json::Map::new(),
+                },
+            })),
+        };
+        let coord = InspectSwapCoordinator::new(marker_path);
+        let lock_path = dir.path().join("switch-agy.lock");
+
+        let recovered = recover_stale_inspect_swap_with_store(
+            ProviderKind::Agy,
+            &coord,
+            &vault,
+            &store,
+            &lock_path,
+            now,
+        )
+        .expect("recover succeeds");
+        assert_eq!(recovered, Some(orig.id.clone()));
+        assert!(!coord.path().exists());
+
+        // Crashed inspected account's rotated tokens must be captured.
+        let saved_crashed = vault
+            .find(ProviderKind::Agy, &crashed.id)
+            .expect("find crashed")
+            .expect("crashed present");
+        assert_eq!(
+            saved_crashed
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("crashed-rotated-rt")
+        );
+
+        // Original account must be restored as active.
+        let active = store
+            .read_active(ProviderKind::Agy)
+            .expect("read active")
+            .expect("active present");
+        assert_eq!(active.account_id, Some(orig.id));
+    }
+
+    #[test]
+    fn remove_account_and_cache_clears_both_stores() {
+        use crate::core::{QuotaBucket, QuotaGroup, QuotaWindow};
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let cache = QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        );
+        let now = Utc::now();
+        let victim = make_record(
+            ProviderKind::Agy,
+            "victim@example.com",
+            Some("at"),
+            Some("rt"),
+            Some(now + Duration::hours(1)),
+        );
+        let keeper = make_record(
+            ProviderKind::Agy,
+            "keeper@example.com",
+            Some("at2"),
+            Some("rt2"),
+            Some(now + Duration::hours(1)),
+        );
+        vault.upsert(victim.clone()).expect("upsert victim");
+        vault.upsert(keeper.clone()).expect("upsert keeper");
+
+        let make_rep = |id: &AccountId| QuotaReport {
+            provider: ProviderKind::Agy,
+            account_id: id.clone(),
+            groups: vec![QuotaGroup {
+                id: "gemini".to_owned(),
+                name: "Gemini".to_owned(),
+                description: None,
+                buckets: vec![QuotaBucket::new(
+                    "g-5h",
+                    "5h",
+                    QuotaWindow::FiveHour,
+                    0.5,
+                    None,
+                    None,
+                )],
+            }],
+            fetched_at: now,
+        };
+        cache
+            .insert(make_rep(&victim.id), now)
+            .expect("cache victim");
+        cache
+            .insert(make_rep(&keeper.id), now)
+            .expect("cache keeper");
+
+        remove_account_and_cache(&vault, &cache, ProviderKind::Agy, &victim.id)
+            .expect("remove succeeds");
+        assert!(
+            vault
+                .find(ProviderKind::Agy, &victim.id)
+                .expect("find")
+                .is_none()
+        );
+        assert!(cache.get_stale(ProviderKind::Agy, &victim.id).is_none());
+        assert!(
+            vault
+                .find(ProviderKind::Agy, &keeper.id)
+                .expect("find")
+                .is_some()
+        );
+        assert!(cache.get_stale(ProviderKind::Agy, &keeper.id).is_some());
+    }
+
+    #[test]
+    fn resolve_vault_check_target_prefers_current_then_legacy_v3_then_v2() {
+        let dir = TempDir::new().expect("tempdir");
+        let default_vault = dir.path().join("tokshift").join("vault.v3.enc");
+        let legacy_aisw = dir.path().join("aisw").join("vault.v3.enc");
+        let legacy_v3 = dir.path().join("agy-switch").join("vault.v3.enc");
+        let legacy_v2 = dir.path().join("accounts.json");
+
+        let base_paths = RuntimePaths {
+            vault: default_vault.clone(),
+            legacy_aisw_v3_vault: Some(legacy_aisw.clone()),
+            legacy_v3_vault: Some(legacy_v3.clone()),
+            legacy_vault: Some(legacy_v2.clone()),
+            config: dir.path().join("config.toml"),
+            cache: dir.path().join("cache.json"),
+            legacy_caches: Vec::new(),
+            event: dir.path().join("event.json"),
+            update_cache: dir.path().join("update.json"),
+        };
+
+        // 1. Prefers legacy_aisw_v3_vault when primary does not exist.
+        let (path, _) = resolve_vault_check_target(&base_paths, false).expect("aisw v3");
+        assert_eq!(path, legacy_aisw);
+
+        // 2. Falls back to legacy_v3_vault when aisw v3 is absent.
+        let mut p = base_paths.clone();
+        p.legacy_aisw_v3_vault = None;
+        let (path, _) = resolve_vault_check_target(&p, false).expect("agy-switch v3");
+        assert_eq!(path, legacy_v3);
+
+        // 3. Falls back to legacy_vault (v2).
+        p.legacy_v3_vault = None;
+        let (path, _) = resolve_vault_check_target(&p, false).expect("v2");
+        assert_eq!(path, legacy_v2);
+
+        // 4. Prefers primary vault once it exists.
+        std::fs::create_dir_all(default_vault.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&default_vault, b"placeholder").expect("write vault");
+        let (path, _) = resolve_vault_check_target(&base_paths, false).expect("primary");
+        assert_eq!(path, default_vault);
+    }
+
+    #[test]
+    fn apply_hidden_prompt_key_ignores_ctrl_and_alt_modifiers() {
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+        };
+
+        let make_key = |code, modifiers| KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+
+        let mut buf = Zeroizing::new(String::new());
+        assert!(
+            !apply_hidden_prompt_key(&mut buf, make_key(KeyCode::Char('a'), KeyModifiers::NONE))
+                .expect("a")
+        );
+        assert!(
+            !apply_hidden_prompt_key(&mut buf, make_key(KeyCode::Char('B'), KeyModifiers::SHIFT))
+                .expect("B")
+        );
+        // Ctrl and Alt modified chars must be ignored.
+        assert!(
+            !apply_hidden_prompt_key(
+                &mut buf,
+                make_key(KeyCode::Char('v'), KeyModifiers::CONTROL)
+            )
+            .expect("ctrl+v")
+        );
+        assert!(
+            !apply_hidden_prompt_key(&mut buf, make_key(KeyCode::Char('x'), KeyModifiers::ALT))
+                .expect("alt+x")
+        );
+        assert_eq!(buf.as_str(), "aB");
+
+        assert!(
+            !apply_hidden_prompt_key(&mut buf, make_key(KeyCode::Backspace, KeyModifiers::NONE))
+                .expect("bs")
+        );
+        assert_eq!(buf.as_str(), "a");
+
+        // Release events must be ignored.
+        let release = KeyEvent {
+            code: KeyCode::Char('z'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        };
+        assert!(!apply_hidden_prompt_key(&mut buf, release).expect("release"));
+        assert_eq!(buf.as_str(), "a");
+
+        // Ctrl+C cancels input explicitly.
+        assert!(matches!(
+            apply_hidden_prompt_key(
+                &mut buf,
+                make_key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // Enter completes input.
+        assert!(
+            apply_hidden_prompt_key(&mut buf, make_key(KeyCode::Enter, KeyModifiers::NONE))
+                .expect("enter")
+        );
     }
 }
