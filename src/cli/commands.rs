@@ -27,7 +27,7 @@ use crate::core::guard::{
 };
 use crate::core::live_switch::{
     AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, coordinate_live_switch,
-    launch_provider_command,
+    launch_provider_command, resolve_provider_binary,
 };
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
@@ -51,8 +51,8 @@ use crate::infra::ide_sqlite;
 use crate::infra::notify::{DesktopNotifier, NoopNotifier};
 use crate::infra::orca::CliOrcaClient;
 use crate::providers::agy::{
-    AgyKeyringStore, AgyOAuthClient, BrowserOpenMode, OAuthCredentials, OAuthEndpoints,
-    ensure_default_auth_method,
+    AgyKeyringStore, AgyNativeLoginMode, AgyOAuthClient, BrowserOpenMode, OAuthCredentials,
+    OAuthEndpoints, ensure_default_auth_method, is_unified_credential, run_native_agy_login,
 };
 use crate::providers::claude::{
     CLAUDE_API_BASE_URL, ClaudeCredentialStore, ClaudeOAuthQuotaFetcher, NoopClaudeRefresher,
@@ -63,6 +63,8 @@ use crate::providers::codex::{
 };
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
+const ENV_OAUTH_CLIENT_ID: &str = "TOKSHIFT_OAUTH_CLIENT_ID";
+const LEGACY_NON_UNIFIED_AGY_WARNING: &str = "legacy non-unified agy credential; if agy CLI asks to sign in again, re-add this account via 'tokshift add' (or press [a] in TUI)";
 
 /// No-op token refresher for Codex so `SessionManager` still performs
 /// Capture-Before-Switch without inventing an unconfigured OAuth endpoint.
@@ -510,6 +512,30 @@ pub(super) fn build_oauth_client() -> Result<AgyOAuthClient> {
     ))
 }
 
+fn maybe_warn_legacy_non_unified_agy<K: KeyProvider>(
+    vault: &VaultStore<K>,
+    outcome: &mut crate::core::session::SwitchOutcome,
+) {
+    if outcome.provider != ProviderKind::Agy {
+        return;
+    }
+    match vault.find(ProviderKind::Agy, &outcome.account_id) {
+        Ok(Some(rec)) if !is_unified_credential(&rec.envelope) => {
+            outcome
+                .warnings
+                .push(LEGACY_NON_UNIFIED_AGY_WARNING.to_owned());
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                account = %outcome.account_id,
+                error = %err,
+                "failed to inspect vaulted agy credential for unified check"
+            );
+        }
+    }
+}
+
 pub(super) fn switch_provider_account(
     provider: ProviderKind,
     paths: &RuntimePaths,
@@ -526,7 +552,7 @@ pub(super) fn switch_provider_account(
     };
     let now = Utc::now();
 
-    let outcome = match provider {
+    let mut outcome = match provider {
         ProviderKind::Agy => {
             let store = AgyKeyringStore::default();
             let refresher = build_oauth_client()?;
@@ -549,6 +575,7 @@ pub(super) fn switch_provider_account(
     .map_err(map_switch_error)?;
 
     if provider == ProviderKind::Agy {
+        maybe_warn_legacy_non_unified_agy(&vault, &mut outcome);
         let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
         if let Err(err) = coord.note_user_switch(&outcome.account_id) {
             tracing::warn!(error = %err, "failed to record user switch on inspect_swap marker");
@@ -1261,6 +1288,161 @@ fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
     Ok(SecretString::from(trimmed.to_owned()))
 }
 
+fn has_custom_oauth_client_override_values(
+    tokshift_client_id: Option<&str>,
+    agy_client_id: Option<&str>,
+    agy_client_secret: Option<&str>,
+) -> bool {
+    let has_tokshift = tokshift_client_id.is_some_and(|v| !v.trim().is_empty());
+    let has_agy = agy_client_id.is_some_and(|v| !v.trim().is_empty())
+        && agy_client_secret.is_some_and(|v| !v.trim().is_empty());
+    has_tokshift || has_agy
+}
+
+fn has_custom_oauth_client_override() -> bool {
+    let tokshift_id = std::env::var(ENV_OAUTH_CLIENT_ID).ok();
+    let agy_id = std::env::var("AGY_CLIENT_ID").ok();
+    let agy_secret = std::env::var("AGY_CLIENT_SECRET").ok();
+    has_custom_oauth_client_override_values(
+        tokshift_id.as_deref(),
+        agy_id.as_deref(),
+        agy_secret.as_deref(),
+    )
+}
+
+/// Restores the previously active `agy` credential if native login fails,
+/// returns no account ID, or is cancelled (future dropped mid-`.await`).
+struct RestorePreviousActiveGuard<'a, C: CredentialStore> {
+    store: &'a C,
+    previous: Option<(AccountId, CredentialEnvelope)>,
+}
+
+impl<'a, C: CredentialStore> RestorePreviousActiveGuard<'a, C> {
+    fn new(store: &'a C, previous: Option<(AccountId, CredentialEnvelope)>) -> Self {
+        Self { store, previous }
+    }
+
+    fn disarm(&mut self) {
+        self.previous = None;
+    }
+
+    fn restore_now(&mut self) {
+        let Some((prev_id, prev_env)) = self.previous.take() else {
+            return;
+        };
+        if let Err(err) = self
+            .store
+            .write_active(ProviderKind::Agy, &prev_id, &prev_env)
+        {
+            tracing::warn!(
+                account = %prev_id,
+                error = %err,
+                "failed to restore previous active agy credential after aborted native login"
+            );
+        }
+    }
+}
+
+impl<C: CredentialStore> Drop for RestorePreviousActiveGuard<'_, C> {
+    fn drop(&mut self) {
+        self.restore_now();
+    }
+}
+
+fn upsert_agy_preserving_display_name<K: KeyProvider>(
+    vault: &VaultStore<K>,
+    id: &AccountId,
+    source: AccountSource,
+    envelope: CredentialEnvelope,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), AppError> {
+    let derived_name = crate::core::session::derive_display_name(ProviderKind::Agy, &envelope);
+    vault.mutate_if_changed(|data| {
+        let preserved_display_name = data
+            .find(ProviderKind::Agy, id)
+            .and_then(|existing| existing.display_name.clone())
+            .or(derived_name);
+        data.upsert(AccountRecord {
+            id: id.clone(),
+            provider: ProviderKind::Agy,
+            display_name: preserved_display_name,
+            source,
+            envelope,
+            last_updated: now,
+        });
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+/// Pure-store helper implementing Capture-Before-Add -> native login -> read & upsert
+/// unified credential -> restore `previous_active` on failure, missing ID, or cancellation.
+async fn capture_and_upsert_agy_native_login<K, C, F, Fut>(
+    vault: &VaultStore<K>,
+    store: &C,
+    now: chrono::DateTime<Utc>,
+    run_login: F,
+) -> Result<AccountId, AppError>
+where
+    K: KeyProvider,
+    C: CredentialStore,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), AppError>>,
+{
+    if let Err(err) = capture_active_if_fresher(vault, store, ProviderKind::Agy, now) {
+        tracing::warn!(
+            error = %err,
+            "failed to capture active agy credential before native login"
+        );
+    }
+
+    let previous_active = match store.read_active(ProviderKind::Agy) {
+        Ok(Some(active)) => active.account_id.map(|id| (id, active.envelope)),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to snapshot previous active agy credential before native login"
+            );
+            None
+        }
+    };
+
+    let mut restore_guard = RestorePreviousActiveGuard::new(store, previous_active);
+    run_login().await?;
+
+    let active = store.read_active(ProviderKind::Agy)?.ok_or_else(|| {
+        AppError::AuthRequired(
+            "native agy login completed but no active agy credential was found in keyring"
+                .to_owned(),
+        )
+    })?;
+    let id = active.account_id.ok_or_else(|| {
+        AppError::AuthRequired(
+            "could not determine account id from native agy login credential".to_owned(),
+        )
+    })?;
+
+    upsert_agy_preserving_display_name(vault, &id, AccountSource::Cli, active.envelope, now)?;
+    restore_guard.disarm();
+    Ok(id)
+}
+
+/// Runs native `agy login` with Capture-Before-Add and cancellation-safe rollback.
+pub(super) async fn add_agy_account_with_native_login(
+    paths: &RuntimePaths,
+    binary: &Path,
+    mode: AgyNativeLoginMode,
+) -> Result<AccountId> {
+    let vault = open_vault(paths)?;
+    let store = AgyKeyringStore::default();
+    let id = capture_and_upsert_agy_native_login(&vault, &store, Utc::now(), || {
+        run_native_agy_login(binary, mode)
+    })
+    .await?;
+    Ok(id)
+}
+
 async fn cmd_add(
     cli: &Cli,
     provider: ProviderKind,
@@ -1322,20 +1504,32 @@ async fn cmd_add(
         return cmd_add_agy_token(cli, &vault, raw_token, now).await;
     }
 
+    if !has_custom_oauth_client_override() {
+        match resolve_provider_binary(ProviderKind::Agy) {
+            Ok(binary) => {
+                let native_mode = match browser {
+                    BrowserChoice::Default => AgyNativeLoginMode::Interactive,
+                    BrowserChoice::None => AgyNativeLoginMode::NoBrowser,
+                };
+                let id = add_agy_account_with_native_login(paths, &binary, native_mode).await?;
+                return render_added_account(cli, provider, &id, "cli", "agy login");
+            }
+            Err(AppError::NotFound(_)) => {
+                tracing::debug!(
+                    "agy binary not found; falling back to built-in OAuth browser login"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
     let open_mode = match browser {
         BrowserChoice::Default => BrowserOpenMode::OpenDefault,
         BrowserChoice::None => BrowserOpenMode::PrintOnly,
     };
     let oauth = build_oauth_client()?;
     let (id, envelope) = oauth.browser_login_with_mode(open_mode).await?;
-    vault.upsert(AccountRecord {
-        id: id.clone(),
-        provider,
-        display_name: None,
-        source: AccountSource::Oauth,
-        envelope,
-        last_updated: now,
-    })?;
+    upsert_agy_preserving_display_name(&vault, &id, AccountSource::Oauth, envelope, now)?;
     render_added_account(cli, provider, &id, "oauth", "OAuth")
 }
 
@@ -3288,5 +3482,407 @@ mod tests {
             "expected AppError::VaultCorrupt, got {corrupt_err:?}"
         );
         assert_eq!(crate::cli::error_kind(&corrupt_err), "vaultCorrupt");
+    }
+
+    fn make_unified_agy_envelope(
+        email: &str,
+        access: &str,
+        refresh: &str,
+        expiry: chrono::DateTime<Utc>,
+    ) -> CredentialEnvelope {
+        let mut extra = serde_json::Map::new();
+        extra.insert("unified".to_owned(), serde_json::json!(true));
+        extra.insert("id_token_email".to_owned(), serde_json::json!(email));
+        CredentialEnvelope {
+            access_token: Some(SecretString::from(access.to_owned())),
+            refresh_token: Some(SecretString::from(refresh.to_owned())),
+            id_token: None,
+            expiry: Some(expiry),
+            extra,
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_and_upsert_agy_native_login_captures_previous_and_upserts_unified_preserving_display_name()
+     {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let alice_id = AccountId::parse("alice@example.com").expect("alice id");
+        let bob_id = AccountId::parse("bob@example.com").expect("bob id");
+
+        vault
+            .upsert(AccountRecord {
+                id: alice_id.clone(),
+                provider: ProviderKind::Agy,
+                display_name: Some("Alice Primary".to_owned()),
+                source: AccountSource::Cli,
+                envelope: make_unified_agy_envelope(
+                    "alice@example.com",
+                    "alice-old-at",
+                    "alice-old-rt",
+                    now - Duration::minutes(10),
+                ),
+                last_updated: now - Duration::hours(1),
+            })
+            .expect("seed alice");
+        vault
+            .upsert(AccountRecord {
+                id: bob_id.clone(),
+                provider: ProviderKind::Agy,
+                display_name: Some("Bob Work".to_owned()),
+                source: AccountSource::Oauth,
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("bob-legacy-at")),
+                    refresh_token: Some(SecretString::from("bob-legacy-rt")),
+                    id_token: Some(SecretString::from("h.p.s")),
+                    expiry: Some(now + Duration::hours(1)),
+                    extra: serde_json::Map::new(),
+                },
+                last_updated: now - Duration::hours(2),
+            })
+            .expect("seed bob");
+
+        let store = CaptureMockStore {
+            active: std::sync::Mutex::new(Some(crate::core::ActiveCredential {
+                account_id: Some(alice_id.clone()),
+                envelope: make_unified_agy_envelope(
+                    "alice@example.com",
+                    "alice-rotated-at",
+                    "alice-rotated-rt",
+                    now + Duration::hours(1),
+                ),
+            })),
+        };
+
+        let added = capture_and_upsert_agy_native_login(&vault, &store, now, || async {
+            *store.active.lock().expect("lock") = Some(crate::core::ActiveCredential {
+                account_id: Some(bob_id.clone()),
+                envelope: make_unified_agy_envelope(
+                    "bob@example.com",
+                    "bob-unified-at",
+                    "bob-unified-rt",
+                    now + Duration::hours(2),
+                ),
+            });
+            Ok(())
+        })
+        .await
+        .expect("native login upsert should succeed");
+
+        assert_eq!(added, bob_id);
+
+        let saved_alice = vault
+            .find(ProviderKind::Agy, &alice_id)
+            .expect("find alice")
+            .expect("alice present");
+        assert_eq!(
+            saved_alice
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("alice-rotated-rt")
+        );
+
+        let saved_bob = vault
+            .find(ProviderKind::Agy, &bob_id)
+            .expect("find bob")
+            .expect("bob present");
+        assert_eq!(saved_bob.source, AccountSource::Cli);
+        assert_eq!(saved_bob.display_name.as_deref(), Some("Bob Work"));
+        assert!(is_unified_credential(&saved_bob.envelope));
+        assert_eq!(
+            saved_bob
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("bob-unified-at")
+        );
+        assert_eq!(
+            saved_bob
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("bob-unified-rt")
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_and_upsert_agy_native_login_restores_previous_on_error_and_missing_id() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let alice_id = AccountId::parse("alice@example.com").expect("alice id");
+        let alice_env = make_unified_agy_envelope(
+            "alice@example.com",
+            "alice-at",
+            "alice-rt",
+            now + Duration::hours(1),
+        );
+
+        let store = CaptureMockStore {
+            active: std::sync::Mutex::new(Some(crate::core::ActiveCredential {
+                account_id: Some(alice_id.clone()),
+                envelope: alice_env,
+            })),
+        };
+
+        // 1. Login failure after mutating/clearing store restores previous active and still captures it.
+        let err = capture_and_upsert_agy_native_login(&vault, &store, now, || async {
+            *store.active.lock().expect("lock") = None;
+            Err(AppError::Transient("login cancelled".to_owned()))
+        })
+        .await
+        .expect_err("failed login must return error");
+        assert!(matches!(err, AppError::Transient(_)));
+        let restored = store
+            .read_active(ProviderKind::Agy)
+            .expect("read")
+            .expect("previous active restored");
+        assert_eq!(restored.account_id, Some(alice_id.clone()));
+        assert_eq!(
+            restored
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("alice-rt")
+        );
+        assert!(
+            vault
+                .find(ProviderKind::Agy, &alice_id)
+                .expect("find")
+                .is_some()
+        );
+
+        // 2. Login returning Ok(()) with missing account_id restores previous active.
+        let err = capture_and_upsert_agy_native_login(&vault, &store, now, || async {
+            *store.active.lock().expect("lock") = Some(crate::core::ActiveCredential {
+                account_id: None,
+                envelope: CredentialEnvelope::default(),
+            });
+            Ok(())
+        })
+        .await
+        .expect_err("missing account id must fail");
+        assert!(matches!(err, AppError::AuthRequired(_)));
+        let restored = store
+            .read_active(ProviderKind::Agy)
+            .expect("read")
+            .expect("previous active restored after missing id");
+        assert_eq!(restored.account_id, Some(alice_id.clone()));
+
+        // 3. Login returning Ok(()) with empty keyring restores previous active.
+        let err = capture_and_upsert_agy_native_login(&vault, &store, now, || async {
+            *store.active.lock().expect("lock") = None;
+            Ok(())
+        })
+        .await
+        .expect_err("empty keyring after login must fail");
+        assert!(matches!(err, AppError::AuthRequired(_)));
+        let restored = store
+            .read_active(ProviderKind::Agy)
+            .expect("read")
+            .expect("previous active restored after empty keyring");
+        assert_eq!(restored.account_id, Some(alice_id));
+    }
+
+    #[tokio::test]
+    async fn capture_and_upsert_agy_native_login_restores_previous_on_cancellation() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let alice_id = AccountId::parse("alice@example.com").expect("alice id");
+        let alice_env = make_unified_agy_envelope(
+            "alice@example.com",
+            "alice-at",
+            "alice-rt",
+            now + Duration::hours(1),
+        );
+        let store = CaptureMockStore {
+            active: std::sync::Mutex::new(Some(crate::core::ActiveCredential {
+                account_id: Some(alice_id.clone()),
+                envelope: alice_env.clone(),
+            })),
+        };
+
+        // Future cancellation (drop mid-.await) restores previous active via RAII guard.
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancelled = {
+            let login_fut = capture_and_upsert_agy_native_login(&vault, &store, now, || async {
+                *store.active.lock().expect("lock") = None;
+                let _ = cancel_tx.send(());
+                std::future::pending::<Result<(), AppError>>().await
+            });
+            tokio::pin!(login_fut);
+            tokio::select! {
+                _ = &mut login_fut => false,
+                _ = &mut cancel_rx => true,
+            }
+        };
+        assert!(cancelled, "cancel branch should win while login is pending");
+        let restored_after_cancel = store
+            .read_active(ProviderKind::Agy)
+            .expect("read")
+            .expect("previous active should be restored after drop");
+        assert_eq!(restored_after_cancel.account_id, Some(alice_id));
+        assert_eq!(
+            restored_after_cancel
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            alice_env
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret)
+        );
+    }
+
+    #[test]
+    fn switch_warns_for_legacy_non_unified_agy_and_clean_for_unified() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let legacy_id = AccountId::parse("legacy@example.com").expect("legacy id");
+        let unified_id = AccountId::parse("unified@example.com").expect("unified id");
+
+        vault
+            .upsert(AccountRecord {
+                id: legacy_id.clone(),
+                provider: ProviderKind::Agy,
+                display_name: None,
+                source: AccountSource::Oauth,
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("legacy-at")),
+                    refresh_token: Some(SecretString::from("legacy-rt")),
+                    id_token: Some(SecretString::from("h.p.s")),
+                    expiry: Some(now + Duration::hours(1)),
+                    extra: serde_json::Map::new(),
+                },
+                last_updated: now,
+            })
+            .expect("seed legacy");
+        vault
+            .upsert(AccountRecord {
+                id: unified_id.clone(),
+                provider: ProviderKind::Agy,
+                display_name: None,
+                source: AccountSource::Cli,
+                envelope: make_unified_agy_envelope(
+                    "unified@example.com",
+                    "unified-at",
+                    "unified-rt",
+                    now + Duration::hours(1),
+                ),
+                last_updated: now,
+            })
+            .expect("seed unified");
+
+        let store = CaptureMockStore {
+            active: std::sync::Mutex::new(None),
+        };
+        let refresher = NoopCodexRefresher;
+        let session =
+            SessionManager::new(&vault, &store, &refresher, dir.path().join("event.json"));
+
+        let mut legacy_outcome = session
+            .switch_to(ProviderKind::Agy, &legacy_id, now, SwitchOptions::default())
+            .expect("switch to legacy");
+        maybe_warn_legacy_non_unified_agy(&vault, &mut legacy_outcome);
+        assert!(
+            legacy_outcome
+                .warnings
+                .iter()
+                .any(|w| w == LEGACY_NON_UNIFIED_AGY_WARNING),
+            "expected legacy warning, got {:?}",
+            legacy_outcome.warnings
+        );
+
+        let mut unified_outcome = session
+            .switch_to(
+                ProviderKind::Agy,
+                &unified_id,
+                now,
+                SwitchOptions::default(),
+            )
+            .expect("switch to unified");
+        maybe_warn_legacy_non_unified_agy(&vault, &mut unified_outcome);
+        assert!(
+            !unified_outcome
+                .warnings
+                .iter()
+                .any(|w| w == LEGACY_NON_UNIFIED_AGY_WARNING),
+            "unified switch must not warn, got {:?}",
+            unified_outcome.warnings
+        );
+        assert_eq!(unified_outcome.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn custom_oauth_client_override_detection() {
+        assert!(!has_custom_oauth_client_override_values(None, None, None));
+        assert!(!has_custom_oauth_client_override_values(
+            Some("   "),
+            Some(""),
+            Some("secret")
+        ));
+        assert!(has_custom_oauth_client_override_values(
+            Some("custom-id"),
+            None,
+            None
+        ));
+        assert!(has_custom_oauth_client_override_values(
+            None,
+            Some("agy-id"),
+            Some("agy-secret")
+        ));
+        assert!(!has_custom_oauth_client_override_values(
+            None,
+            Some("agy-id-only"),
+            None
+        ));
+        assert!(!has_custom_oauth_client_override_values(
+            None,
+            None,
+            Some("agy-secret-only")
+        ));
+    }
+
+    #[test]
+    fn add_agy_account_with_native_login_future_is_send() {
+        fn assert_send<F: std::future::Future + Send>(_f: F) {}
+        let paths = RuntimePaths {
+            vault: PathBuf::from("vault.enc"),
+            legacy_aisw_v3_vault: None,
+            legacy_v3_vault: None,
+            legacy_vault: None,
+            config: PathBuf::from("config.toml"),
+            cache: PathBuf::from("cache.json"),
+            legacy_caches: Vec::new(),
+            event: PathBuf::from("event.json"),
+            update_cache: PathBuf::from("update.json"),
+        };
+        let binary = Path::new("agy");
+        assert_send(add_agy_account_with_native_login(
+            &paths,
+            binary,
+            AgyNativeLoginMode::BackgroundSilent,
+        ));
     }
 }
