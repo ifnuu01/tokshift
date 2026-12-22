@@ -13,9 +13,11 @@ let mockConfig = {};
 let mockInfoResponse = null;
 let mockQuickPickItems = null;
 let mockQuickPickOptions = null;
+let mockQuickPickResult = null;
 let mockErrorMessage = null;
 let mockWarningMessage = null;
 let mockInfoMessage = null;
+let mockTerminalCommands = [];
 
 const mockVscode = {
   StatusBarAlignment: { Right: 2, Left: 1 },
@@ -26,6 +28,7 @@ const mockVscode = {
   },
   QuickPickItemKind: { Separator: -1, Default: 0 },
   ProgressLocation: { Notification: 15 },
+  env: { shell: 'powershell.exe' },
   window: {
     createStatusBarItem: (alignment, priority) => {
       mockStatusBarItem = {
@@ -44,7 +47,7 @@ const mockVscode = {
     showQuickPick: async (items, options) => {
       mockQuickPickItems = items;
       mockQuickPickOptions = options;
-      return null; // Simulate user dismissing
+      return mockQuickPickResult;
     },
     showErrorMessage: async (msg, ...items) => {
       mockErrorMessage = msg;
@@ -61,7 +64,10 @@ const mockVscode = {
       }
       return items[0];
     },
-    createTerminal: () => ({ show: () => {}, sendText: () => {} }),
+    createTerminal: () => ({
+      show: () => {},
+      sendText: (cmd) => { mockTerminalCommands.push(cmd); }
+    }),
     withProgress: async (opts, task) => {
       return task({ report: () => {} });
     }
@@ -106,70 +112,144 @@ require.cache['vscode'] = {
 const ext = require('../extension');
 const pkg = require('../package.json');
 
-// Hermetic tokshift: tests must never run the real binary, which would switch the developer's
-// real account (it previously did, via handleResyncSession)
+// Use a guaranteed non-existent cache path so tests never read developer disk state
+const HERMETIC_CACHE_PATH = path.join(os.tmpdir(), 'tokshift-hermetic-nonexistent-cache.json');
+ext._setQuotaCachePathForTest(HERMETIC_CACHE_PATH);
+
+function makeV3Quota(email, geminiPct, lowestPct = geminiPct) {
+  return {
+    email,
+    groups: [
+      {
+        id: 'gemini',
+        name: 'Gemini Models',
+        buckets: [
+          {
+            id: 'gemini-5h',
+            label: '5-Hour Window',
+            window: 'five_hour',
+            remaining_fraction: geminiPct / 100,
+            remaining_pct: geminiPct
+          }
+        ]
+      }
+    ],
+    lowest_limit: lowestPct,
+    weighted_pct: lowestPct,
+    last_checked: new Date().toISOString()
+  };
+}
+
+// Hermetic v3 tokshift mock: SwitchPayload intentionally redacts raw OAuth tokens
 let fakeRuns = [];
+let fakeStatusQuota = makeV3Quota('alpha@example.com', 80, 60);
+let fakeSyncShouldFail = false;
+
 function fakeRunAgySwitch(args) {
   fakeRuns.push(args);
   switch (args[0]) {
     case 'status':
       return Promise.resolve({
         status: 'ok',
+        provider: 'agy',
         active: 'alpha@example.com',
         total: 2,
         accounts: [
-          { index: 1, email: 'alpha@example.com', source: 'cli', active: true },
-          { index: 2, email: 'beta@example.com', source: 'ide', active: false }
+          {
+            index: 1,
+            email: 'alpha@example.com',
+            source: 'cli',
+            active: true,
+            token_health: { state: 'healthy', remaining_secs: 3600 },
+            quota: fakeStatusQuota
+          },
+          {
+            index: 2,
+            email: 'beta@example.com',
+            source: 'ide',
+            active: false,
+            token_health: { state: 'healthy', remaining_secs: 3600 },
+            quota: makeV3Quota('beta@example.com', 25, 25)
+          }
         ]
       });
     case 'switch': {
       const email = args[1];
+      // Real v3 redacted SwitchPayload: no access_token, refresh_token, or expiry_timestamp
       return Promise.resolve({
         status: 'ok',
+        provider: 'agy',
         email,
-        access_token: `at-${email}`,
-        refresh_token: `rt-${email}`,
-        expiry_timestamp: Math.floor(Date.now() / 1000) + 3600
+        token_health: { state: 'healthy', remaining_secs: 3600 },
+        refreshed: false,
+        forced: false,
+        captured_previous: 'alpha@example.com',
+        warnings: []
       });
     }
+    case 'sync':
+      if (fakeSyncShouldFail) {
+        return Promise.reject(new Error('SQLite database locked'));
+      }
+      return Promise.resolve({
+        status: 'ok',
+        provider: 'agy',
+        discovered: 2,
+        added: 1,
+        updated: 0,
+        preserved: 1,
+        skipped: 0
+      });
     case 'usage':
       return Promise.resolve({
         status: 'ok',
+        provider: 'agy',
         active: 'alpha@example.com',
-        quota: { email: 'alpha@example.com', gemini_5h: 80, lowest_limit: 60, last_checked: new Date().toISOString() }
+        quota: makeV3Quota('alpha@example.com', 77, 55),
+        accounts: []
       });
     case 'guard':
-      return Promise.resolve({ status: 'ok', current_lowest_limit: 60 });
+      return Promise.resolve({ status: 'ok', action: 'stay', current_lowest_limit: 55 });
     default:
       return Promise.resolve({ status: 'ok' });
   }
 }
 ext._setRunAgySwitchForTest(fakeRunAgySwitch);
 
-// Minimal Antigravity IDE session API (vscode.antigravityUnifiedStateSync)
-function mockIDESession(refreshToken) {
+function mockIDESession({ email, idToken } = {}) {
   const applied = [];
   mockVscode.antigravityUnifiedStateSync = {
+    UserStatus: email ? { getUserStatus: async () => ({ email }) } : undefined,
     OAuthPreferences: {
-      getOAuthTokenInfo: async () => (refreshToken ? { refreshToken } : null),
+      getOAuthTokenInfo: async () => (idToken ? { idToken } : null),
       setOAuthTokenInfo: async (info) => { applied.push(info); }
     }
   };
   return applied;
 }
 
-describe('TICKET-06: Extension Integration Tests', () => {
+function resetMocks() {
+  registeredCommands = {};
+  executedCommands = [];
+  mockConfig = {};
+  mockInfoResponse = null;
+  mockQuickPickItems = null;
+  mockQuickPickOptions = null;
+  mockQuickPickResult = null;
+  mockErrorMessage = null;
+  mockWarningMessage = null;
+  mockInfoMessage = null;
+  mockTerminalCommands = [];
+  fakeRuns = [];
+  fakeStatusQuota = makeV3Quota('alpha@example.com', 80, 60);
+  fakeSyncShouldFail = false;
+  delete mockVscode.antigravityUnifiedStateSync;
+}
+
+describe('Extension Integration Tests (v3)', () => {
 
   beforeEach(() => {
-    registeredCommands = {};
-    executedCommands = [];
-    mockConfig = {};
-    mockInfoResponse = null;
-    mockQuickPickItems = null;
-    mockQuickPickOptions = null;
-    mockErrorMessage = null;
-    mockWarningMessage = null;
-    mockInfoMessage = null;
+    resetMocks();
   });
 
   afterEach(() => {
@@ -178,96 +258,128 @@ describe('TICKET-06: Extension Integration Tests', () => {
 
   test('activate registers all expected commands and creates status bar item', async () => {
     const subscriptions = [];
-    const context = { subscriptions };
+    await ext.activate({ subscriptions });
 
-    await ext.activate(context);
-
-    // Verify status bar item was created
     assert.ok(mockStatusBarItem, 'Status bar item must be created');
     assert.equal(mockStatusBarItem.command, 'agy.switchAccount');
     assert.equal(mockStatusBarItem.alignment, 2);
 
-    // Verify commands registered
     assert.ok(registeredCommands['agy.switchAccount'], 'agy.switchAccount registered');
     assert.ok(registeredCommands['agy.refreshQuota'], 'agy.refreshQuota registered');
     assert.ok(registeredCommands['agy.resyncSession'], 'agy.resyncSession registered');
     assert.ok(registeredCommands['agy.addAccount'], 'agy.addAccount registered');
     assert.ok(registeredCommands['agy.syncAccounts'], 'agy.syncAccounts registered');
-
-    // Verify subscriptions populated
     assert.ok(subscriptions.length >= 6, 'Context subscriptions must be registered');
   });
 
-  test('updateStatusBar sets quota text and theme color', async () => {
-    const context = { subscriptions: [] };
-    await ext.activate(context);
+  test('updateStatusBar populates quota from v3 status --json without polling usage --json', async () => {
+    await ext.activate({ subscriptions: [] });
+    fakeRuns = [];
 
     await ext.updateStatusBar(false);
 
-    assert.ok(mockStatusBarItem.text.startsWith('$(zap) agy:'), 'Status bar text must start with $(zap) agy:');
-    assert.ok(mockStatusBarItem.visible, 'Status bar must be visible');
-    assert.ok(mockStatusBarItem.color instanceof mockVscode.ThemeColor, 'Status bar color must be ThemeColor');
-    assert.ok(
-      ['statusBarItem.prominentForeground', 'statusBarItem.warningForeground', 'statusBarItem.errorForeground']
-        .includes(mockStatusBarItem.color.id),
-      `Color id ${mockStatusBarItem.color.id} must be valid theme color`
-    );
+    assert.equal(mockStatusBarItem.text, '$(zap) agy: alpha (Gemini: 80%)');
+    assert.equal(mockStatusBarItem.visible, true);
+    assert.equal(mockStatusBarItem.color.id, 'statusBarItem.prominentForeground');
+    assert.match(mockStatusBarItem.tooltip, /\[Gemini Models\]/);
+    assert.match(mockStatusBarItem.tooltip, /80\.0%/);
+
+    const usageCalled = fakeRuns.some(args => args[0] === 'usage');
+    assert.equal(usageCalled, false, 'Must not poll usage --json when status --json provides cached quota');
   });
 
-  test('fetchQuotas returns quota map populated from disk cache or CLI', async () => {
-    const quotas = await ext.fetchQuotas({ active: 'alpha@example.com' });
-    assert.ok(quotas && typeof quotas === 'object', 'Quotas must be returned as an object');
-    if (quotas['alpha@example.com']) {
-      const q = quotas['alpha@example.com'];
-      assert.equal(typeof q.gemini_5h, 'number');
-    }
+  test('fetchQuotas falls back to usage --json only when statusData and cache lack active quota', async () => {
+    const quotas = await ext.fetchQuotas({
+      status: 'ok',
+      active: 'alpha@example.com',
+      accounts: [{ email: 'alpha@example.com', quota: null }]
+    });
+    assert.ok(fakeRuns.some(args => args[0] === 'usage'), 'Must fall back to usage --json when quota is missing');
+    assert.equal(quotas['alpha@example.com'].lowest_limit, 55);
   });
 
-  test('handleSwitchAccount formats QuickPick items with quota percentages', async () => {
+  test('updateStatusBar and QuickPick honor configured warning & critical thresholds', async () => {
+    mockConfig['agy.quotaWarningThreshold'] = 90;
+    mockConfig['agy.quotaCriticalThreshold'] = 70;
+    fakeStatusQuota = makeV3Quota('alpha@example.com', 65, 65);
+
+    await ext.activate({ subscriptions: [] });
+    assert.equal(mockStatusBarItem.color.id, 'statusBarItem.errorForeground');
+
+    await ext.handleSwitchAccount();
+    const alphaItem = mockQuickPickItems.find(i => i.email === 'alpha@example.com');
+    const betaItem = mockQuickPickItems.find(i => i.email === 'beta@example.com');
+    assert.match(alphaItem.description, /⚠️ Critical/);
+    assert.match(betaItem.description, /⚠️ Critical/);
+
+    mockConfig['agy.quotaCriticalThreshold'] = 50;
+    await ext.updateStatusBar(false);
+    assert.equal(mockStatusBarItem.color.id, 'statusBarItem.warningForeground');
+  });
+
+  test('handleSwitchAccount formats QuickPick items with v3 quota percentages and actions', async () => {
     await ext.handleSwitchAccount();
 
-    assert.ok(mockQuickPickItems, 'QuickPick items must be generated');
-    assert.ok(Array.isArray(mockQuickPickItems), 'QuickPick items must be an array');
-
-    // Check account items in QuickPick
+    assert.ok(Array.isArray(mockQuickPickItems));
     const accountItems = mockQuickPickItems.filter(i => i.email);
-    assert.ok(accountItems.length > 0, 'Must have at least one account item');
+    assert.equal(accountItems.length, 2);
+    assert.match(accountItems[0].description, /Gemini: 80%/);
+    assert.match(accountItems[0].detail, /5-Hour Window: 80\.0%/);
+    assert.match(accountItems[1].description, /Gemini: 25% ⚡ Low/);
 
-    for (const item of accountItems) {
-      assert.ok(item.label, 'Item must have a label');
-      assert.ok(item.description, 'Item must have a description');
-      // If quota is cached, description contains Gemini percentage
-      if (item.quota && typeof item.quota.gemini_5h === 'number') {
-        assert.match(item.description, /Gemini: \d+%/);
-      }
-    }
-
-    // Check action items in QuickPick
-    const actionItems = mockQuickPickItems.filter(i => i.action);
-    const actions = actionItems.map(i => i.action);
-    assert.ok(actions.includes('refresh_quota'), 'QuickPick must have refresh_quota action');
-    assert.ok(actions.includes('add'), 'QuickPick must have add action');
-    assert.ok(actions.includes('sync'), 'QuickPick must have sync action');
+    const actions = mockQuickPickItems.filter(i => i.action).map(i => i.action);
+    assert.ok(actions.includes('refresh_quota'));
+    assert.ok(actions.includes('add'));
+    assert.ok(actions.includes('sync'));
   });
 
-  test('deactivate cleans up timer cleanly', () => {
+  test('sync command and QuickPick action pass --json and catch errors', async () => {
+    await ext.activate({ subscriptions: [] });
+    fakeRuns = [];
+
+    await registeredCommands['agy.syncAccounts']();
+    const cmdSync = fakeRuns.find(args => args[0] === 'sync');
+    assert.deepEqual(cmdSync, ['sync', '--json']);
+    assert.match(mockInfoMessage, /1 added/);
+
+    fakeRuns = [];
+    mockQuickPickResult = { action: 'sync' };
+    await ext.handleSwitchAccount();
+    const qpSync = fakeRuns.find(args => args[0] === 'sync');
+    assert.deepEqual(qpSync, ['sync', '--json']);
+
+    fakeSyncShouldFail = true;
+    await assert.doesNotReject(async () => {
+      await registeredCommands['agy.syncAccounts']();
+    });
+    assert.match(mockErrorMessage, /SQLite database locked/);
+  });
+
+  test('extractCliErrorMessage prefers structured JSON stdout message before stderr', () => {
+    const err = new Error('Command failed');
+    const stdout = JSON.stringify({ status: 'error', kind: 'auth_required', message: 'Token revoked' });
+    assert.equal(ext.extractCliErrorMessage(err, stdout, 'raw stderr noise'), 'Token revoked');
+    assert.equal(ext.extractCliErrorMessage(err, 'not json', 'stderr message'), 'stderr message');
+    assert.equal(ext.extractCliErrorMessage(err, '', ''), 'Command failed');
+  });
+
+  test('handleAddAccount invokes resolved binary command in terminal', () => {
+    ext.handleAddAccount();
+    assert.equal(mockTerminalCommands.length, 1);
+    assert.match(mockTerminalCommands[0], /add$/);
+  });
+
+  test('deactivate cleans up cleanly', () => {
     ext.deactivate();
-    // Subsequent deactivates should not throw
     assert.doesNotThrow(() => ext.deactivate());
   });
 
 });
 
-describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () => {
+describe('Live Session Resync & Provider-Filtered Switch Watcher (v3)', () => {
 
   beforeEach(() => {
-    registeredCommands = {};
-    executedCommands = [];
-    mockConfig = {};
-    mockInfoResponse = null;
-    mockInfoMessage = null;
-    mockErrorMessage = null;
-    mockWarningMessage = null;
+    resetMocks();
   });
 
   afterEach(() => {
@@ -277,12 +389,12 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
 
   test('package.json contributes agy.resyncSession command and agy.autoReloadOnSwitch configuration', () => {
     const resyncCmd = pkg.contributes.commands.find(c => c.command === 'agy.resyncSession');
-    assert.ok(resyncCmd, 'agy.resyncSession must be in package.json contributes.commands');
+    assert.ok(resyncCmd);
     assert.equal(resyncCmd.title, 'Resync IDE Session & Models');
     assert.equal(resyncCmd.category, 'Antigravity');
 
     const autoReloadProp = pkg.contributes.configuration.properties['agy.autoReloadOnSwitch'];
-    assert.ok(autoReloadProp, 'agy.autoReloadOnSwitch must be configured in properties');
+    assert.ok(autoReloadProp);
     assert.equal(autoReloadProp.type, 'boolean');
     assert.equal(autoReloadProp.default, false);
   });
@@ -293,11 +405,8 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
 
     await ext.handleResyncSession();
 
-    assert.ok(mockInfoMessage, 'Info prompt must be displayed');
     assert.match(mockInfoMessage, /resynced/i);
-
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
-    assert.ok(reloaded, 'reload must be called when user confirms');
+    assert.ok(executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow'));
   });
 
   test('handleResyncSession reloads window directly when autoReloadOnSwitch is true', async () => {
@@ -305,106 +414,137 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
 
     await ext.handleResyncSession();
 
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
-    assert.ok(reloaded, 'reload must be executed directly');
+    assert.ok(executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow'));
   });
 
-  test('handleExternalSwitchEvent prompts with Reload Window when autoReloadOnSwitch is false', async () => {
+  test('handleExternalSwitchEvent prompts with Reload Window for agy cli event', async () => {
     mockConfig['agy.autoReloadOnSwitch'] = false;
     mockInfoResponse = 'Reload Window';
 
     await ext.handleExternalSwitchEvent({
       email: 'cliswitch@example.com',
-      timestamp: Date.now(),
-      source: 'cli'
+      timestamp: Math.floor(Date.now() / 1000),
+      timestamp_rfc3339: new Date().toISOString(),
+      source: 'cli',
+      provider: 'agy'
     });
 
-    assert.ok(mockInfoMessage, 'Info prompt must be displayed');
     assert.match(mockInfoMessage, /cliswitch/);
-    assert.match(mockInfoMessage, /Reload window/i);
-
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
-    assert.ok(reloaded, 'reload must be triggered on confirmation');
+    assert.ok(executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow'));
   });
 
-  test('handleExternalSwitchEvent auto-reloads window directly when autoReloadOnSwitch is true', async () => {
+  test('handleExternalSwitchEvent auto-reloads when autoReloadOnSwitch is true', async () => {
     mockConfig['agy.autoReloadOnSwitch'] = true;
 
     await ext.handleExternalSwitchEvent({
       email: 'cliswitch@example.com',
-      timestamp: Date.now(),
-      source: 'cli'
+      timestamp: Math.floor(Date.now() / 1000),
+      timestamp_rfc3339: new Date().toISOString(),
+      source: 'cli',
+      provider: 'agy'
     });
 
-    const reloaded = executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow' || c.cmd === 'antigravity.killLanguageServerAndReloadWindow');
-    assert.ok(reloaded, 'reload must be executed without prompting');
+    assert.ok(executedCommands.some(c => c.cmd === 'workbench.action.reloadWindow'));
   });
 
-  test('handleExternalSwitchEvent ignores switch events originating from ide source', async () => {
+  test('handleExternalSwitchEvent ignores ide source and non-agy providers', async () => {
     mockConfig['agy.autoReloadOnSwitch'] = false;
-    mockInfoMessage = null;
 
     await ext.handleExternalSwitchEvent({
       email: 'ideswitch@example.com',
-      timestamp: Date.now(),
-      source: 'ide'
+      timestamp: Math.floor(Date.now() / 1000),
+      source: 'ide',
+      provider: 'agy'
     });
+    assert.equal(mockInfoMessage, null);
 
-    assert.equal(mockInfoMessage, null, 'Must not prompt for ide-originated switch events');
+    await ext.handleExternalSwitchEvent({
+      email: 'claudeswitch@example.com',
+      timestamp: Math.floor(Date.now() / 1000) + 10,
+      source: 'cli',
+      provider: 'claude'
+    });
+    assert.equal(mockInfoMessage, null);
+
+    await ext.handleExternalSwitchEvent({
+      email: 'codexswitch@example.com',
+      timestamp: Math.floor(Date.now() / 1000) + 20,
+      source: 'cli',
+      provider: 'codex'
+    });
+    assert.equal(mockInfoMessage, null);
   });
 
-  test('setupSwitchWatcher detects switch event on disk within 100ms and triggers resync', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-watch-test-'));
-    const testFile = path.join(tempDir, 'active_switch.json');
-    ext._setActiveSwitchPathForTest(testFile);
+  test('handles two switches within the same Unix second via timestamp_rfc3339 / email change', async () => {
+    const sec = Math.floor(Date.now() / 1000);
+    const e1 = {
+      email: 'first@example.com',
+      timestamp: sec,
+      timestamp_rfc3339: '2026-12-22T04:00:00.100Z',
+      source: 'cli',
+      provider: 'agy'
+    };
+    const e2 = {
+      email: 'second@example.com',
+      timestamp: sec,
+      timestamp_rfc3339: '2026-12-22T04:00:00.850Z',
+      source: 'cli',
+      provider: 'agy'
+    };
 
-    const subscriptions = [];
-    ext.setupSwitchWatcher({ subscriptions });
+    await ext.handleExternalSwitchEvent(e1);
+    assert.match(mockInfoMessage, /first/);
+
+    mockInfoMessage = null;
+    await ext.handleExternalSwitchEvent(e1);
+    assert.equal(mockInfoMessage, null, 'Exact duplicate event must be ignored');
+
+    await ext.handleExternalSwitchEvent(e2);
+    assert.match(mockInfoMessage, /second/, 'Same-second newer RFC3339 switch must not be dropped');
+  });
+
+  test('setupSwitchWatcher ignores non-agy events and detects same-second agy switch on disk', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-watch-v3-'));
+    const testFile = path.join(tempDir, 'active_switch.json');
+    const sec = Math.floor(Date.now() / 1000);
+
+    fs.writeFileSync(testFile, JSON.stringify({
+      email: 'seed@example.com',
+      timestamp: sec,
+      timestamp_rfc3339: '2026-12-22T04:00:01.100Z',
+      source: 'cli',
+      provider: 'agy'
+    }), 'utf8');
+    ext._setActiveSwitchPathForTest(testFile);
+    ext.setupSwitchWatcher({ subscriptions: [] });
 
     try {
-      const eventPayload = {
-        email: 'realtime-user@example.com',
-        timestamp: Date.now(),
-        source: 'cli'
-      };
-      fs.writeFileSync(testFile, JSON.stringify(eventPayload, null, 2), 'utf8');
+      // Write a claude switch event — must be ignored
+      fs.writeFileSync(testFile, JSON.stringify({
+        email: 'claude-user@example.com',
+        timestamp: sec + 5,
+        timestamp_rfc3339: '2026-12-22T04:00:06.000Z',
+        source: 'cli',
+        provider: 'claude'
+      }), 'utf8');
+      await new Promise(r => setTimeout(r, 120));
+      assert.equal(mockInfoMessage, null, 'Watcher must ignore provider !== agy');
 
-      // Wait for debounce (50ms) and async status bar / switch subcommands to finish
+      // Write a same-second agy switch event — must trigger
+      fs.writeFileSync(testFile, JSON.stringify({
+        email: 'realtime-user@example.com',
+        timestamp: sec,
+        timestamp_rfc3339: '2026-12-22T04:00:01.900Z',
+        source: 'cli',
+        provider: 'agy'
+      }), 'utf8');
+
       const startTime = Date.now();
       while (!mockInfoMessage && (Date.now() - startTime < 3000)) {
         await new Promise(r => setTimeout(r, 50));
       }
-
-      assert.ok(mockInfoMessage, 'Information message must be triggered on file switch event');
+      assert.ok(mockInfoMessage, 'Watcher must detect same-second agy switch');
       assert.match(mockInfoMessage, /realtime-user/);
-      assert.match(mockInfoMessage, /Reload window/i);
-    } finally {
-      ext.deactivate();
-      ext._setActiveSwitchPathForTest(null);
-      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
-    }
-  });
-
-  test('setupSwitchWatcher ignores duplicate or older events', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dup-test-'));
-    const testFile = path.join(tempDir, 'active_switch.json');
-
-    // Create file with initial timestamp
-    const now = Date.now();
-    fs.writeFileSync(testFile, JSON.stringify({ email: 'old@example.com', timestamp: now, source: 'cli' }), 'utf8');
-    ext._setActiveSwitchPathForTest(testFile);
-
-    const subscriptions = [];
-    ext.setupSwitchWatcher({ subscriptions });
-
-    mockInfoMessage = null;
-
-    try {
-      // Write again with the SAME timestamp
-      fs.writeFileSync(testFile, JSON.stringify({ email: 'old@example.com', timestamp: now, source: 'cli' }), 'utf8');
-      await new Promise(r => setTimeout(r, 80));
-
-      assert.equal(mockInfoMessage, null, 'Must ignore event with same or older timestamp');
     } finally {
       ext.deactivate();
       ext._setActiveSwitchPathForTest(null);
@@ -414,45 +554,69 @@ describe('TICKET-07: Antigravity IDE Live Session & Model Catalog Resync', () =>
 
 });
 
-describe('IDE profile sync with tokshift active account', () => {
+describe('IDE profile sync under v3 redacted SwitchPayload', () => {
 
   beforeEach(() => {
-    registeredCommands = {};
-    executedCommands = [];
-    mockConfig = {};
-    mockInfoMessage = null;
-    fakeRuns = [];
+    resetMocks();
   });
 
   afterEach(() => {
     ext.deactivate();
-    delete mockVscode.antigravityUnifiedStateSync;
   });
 
-  test('activate applies the active account when the IDE runs on a different one', async () => {
-    const applied = mockIDESession('rt-someone-else@example.com');
+  test('never calls setOAuthTokenInfo with undefined tokens from v3 redacted SwitchPayload', async () => {
+    const applied = mockIDESession({ email: 'someone-else@example.com' });
 
     await ext.activate({ subscriptions: [] });
 
-    assert.equal(applied.length, 1, 'IDE session must be updated to the active account');
-    assert.equal(applied[0].refreshToken, 'rt-alpha@example.com');
-    assert.ok(executedCommands.some(c => c.cmd === 'antigravity.handleAuthRefresh'), 'IDE auth refresh must be triggered');
+    assert.equal(applied.length, 0, 'Must never wipe IDE OAuth tokens with undefined');
+    assert.ok(executedCommands.some(c => c.cmd === 'antigravity.handleAuthRefresh'), 'Must trigger handleAuthRefresh');
     const switchRun = fakeRuns.find(a => a[0] === 'switch');
-    assert.ok(switchRun && switchRun.includes('--source') && switchRun.includes('ide'),
-      'background switch must be tagged as ide so other windows ignore it');
+    assert.ok(switchRun && switchRun.includes('--source') && switchRun.includes('ide'));
   });
 
-  test('activate leaves the IDE alone when it already uses the active account', async () => {
-    const applied = mockIDESession('rt-alpha@example.com');
+  test('activate leaves IDE alone when active email already matches', async () => {
+    const applied = mockIDESession({ email: 'alpha@example.com' });
 
     await ext.activate({ subscriptions: [] });
 
-    assert.equal(applied.length, 0, 'IDE session must not be touched when already in sync');
+    assert.equal(applied.length, 0);
+    assert.equal(fakeRuns.some(a => a[0] === 'switch'), false);
+  });
+
+  test('activate avoids spurious switch when IDE exposes no active email', async () => {
+    const applied = mockIDESession();
+
+    await ext.activate({ subscriptions: [] });
+
+    assert.equal(applied.length, 0);
+    assert.equal(fakeRuns.some(a => a[0] === 'switch'), false);
+  });
+
+  test('applyToIDERuntime calls setOAuthTokenInfo only when valid non-empty tokens exist', async () => {
+    const applied = mockIDESession({ email: 'alpha@example.com' });
+
+    await ext.applyToIDERuntime({ email: 'alpha@example.com' });
+    assert.equal(applied.length, 0);
+
+    await ext.applyToIDERuntime({ email: 'alpha@example.com', access_token: '', refresh_token: 'rt' });
+    assert.equal(applied.length, 0);
+
+    await ext.applyToIDERuntime({
+      email: 'alpha@example.com',
+      access_token: 'valid-at',
+      refresh_token: 'valid-rt',
+      expiry_timestamp: 1800000000
+    });
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].accessToken, 'valid-at');
+    assert.equal(applied[0].refreshToken, 'valid-rt');
+    assert.equal(applied[0].expiryDateSeconds, 1800000000);
   });
 
   test('reload never kills language server processes', async () => {
     await ext.killLanguageServerAndReload();
-
     assert.deepEqual(executedCommands.map(c => c.cmd), ['workbench.action.reloadWindow']);
   });
+
 });
