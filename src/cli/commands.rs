@@ -1817,7 +1817,7 @@ async fn cmd_watch(
         mode,
     };
     if cli.silent {
-        run_watch_loop(&watch_cfg, &NoopNotifier, || async {
+        run_watch_loop(&watch_cfg, Arc::new(NoopNotifier), || async {
             let (decision, _) = run_guard_cycle(cli, provider, paths, &config, mode)
                 .await
                 .map_err(|err| AppError::Transient(err.to_string()))?;
@@ -1825,8 +1825,7 @@ async fn cmd_watch(
         })
         .await?;
     } else {
-        let notifier = DesktopNotifier::default();
-        run_watch_loop(&watch_cfg, &notifier, || async {
+        run_watch_loop(&watch_cfg, Arc::new(DesktopNotifier::default()), || async {
             let (decision, _) = run_guard_cycle(cli, provider, paths, &config, mode)
                 .await
                 .map_err(|err| AppError::Transient(err.to_string()))?;

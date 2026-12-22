@@ -824,11 +824,11 @@ impl WatchConfig {
 /// Runs the periodic guard watcher loop until `Ctrl+C` (`SIGINT`) is received.
 pub async fn run_watch_loop<N, F, Fut>(
     config: &WatchConfig,
-    notifier: &N,
+    notifier: Arc<N>,
     mut check_once: F,
 ) -> Result<(), AppError>
 where
-    N: Notifier + Clone + 'static,
+    N: Notifier + 'static,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<GuardDecision, AppError>>,
 {
@@ -843,15 +843,15 @@ where
                 return Ok(());
             }
             _ = ticker.tick() => {
-                handle_watch_tick(notifier, check_once().await).await;
+                handle_watch_tick(Arc::clone(&notifier), check_once().await).await;
             }
         }
     }
 }
 
-async fn handle_watch_tick<N>(notifier: &N, outcome: Result<GuardDecision, AppError>)
+async fn handle_watch_tick<N>(notifier: Arc<N>, outcome: Result<GuardDecision, AppError>)
 where
-    N: Notifier + Clone + 'static,
+    N: Notifier + 'static,
 {
     match outcome {
         Ok(GuardDecision::Switch { target, reason, .. }) => {
@@ -890,14 +890,176 @@ where
     }
 }
 
-async fn notify_async<N>(notifier: &N, title: String, body: String, failure_msg: &'static str)
+async fn notify_async<N>(notifier: Arc<N>, title: String, body: String, failure_msg: &'static str)
 where
-    N: Notifier + Clone + 'static,
+    N: Notifier + 'static,
 {
-    let notifier = notifier.clone();
     match tokio::task::spawn_blocking(move || notifier.notify(&title, &body)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => tracing::warn!(error = %err, "{failure_msg}"),
         Err(err) => tracing::warn!(error = %err, "{failure_msg} (task join failed)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct RecordingNotifier {
+        events: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingNotifier {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_events(&self) -> Vec<(String, String)> {
+            let mut guard = self.events.lock().expect("recording mutex not poisoned");
+            std::mem::take(&mut *guard)
+        }
+    }
+
+    impl Notifier for RecordingNotifier {
+        fn notify(&self, title: &str, body: &str) -> Result<(), AppError> {
+            self.events
+                .lock()
+                .expect("recording mutex not poisoned")
+                .push((title.to_owned(), body.to_owned()));
+            Ok(())
+        }
+    }
+
+    struct FailingNotifier {
+        calls: AtomicUsize,
+    }
+
+    impl FailingNotifier {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Notifier for FailingNotifier {
+        fn notify(&self, _title: &str, _body: &str) -> Result<(), AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(AppError::Transient(
+                "simulated notification failure".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_watch_tick_supports_non_clone_notifier() {
+        let notifier = Arc::new(RecordingNotifier::new());
+        let target = AccountId::parse("next@example.com").expect("valid account id");
+        let score = ScoreSummary {
+            composite_pct: 80.0,
+            lowest_pct: 75.0,
+            primary_5h_pct: Some(80.0),
+        };
+
+        handle_watch_tick(
+            Arc::clone(&notifier),
+            Ok(GuardDecision::Switch {
+                target: target.clone(),
+                score,
+                reason: "quota at 5.0% (<= 10.0% threshold)".to_owned(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            notifier.take_events(),
+            vec![(
+                "tokshift: account switched".to_owned(),
+                "Switched to next@example.com: quota at 5.0% (<= 10.0% threshold)".to_owned(),
+            )]
+        );
+
+        let reset = Utc::now() + chrono::Duration::minutes(30);
+        handle_watch_tick(
+            Arc::clone(&notifier),
+            Ok(GuardDecision::Exhausted {
+                nearest_reset: Some(reset),
+            }),
+        )
+        .await;
+        assert_eq!(
+            notifier.take_events(),
+            vec![(
+                "tokshift: quota exhausted".to_owned(),
+                format!(
+                    "All accounts exhausted. Nearest reset: {}",
+                    reset.to_rfc3339()
+                ),
+            )]
+        );
+
+        handle_watch_tick(
+            Arc::clone(&notifier),
+            Ok(GuardDecision::Exhausted {
+                nearest_reset: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            notifier.take_events(),
+            vec![(
+                "tokshift: quota exhausted".to_owned(),
+                "All accounts exhausted.".to_owned(),
+            )]
+        );
+
+        handle_watch_tick(
+            Arc::clone(&notifier),
+            Ok(GuardDecision::DryRun {
+                target,
+                score,
+                reason: "dry run".to_owned(),
+            }),
+        )
+        .await;
+        handle_watch_tick(Arc::clone(&notifier), Ok(GuardDecision::Stay)).await;
+        handle_watch_tick(Arc::clone(&notifier), Ok(GuardDecision::NoAlternative)).await;
+        handle_watch_tick(
+            Arc::clone(&notifier),
+            Err(AppError::Transient("network error".to_owned())),
+        )
+        .await;
+        assert_eq!(notifier.take_events(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn notify_async_handles_non_clone_failing_notifier() {
+        let notifier = Arc::new(FailingNotifier::new());
+        notify_async(
+            Arc::clone(&notifier),
+            "title".to_owned(),
+            "body".to_owned(),
+            "failed to emit test notification",
+        )
+        .await;
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn run_watch_loop_accepts_non_clone_notifier_and_validates_config() {
+        let notifier = Arc::new(RecordingNotifier::new());
+        let config = WatchConfig {
+            interval: Duration::ZERO,
+            guard: GuardConfig::default(),
+            mode: GuardMode::DryRun,
+        };
+        let err = run_watch_loop(&config, notifier, || async { Ok(GuardDecision::Stay) })
+            .await
+            .expect_err("zero interval must fail validation");
+        assert!(matches!(err, AppError::InvalidConfig(_)));
     }
 }

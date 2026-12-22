@@ -490,7 +490,9 @@ impl CredentialStore for ClaudeCredentialStore {
     }
 }
 
-fn claude_oauth_account_meta(envelope: &CredentialEnvelope) -> Option<&Map<String, Value>> {
+pub(crate) fn claude_oauth_account_meta(
+    envelope: &CredentialEnvelope,
+) -> Option<&Map<String, Value>> {
     envelope
         .extra
         .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)

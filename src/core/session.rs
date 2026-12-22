@@ -16,10 +16,7 @@ use super::vault::{AccountRecord, AccountSource, VaultStore};
 use super::{AccountId, AppError, CredentialEnvelope, ProviderKind, TokenHealth};
 use crate::infra::crypto::KeyProvider;
 use crate::infra::fs as infra_fs;
-use crate::providers::claude::{
-    CLAUDE_OAUTH_ACCOUNT_META_KEY, LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY,
-    claude_placeholder_account_id,
-};
+use crate::providers::claude::{claude_oauth_account_meta, claude_placeholder_account_id};
 
 /// Default threshold below which an access token is proactively refreshed.
 pub const DEFAULT_EXPIRING_SOON_SECS: i64 = 300;
@@ -290,16 +287,7 @@ pub(crate) fn derive_display_name(
         return None;
     }
 
-    let oauth_account = envelope
-        .extra
-        .get(CLAUDE_OAUTH_ACCOUNT_META_KEY)
-        .and_then(Value::as_object)
-        .or_else(|| {
-            envelope
-                .extra
-                .get(LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY)
-                .and_then(Value::as_object)
-        })?;
+    let oauth_account = claude_oauth_account_meta(envelope)?;
 
     for key in ["displayName", "fullName"] {
         if let Some(name) = oauth_account
@@ -678,6 +666,9 @@ mod tests {
     use chrono::Duration;
 
     use super::*;
+    use crate::providers::claude::{
+        CLAUDE_OAUTH_ACCOUNT_META_KEY, LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY,
+    };
 
     #[test]
     fn resolve_unsupported_refresh_covers_all_branches() {
