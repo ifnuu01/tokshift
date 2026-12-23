@@ -98,6 +98,18 @@ impl HttpClient {
         .await
     }
 
+    /// Sends an `application/json` POST request with bounded retry strictly on
+    /// transient network errors, HTTP 429, or HTTP 5xx.
+    pub async fn post_json(&self, url: &str, json_body: &str) -> Result<HttpResponse, AppError> {
+        self.execute_with_retry("POST", url, || {
+            self.inner
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(json_body.to_owned())
+        })
+        .await
+    }
+
     /// Sends an unauthenticated GET request with bounded retry strictly on
     /// transient network errors, HTTP 429, or HTTP 5xx.
     pub async fn get(&self, url: &str) -> Result<HttpResponse, AppError> {
@@ -511,5 +523,51 @@ mod tests {
         assert_eq!(resp.status, 307);
         assert!(!leaked_hit.load(Ordering::SeqCst));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_json_sends_application_json_and_does_not_follow_redirects() {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                *captured_srv.lock().expect("lock") =
+                    String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let client = HttpClient::new().expect("client").with_max_retries(0);
+        let resp = client
+            .post_json(
+                &format!("http://{addr}/token"),
+                r#"{"grant_type":"refresh_token"}"#,
+            )
+            .await
+            .expect("200 response");
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, r#"{"ok":true}"#);
+        let raw_req = captured.lock().expect("lock").to_ascii_lowercase();
+        assert!(raw_req.starts_with("post /token "));
+        assert!(raw_req.contains("content-type: application/json"));
+        assert!(raw_req.contains(r#"{"grant_type":"refresh_token"}"#));
+        let _ = server.await;
     }
 }

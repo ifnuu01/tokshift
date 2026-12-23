@@ -33,7 +33,7 @@ use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
     CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
-    capture_active_if_fresher, classify_token_health,
+    capture_active_if_fresher, classify_token_health, has_non_empty_refresh_token,
 };
 use crate::core::update::{
     UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
@@ -56,11 +56,13 @@ use crate::providers::agy::{
 };
 use crate::providers::claude::{
     CLAUDE_API_BASE_URL, ClaudeCredentialStore, ClaudeOAuthQuotaFetcher, NoopClaudeRefresher,
+    claude_placeholder_account_id,
 };
 use crate::providers::codex::{
     CODEX_API_BASE_URL, CodexAuthMode, CodexCredentialStore, CodexOAuthQuotaFetcher,
     api_key_account_id, auth_mode_of as codex_auth_mode_of, envelope_from_api_key,
 };
+use crate::providers::oauth_refresh::OAuthTokenRefresher;
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
 const ENV_OAUTH_CLIENT_ID: &str = "TOKSHIFT_OAUTH_CLIENT_ID";
@@ -211,73 +213,650 @@ fn oauth_usage_base_url(env_key: &str, default: &str) -> Option<String> {
     }
 }
 
-/// Reusable OAuth quota client pooling the underlying `reqwest::Client` across accounts.
-pub(super) enum OAuthQuotaClient {
+enum OAuthQuotaFetcher {
     Claude(ClaudeOAuthQuotaFetcher),
     Codex(CodexOAuthQuotaFetcher),
+}
+
+impl OAuthQuotaFetcher {
+    async fn fetch_report(
+        &self,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<QuotaReport, AppError> {
+        match self {
+            Self::Claude(fetcher) => fetcher.fetch_report(account_id, envelope, now).await,
+            Self::Codex(fetcher) => fetcher.fetch_report(account_id, envelope, now).await,
+        }
+    }
+}
+
+enum ProviderCredentialStore {
+    Claude(ClaudeCredentialStore),
+    Codex(CodexCredentialStore),
+}
+
+impl CredentialStore for ProviderCredentialStore {
+    fn read_active(
+        &self,
+        provider: ProviderKind,
+    ) -> Result<Option<crate::core::ActiveCredential>, AppError> {
+        match self {
+            Self::Claude(store) => store.read_active(provider),
+            Self::Codex(store) => store.read_active(provider),
+        }
+    }
+
+    fn write_active(
+        &self,
+        provider: ProviderKind,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Claude(store) => store.write_active(provider, account_id, envelope),
+            Self::Codex(store) => store.write_active(provider, account_id, envelope),
+        }
+    }
+}
+
+#[cfg(test)]
+struct DynCredentialStoreRef<'a>(&'a dyn CredentialStore);
+
+#[cfg(test)]
+impl CredentialStore for DynCredentialStoreRef<'_> {
+    fn read_active(
+        &self,
+        provider: ProviderKind,
+    ) -> Result<Option<crate::core::ActiveCredential>, AppError> {
+        self.0.read_active(provider)
+    }
+
+    fn write_active(
+        &self,
+        provider: ProviderKind,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+    ) -> Result<(), AppError> {
+        self.0.write_active(provider, account_id, envelope)
+    }
+}
+
+#[derive(Clone)]
+enum OAuthRefreshStorage {
+    Runtime {
+        paths: Arc<RuntimePaths>,
+        isolated: bool,
+    },
+    #[cfg(test)]
+    Custom {
+        vault: Arc<VaultStore<crate::infra::crypto::InMemoryKeyProvider>>,
+        store: Option<Arc<dyn CredentialStore>>,
+        switch_lock_path: PathBuf,
+    },
+}
+
+#[derive(Clone)]
+struct OAuthRefreshContext {
+    refresher: OAuthTokenRefresher,
+    storage: OAuthRefreshStorage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OAuthRefreshTrigger {
+    Expired,
+    Unauthorized,
+}
+
+enum RefreshPrep {
+    AlreadyFresh(CredentialEnvelope),
+    NeedsNetwork {
+        lock: infra_fs::FileLock,
+        base_envelope: CredentialEnvelope,
+    },
+}
+
+fn open_vault_app_err(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvider>, AppError> {
+    open_vault(paths).map_err(|err| match err.downcast::<AppError>() {
+        Ok(app_err) => app_err,
+        Err(other) => AppError::Transient(format!("failed to open vault: {other}")),
+    })
+}
+
+fn open_provider_credential_store(provider: ProviderKind) -> Option<ProviderCredentialStore> {
+    match provider {
+        ProviderKind::Claude => match ClaudeCredentialStore::default_paths() {
+            Ok(store) => Some(ProviderCredentialStore::Claude(store)),
+            Err(err) => {
+                tracing::debug!(
+                    provider = %provider,
+                    error = %err,
+                    "claude active store unavailable during OAuth refresh"
+                );
+                None
+            }
+        },
+        ProviderKind::Codex => match CodexCredentialStore::default_paths() {
+            Ok(store) => Some(ProviderCredentialStore::Codex(store)),
+            Err(err) => {
+                tracing::debug!(
+                    provider = %provider,
+                    error = %err,
+                    "codex active store unavailable during OAuth refresh"
+                );
+                None
+            }
+        },
+        ProviderKind::Agy => None,
+    }
+}
+
+fn access_token_changed(stale: &CredentialEnvelope, current: &CredentialEnvelope) -> bool {
+    let Some(new_tok) = current
+        .access_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let old_tok = stale
+        .access_token
+        .as_ref()
+        .map(ExposeSecret::expose_secret)
+        .map(str::trim);
+    old_tok != Some(new_tok)
+}
+
+fn is_already_fresher_after_lock(
+    stale: &CredentialEnvelope,
+    current: &CredentialEnvelope,
+    now: chrono::DateTime<Utc>,
+    trigger: OAuthRefreshTrigger,
+) -> bool {
+    let health = classify_token_health(current, now, 0);
+    if matches!(
+        health,
+        TokenHealth::ExpiredRefreshable | TokenHealth::NeedsReauth { .. }
+    ) {
+        return false;
+    }
+    match trigger {
+        OAuthRefreshTrigger::Expired => {
+            matches!(
+                health,
+                TokenHealth::Healthy { .. } | TokenHealth::ExpiringSoon { .. }
+            ) || access_token_changed(stale, current)
+        }
+        OAuthRefreshTrigger::Unauthorized => access_token_changed(stale, current),
+    }
+}
+
+fn merge_refreshed_oauth_envelope(target: &mut CredentialEnvelope, refreshed: &CredentialEnvelope) {
+    if let Some(tok) = refreshed
+        .access_token
+        .as_ref()
+        .filter(|s| !s.expose_secret().trim().is_empty())
+    {
+        target.access_token = Some(tok.clone());
+    }
+    if let Some(tok) = refreshed
+        .refresh_token
+        .as_ref()
+        .filter(|s| !s.expose_secret().trim().is_empty())
+    {
+        target.refresh_token = Some(tok.clone());
+    }
+    if let Some(tok) = refreshed
+        .id_token
+        .as_ref()
+        .filter(|s| !s.expose_secret().trim().is_empty())
+    {
+        target.id_token = Some(tok.clone());
+    }
+    if refreshed.expiry.is_some() {
+        target.expiry = refreshed.expiry;
+    }
+    for (k, v) in &refreshed.extra {
+        target.extra.insert(k.clone(), v.clone());
+    }
+}
+
+fn is_matching_active_account(
+    provider: ProviderKind,
+    active_id: Option<&AccountId>,
+    target_id: &AccountId,
+    envelope: &CredentialEnvelope,
+) -> bool {
+    let Some(active_id) = active_id else {
+        return false;
+    };
+    if active_id == target_id {
+        return true;
+    }
+    if provider == ProviderKind::Claude
+        && let Some(placeholder) = claude_placeholder_account_id(envelope)
+    {
+        return *active_id == placeholder;
+    }
+    false
+}
+
+fn map_oauth_refresh_error(
+    provider: ProviderKind,
+    account_id: &AccountId,
+    err: RefreshError,
+) -> AppError {
+    match err {
+        RefreshError::NeedsReauth { reason } => AppError::AuthRequired(format!(
+            "{provider} OAuth token refresh failed for {account_id} ({reason}); sign in again via the native '{provider}' CLI or run `tokshift --provider {provider} add`"
+        )),
+        RefreshError::Transient { reason } => AppError::Transient(format!(
+            "{provider} OAuth token refresh failed transiently for {account_id}: {reason}"
+        )),
+        RefreshError::Unsupported(reason) => AppError::Unsupported(reason),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling lock, vault, store, and refresh trigger"
+)]
+fn prepare_oauth_refresh_with_store<K: KeyProvider, C: CredentialStore>(
+    provider: ProviderKind,
+    vault: &VaultStore<K>,
+    store: Option<&C>,
+    switch_lock_path: &Path,
+    account_id: &AccountId,
+    stale_envelope: &CredentialEnvelope,
+    now: chrono::DateTime<Utc>,
+    trigger: OAuthRefreshTrigger,
+) -> Result<RefreshPrep, AppError> {
+    let switch_lock = infra_fs::FileLock::acquire(switch_lock_path)?;
+
+    if let Some(active_store) = store
+        && let Err(err) = capture_active_if_fresher(vault, active_store, provider, now)
+    {
+        tracing::warn!(
+            provider = %provider,
+            account = %account_id,
+            error = %err,
+            "failed to re-capture active credential before OAuth refresh"
+        );
+    }
+
+    let current_env = vault
+        .find(provider, account_id)?
+        .map_or_else(|| stale_envelope.clone(), |record| record.envelope);
+
+    if is_already_fresher_after_lock(stale_envelope, &current_env, now, trigger) {
+        return Ok(RefreshPrep::AlreadyFresh(current_env));
+    }
+
+    if !has_non_empty_refresh_token(&current_env) {
+        return Err(map_oauth_refresh_error(
+            provider,
+            account_id,
+            RefreshError::NeedsReauth {
+                reason: "missing refresh token".to_owned(),
+            },
+        ));
+    }
+
+    Ok(RefreshPrep::NeedsNetwork {
+        lock: switch_lock,
+        base_envelope: current_env,
+    })
+}
+
+fn prepare_oauth_refresh_blocking(
+    provider: ProviderKind,
+    storage: &OAuthRefreshStorage,
+    account_id: &AccountId,
+    stale_envelope: &CredentialEnvelope,
+    now: chrono::DateTime<Utc>,
+    trigger: OAuthRefreshTrigger,
+) -> Result<RefreshPrep, AppError> {
+    match storage {
+        OAuthRefreshStorage::Runtime { paths, isolated } => {
+            let lock_path = paths.provider_switch_lock_path(provider);
+            let vault = open_vault_app_err(paths)?;
+            let store = (!isolated)
+                .then(|| open_provider_credential_store(provider))
+                .flatten();
+            prepare_oauth_refresh_with_store(
+                provider,
+                &vault,
+                store.as_ref(),
+                &lock_path,
+                account_id,
+                stale_envelope,
+                now,
+                trigger,
+            )
+        }
+        #[cfg(test)]
+        OAuthRefreshStorage::Custom {
+            vault,
+            store,
+            switch_lock_path,
+        } => {
+            let store_ref = store.as_deref().map(DynCredentialStoreRef);
+            prepare_oauth_refresh_with_store(
+                provider,
+                vault,
+                store_ref.as_ref(),
+                switch_lock_path,
+                account_id,
+                stale_envelope,
+                now,
+                trigger,
+            )
+        }
+    }
+}
+
+fn persist_refreshed_oauth_with_store<K: KeyProvider, C: CredentialStore>(
+    provider: ProviderKind,
+    vault: &VaultStore<K>,
+    store: Option<&C>,
+    account_id: &AccountId,
+    refreshed: &CredentialEnvelope,
+    now: chrono::DateTime<Utc>,
+) -> Result<CredentialEnvelope, AppError> {
+    let merged = vault.mutate_if(|data| {
+        if let Some(existing) = data.find_mut(provider, account_id) {
+            merge_refreshed_oauth_envelope(&mut existing.envelope, refreshed);
+            existing.last_updated = now;
+            Ok((true, existing.envelope.clone()))
+        } else {
+            tracing::warn!(
+                provider = %provider,
+                account = %account_id,
+                "account missing from vault during OAuth refresh persist; skipping vault write"
+            );
+            Ok((false, refreshed.clone()))
+        }
+    })?;
+
+    if let Some(active_store) = store {
+        match active_store.read_active(provider) {
+            Ok(Some(active))
+                if is_matching_active_account(
+                    provider,
+                    active.account_id.as_ref(),
+                    account_id,
+                    &merged,
+                ) =>
+            {
+                if let Err(err) = active_store.write_active(provider, account_id, &merged) {
+                    tracing::warn!(
+                        provider = %provider,
+                        account = %account_id,
+                        error = %err,
+                        "failed to write rotated OAuth credential back to active OS store; vault holds the rotated token"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    provider = %provider,
+                    account = %account_id,
+                    error = %err,
+                    "failed to read active OS store after OAuth refresh; vault holds the rotated token"
+                );
+            }
+        }
+    }
+
+    Ok(merged)
+}
+
+fn persist_refreshed_oauth_blocking(
+    provider: ProviderKind,
+    storage: &OAuthRefreshStorage,
+    account_id: &AccountId,
+    refreshed: &CredentialEnvelope,
+    now: chrono::DateTime<Utc>,
+) -> Result<CredentialEnvelope, AppError> {
+    match storage {
+        OAuthRefreshStorage::Runtime { paths, isolated } => {
+            let vault = open_vault_app_err(paths)?;
+            let store = (!isolated)
+                .then(|| open_provider_credential_store(provider))
+                .flatten();
+            persist_refreshed_oauth_with_store(
+                provider,
+                &vault,
+                store.as_ref(),
+                account_id,
+                refreshed,
+                now,
+            )
+        }
+        #[cfg(test)]
+        OAuthRefreshStorage::Custom { vault, store, .. } => {
+            let store_ref = store.as_deref().map(DynCredentialStoreRef);
+            persist_refreshed_oauth_with_store(
+                provider,
+                vault,
+                store_ref.as_ref(),
+                account_id,
+                refreshed,
+                now,
+            )
+        }
+    }
+}
+
+async fn try_refresh_oauth_account(
+    provider: ProviderKind,
+    ctx: &OAuthRefreshContext,
+    rec: &AccountRecord,
+    now: chrono::DateTime<Utc>,
+    trigger: OAuthRefreshTrigger,
+) -> Result<CredentialEnvelope, AppError> {
+    let prep_storage = ctx.storage.clone();
+    let prep_account_id = rec.id.clone();
+    let prep_envelope = rec.envelope.clone();
+    let prep = spawn_blocking(move || {
+        prepare_oauth_refresh_blocking(
+            provider,
+            &prep_storage,
+            &prep_account_id,
+            &prep_envelope,
+            now,
+            trigger,
+        )
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("OAuth refresh prep task failed: {err}")))??;
+
+    let (switch_lock, base_envelope) = match prep {
+        RefreshPrep::AlreadyFresh(fresh_env) => return Ok(fresh_env),
+        RefreshPrep::NeedsNetwork {
+            lock,
+            base_envelope,
+        } => (lock, base_envelope),
+    };
+
+    let refreshed = match ctx.refresher.refresh_async(&base_envelope, now).await {
+        Ok(env) => env,
+        Err(err) => {
+            drop(switch_lock);
+            return Err(map_oauth_refresh_error(provider, &rec.id, err));
+        }
+    };
+
+    let persist_storage = ctx.storage.clone();
+    let persist_account_id = rec.id.clone();
+    spawn_blocking(move || {
+        let _lock = switch_lock;
+        persist_refreshed_oauth_blocking(
+            provider,
+            &persist_storage,
+            &persist_account_id,
+            &refreshed,
+            now,
+        )
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("OAuth refresh persist task failed: {err}")))?
+}
+
+/// Reusable OAuth quota client pooling the underlying `reqwest::Client` across accounts.
+pub(super) struct OAuthQuotaClient {
+    provider: ProviderKind,
+    fetcher: OAuthQuotaFetcher,
+    refresh: Option<OAuthRefreshContext>,
 }
 
 impl OAuthQuotaClient {
     /// Builds a client from env overrides, returning `Ok(None)` when disabled in isolated mode.
     pub(super) fn from_env(provider: ProviderKind) -> Result<Option<Self>, AppError> {
-        match provider {
+        let isolated = is_isolated_mode();
+        let fetcher = match provider {
             ProviderKind::Claude => {
                 let Some(base) = oauth_usage_base_url(ENV_CLAUDE_API_BASE_URL, CLAUDE_API_BASE_URL)
                 else {
                     return Ok(None);
                 };
-                Ok(Some(Self::Claude(ClaudeOAuthQuotaFetcher::with_base_url(
-                    &base,
-                )?)))
+                OAuthQuotaFetcher::Claude(ClaudeOAuthQuotaFetcher::with_base_url(&base)?)
             }
             ProviderKind::Codex => {
                 let Some(base) = oauth_usage_base_url(ENV_CODEX_API_BASE_URL, CODEX_API_BASE_URL)
                 else {
                     return Ok(None);
                 };
-                Ok(Some(Self::Codex(CodexOAuthQuotaFetcher::with_base_url(
-                    &base,
-                )?)))
+                OAuthQuotaFetcher::Codex(CodexOAuthQuotaFetcher::with_base_url(&base)?)
             }
-            ProviderKind::Agy => Err(AppError::Unsupported(
-                "OAuth quota refresh is not available for agy".to_owned(),
-            )),
-        }
+            ProviderKind::Agy => {
+                return Err(AppError::Unsupported(
+                    "OAuth quota refresh is not available for agy".to_owned(),
+                ));
+            }
+        };
+
+        let refresh = OAuthTokenRefresher::from_env(provider, isolated)?.map(|refresher| {
+            OAuthRefreshContext {
+                refresher,
+                storage: OAuthRefreshStorage::Runtime {
+                    paths: Arc::new(RuntimePaths::resolve()),
+                    isolated,
+                },
+            }
+        });
+
+        Ok(Some(Self {
+            provider,
+            fetcher,
+            refresh,
+        }))
     }
 
     /// Builds a client targeting an explicit base URL (used by deterministic tests).
     #[cfg(test)]
     pub(super) fn with_base_url(provider: ProviderKind, base_url: &str) -> Result<Self, AppError> {
-        match provider {
-            ProviderKind::Claude => Ok(Self::Claude(ClaudeOAuthQuotaFetcher::with_base_url(
-                base_url,
-            )?)),
-            ProviderKind::Codex => Ok(Self::Codex(CodexOAuthQuotaFetcher::with_base_url(
-                base_url,
-            )?)),
-            ProviderKind::Agy => Err(AppError::Unsupported(
-                "OAuth quota refresh is not available for agy".to_owned(),
-            )),
-        }
+        let fetcher = match provider {
+            ProviderKind::Claude => {
+                OAuthQuotaFetcher::Claude(ClaudeOAuthQuotaFetcher::with_base_url(base_url)?)
+            }
+            ProviderKind::Codex => {
+                OAuthQuotaFetcher::Codex(CodexOAuthQuotaFetcher::with_base_url(base_url)?)
+            }
+            ProviderKind::Agy => {
+                return Err(AppError::Unsupported(
+                    "OAuth quota refresh is not available for agy".to_owned(),
+                ));
+            }
+        };
+        Ok(Self {
+            provider,
+            fetcher,
+            refresh: None,
+        })
+    }
+
+    /// Builds a client with explicit usage + OAuth refresh endpoints and injected
+    /// vault/store storage for end-to-end mock-HTTP refresh tests.
+    #[cfg(test)]
+    pub(super) fn with_refresh(
+        provider: ProviderKind,
+        usage_base_url: &str,
+        token_url: &str,
+        client_id: &str,
+        vault: Arc<VaultStore<crate::infra::crypto::InMemoryKeyProvider>>,
+        store: Option<Arc<dyn CredentialStore>>,
+        switch_lock_path: PathBuf,
+    ) -> Result<Self, AppError> {
+        let mut client = Self::with_base_url(provider, usage_base_url)?;
+        let refresher = OAuthTokenRefresher::new(provider, token_url, client_id)?;
+        client.refresh = Some(OAuthRefreshContext {
+            refresher,
+            storage: OAuthRefreshStorage::Custom {
+                vault,
+                store,
+                switch_lock_path,
+            },
+        });
+        Ok(client)
     }
 
     /// Live-fetches Claude/Codex quota with the account's own vault token (no disk
-    /// credential swap) and caches it. `Ok(None)` means N/A (e.g. Codex API key).
+    /// credential swap), safely auto-refreshing expired or HTTP-401 tokens when
+    /// configured, and caches it. `Ok(None)` means N/A (e.g. Codex API key).
     pub(super) async fn refresh_and_cache(
         &self,
         cache: &Arc<QuotaCache>,
         rec: &AccountRecord,
         now: chrono::DateTime<Utc>,
     ) -> Result<Option<QuotaReport>, AppError> {
-        let report = match self {
-            Self::Claude(fetcher) => fetcher.fetch_report(&rec.id, &rec.envelope, now).await?,
-            Self::Codex(fetcher) => {
-                if codex_auth_mode_of(&rec.envelope) == CodexAuthMode::ApiKey {
-                    return Ok(None);
+        if self.provider == ProviderKind::Codex
+            && codex_auth_mode_of(&rec.envelope) == CodexAuthMode::ApiKey
+        {
+            return Ok(None);
+        }
+
+        let is_expired_refreshable =
+            classify_token_health(&rec.envelope, now, 0) == TokenHealth::ExpiredRefreshable;
+
+        let report = if is_expired_refreshable && let Some(refresh_ctx) = self.refresh.as_ref() {
+            let fresh_env = try_refresh_oauth_account(
+                self.provider,
+                refresh_ctx,
+                rec,
+                now,
+                OAuthRefreshTrigger::Expired,
+            )
+            .await?;
+            self.fetcher.fetch_report(&rec.id, &fresh_env, now).await?
+        } else {
+            match self.fetcher.fetch_report(&rec.id, &rec.envelope, now).await {
+                Ok(report) => report,
+                Err(auth_err @ AppError::AuthRequired(_)) => {
+                    if let Some(refresh_ctx) = self.refresh.as_ref()
+                        && has_non_empty_refresh_token(&rec.envelope)
+                    {
+                        let fresh_env = try_refresh_oauth_account(
+                            self.provider,
+                            refresh_ctx,
+                            rec,
+                            now,
+                            OAuthRefreshTrigger::Unauthorized,
+                        )
+                        .await?;
+                        self.fetcher.fetch_report(&rec.id, &fresh_env, now).await?
+                    } else {
+                        return Err(auth_err);
+                    }
                 }
-                fetcher.fetch_report(&rec.id, &rec.envelope, now).await?
+                Err(err) => return Err(err),
             }
         };
+
         let cache_clone = Arc::clone(cache);
         let to_store = report.clone();
         let _ = spawn_blocking(move || {
@@ -2129,6 +2708,8 @@ fn maybe_print_update_hint(cli: &Cli, paths: &RuntimePaths) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use chrono::Duration;
     use tempfile::TempDir;
 
@@ -3963,5 +4544,760 @@ mod tests {
             binary,
             AgyNativeLoginMode::BackgroundSilent,
         ));
+    }
+
+    async fn spawn_auth_aware_usage_mock(
+        expected_bearer: &str,
+        ok_body: &str,
+    ) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let expected = format!(
+            "authorization: bearer {}",
+            expected_bearer.to_ascii_lowercase()
+        );
+        let ok_body = ok_body.to_owned();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let (status, body) = if req.contains(&expected) {
+                    (200_u16, ok_body.as_str())
+                } else {
+                    (401_u16, r#"{"error":"unauthorized"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        (format!("http://{addr}"), hits)
+    }
+
+    fn seed_claude_disk_fixture(
+        creds_path: &Path,
+        claude_json_path: &Path,
+        email: &str,
+        access_token: &str,
+        refresh_token: &str,
+        expiry: chrono::DateTime<Utc>,
+    ) {
+        std::fs::write(
+            claude_json_path,
+            serde_json::json!({
+                "oauthAccount": {"emailAddress": email},
+                "projects": {"demo": true}
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+        std::fs::write(
+            creds_path,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access_token,
+                    "refreshToken": refresh_token,
+                    "expiresAt": expiry.timestamp_millis(),
+                    "subscriptionType": "max"
+                },
+                "mcpOAuth": {"srv": {"token": "keep-me"}}
+            })
+            .to_string(),
+        )
+        .expect("write credentials");
+    }
+
+    fn assert_secret_eq(actual: Option<&SecretString>, expected: &str) {
+        assert_eq!(actual.map(ExposeSecret::expose_secret), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_expired_claude_refreshes_vault_and_active_store_and_caches_quota() {
+        use crate::providers::oauth_refresh::CLAUDE_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = Arc::new(ClaudeCredentialStore::with_paths(
+            creds_path.clone(),
+            claude_json_path.clone(),
+        ));
+        let now = Utc::now();
+
+        let mut expired_rec = make_record(
+            ProviderKind::Claude,
+            "claude@example.com",
+            Some("sk-ant-old-expired-at"),
+            Some("sk-ant-old-rt"),
+            Some(now - Duration::hours(1)),
+        );
+        expired_rec
+            .envelope
+            .extra
+            .insert("subscriptionType".to_owned(), serde_json::json!("max"));
+        vault.upsert(expired_rec.clone()).expect("seed vault");
+        seed_claude_disk_fixture(
+            &creds_path,
+            &claude_json_path,
+            "claude@example.com",
+            "sk-ant-old-expired-at",
+            "sk-ant-old-rt",
+            now - Duration::hours(1),
+        );
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"sk-ant-new-fresh-at","refresh_token":"sk-ant-new-rotated-rt","expires_in":28800}"#,
+        )
+        .await;
+        let (usage_url, usage_hits) = spawn_auth_aware_usage_mock(
+            "sk-ant-new-fresh-at",
+            r#"{"five_hour":{"utilization":20.0,"resets_at":null}}"#,
+        )
+        .await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            Some(store.clone()),
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client");
+
+        let report = client
+            .refresh_and_cache(&cache, &expired_rec, now)
+            .await
+            .expect("refresh_and_cache")
+            .expect("some report");
+
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(usage_hits.load(Ordering::SeqCst), 1);
+        assert!((report.groups[0].buckets[0].remaining_pct - 80.0).abs() < 0.01);
+        assert!(
+            cache
+                .get_fresh(ProviderKind::Claude, &expired_rec.id, now)
+                .is_some()
+        );
+
+        let saved = vault
+            .find(ProviderKind::Claude, &expired_rec.id)
+            .expect("vault find")
+            .expect("saved record");
+        assert_secret_eq(saved.envelope.access_token.as_ref(), "sk-ant-new-fresh-at");
+        assert_secret_eq(
+            saved.envelope.refresh_token.as_ref(),
+            "sk-ant-new-rotated-rt",
+        );
+        assert_eq!(
+            saved.envelope.extra.get("subscriptionType"),
+            Some(&serde_json::json!("max"))
+        );
+
+        let disk_raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&creds_path).expect("read creds"))
+                .expect("json");
+        assert_eq!(
+            disk_raw["claudeAiOauth"]["accessToken"],
+            "sk-ant-new-fresh-at"
+        );
+        assert_eq!(
+            disk_raw["claudeAiOauth"]["refreshToken"],
+            "sk-ant-new-rotated-rt"
+        );
+        assert_eq!(disk_raw["mcpOAuth"]["srv"]["token"], "keep-me");
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_expired_inactive_account_does_not_overwrite_active_store() {
+        use crate::providers::oauth_refresh::CLAUDE_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = Arc::new(ClaudeCredentialStore::with_paths(
+            creds_path.clone(),
+            claude_json_path.clone(),
+        ));
+        let now = Utc::now();
+
+        let active_rec = make_record(
+            ProviderKind::Claude,
+            "active@example.com",
+            Some("active-at"),
+            Some("active-rt"),
+            Some(now + Duration::hours(3)),
+        );
+        let inactive_rec = make_record(
+            ProviderKind::Claude,
+            "inactive@example.com",
+            Some("inactive-expired-at"),
+            Some("inactive-old-rt"),
+            Some(now - Duration::hours(1)),
+        );
+        vault.upsert(active_rec.clone()).expect("seed active");
+        vault.upsert(inactive_rec.clone()).expect("seed inactive");
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({"oauthAccount": {"emailAddress": "active@example.com"}}).to_string(),
+        )
+        .expect("write claude.json");
+        store
+            .write_active(ProviderKind::Claude, &active_rec.id, &active_rec.envelope)
+            .expect("seed active store");
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"inactive-new-at","refresh_token":"inactive-new-rt","expires_in":3600}"#,
+        )
+        .await;
+        let (usage_url, _) = spawn_auth_aware_usage_mock(
+            "inactive-new-at",
+            r#"{"five_hour":{"utilization":10.0,"resets_at":null}}"#,
+        )
+        .await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            Some(store.clone()),
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client");
+
+        let _ = client
+            .refresh_and_cache(&cache, &inactive_rec, now)
+            .await
+            .expect("refresh inactive");
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+
+        // Active OS store must still belong to active@example.com!
+        let active_on_disk = store
+            .read_active(ProviderKind::Claude)
+            .expect("read active")
+            .expect("present");
+        assert_eq!(active_on_disk.account_id, Some(active_rec.id.clone()));
+        assert_eq!(
+            active_on_disk
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("active-rt")
+        );
+
+        // Inactive vault entry has the rotated refresh token.
+        let saved_inactive = vault
+            .find(ProviderKind::Claude, &inactive_rec.id)
+            .expect("find")
+            .expect("present");
+        assert_eq!(
+            saved_inactive
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("inactive-new-rt")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_recaptures_fresher_disk_token_with_zero_refresh_http_hits() {
+        use crate::providers::oauth_refresh::CLAUDE_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let creds_path = dir.path().join(".credentials.json");
+        let claude_json_path = dir.path().join(".claude.json");
+        let store = Arc::new(ClaudeCredentialStore::with_paths(
+            creds_path,
+            claude_json_path.clone(),
+        ));
+        let now = Utc::now();
+
+        let stale_rec = make_record(
+            ProviderKind::Claude,
+            "diskfresh@example.com",
+            Some("vault-expired-at"),
+            Some("vault-old-rt"),
+            Some(now - Duration::hours(1)),
+        );
+        vault.upsert(stale_rec.clone()).expect("seed vault");
+
+        // Native CLI already refreshed on disk!
+        std::fs::write(
+            &claude_json_path,
+            serde_json::json!({"oauthAccount": {"emailAddress": "diskfresh@example.com"}})
+                .to_string(),
+        )
+        .expect("write claude.json");
+        let disk_fresh_env = CredentialEnvelope {
+            access_token: Some(SecretString::from("disk-fresh-at")),
+            refresh_token: Some(SecretString::from("disk-fresh-rt")),
+            id_token: None,
+            expiry: Some(now + Duration::hours(4)),
+            extra: serde_json::Map::new(),
+        };
+        store
+            .write_active(ProviderKind::Claude, &stale_rec.id, &disk_fresh_env)
+            .expect("write fresh disk token");
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"should-not-be-called","refresh_token":"bad","expires_in":3600}"#,
+        )
+        .await;
+        let (usage_url, usage_hits) = spawn_auth_aware_usage_mock(
+            "disk-fresh-at",
+            r#"{"five_hour":{"utilization":35.0,"resets_at":null}}"#,
+        )
+        .await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            Some(store),
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client");
+
+        let report = client
+            .refresh_and_cache(&cache, &stale_rec, now)
+            .await
+            .expect("refresh_and_cache")
+            .expect("report");
+
+        assert_eq!(
+            refresh_hits.load(Ordering::SeqCst),
+            0,
+            "must NOT hit refresh endpoint when native CLI already refreshed token on disk"
+        );
+        assert_eq!(usage_hits.load(Ordering::SeqCst), 1);
+        assert!((report.groups[0].buckets[0].remaining_pct - 65.0).abs() < 0.01);
+
+        let saved = vault
+            .find(ProviderKind::Claude, &stale_rec.id)
+            .expect("find")
+            .expect("saved");
+        assert_eq!(
+            saved
+                .envelope
+                .access_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("disk-fresh-at")
+        );
+        assert_eq!(
+            saved
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("disk-fresh-rt")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_401_on_unexpired_token_refreshes_once_and_retries() {
+        use crate::providers::oauth_refresh::CLAUDE_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let now = Utc::now();
+
+        let rec = make_record(
+            ProviderKind::Claude,
+            "retry401@example.com",
+            Some("revoked-before-expiry-at"),
+            Some("valid-rt"),
+            Some(now + Duration::hours(2)),
+        );
+        vault.upsert(rec.clone()).expect("seed vault");
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"after-401-fresh-at","refresh_token":"after-401-rt","expires_in":3600}"#,
+        )
+        .await;
+        let (usage_url, usage_hits) = spawn_auth_aware_usage_mock(
+            "after-401-fresh-at",
+            r#"{"five_hour":{"utilization":30.0,"resets_at":null}}"#,
+        )
+        .await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            None,
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client");
+
+        let report = client
+            .refresh_and_cache(&cache, &rec, now)
+            .await
+            .expect("retry after 401 succeeds")
+            .expect("report");
+
+        assert_eq!(usage_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        assert!((report.groups[0].buckets[0].remaining_pct - 70.0).abs() < 0.01);
+
+        // Verify a persistent 401 after refresh NEVER triggers a second refresh.
+        let (always_401_url, always_401_hits) = spawn_mock_http(401, "{}").await;
+        let (token_url_2, refresh_hits_2) = spawn_mock_http(
+            200,
+            r#"{"access_token":"still-rejected-at","refresh_token":"rt-2","expires_in":3600}"#,
+        )
+        .await;
+        let client_2 = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &always_401_url,
+            &token_url_2,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            None,
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client2");
+        let rec_after = vault
+            .find(ProviderKind::Claude, &rec.id)
+            .expect("find")
+            .expect("present");
+        let err = client_2
+            .refresh_and_cache(&cache, &rec_after, now)
+            .await
+            .expect_err("persistent 401 must fail after single retry");
+        assert!(matches!(err, AppError::AuthRequired(_)));
+        assert_eq!(refresh_hits_2.load(Ordering::SeqCst), 1);
+        assert_eq!(always_401_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_invalid_grant_returns_auth_required_without_corrupting_vault_or_cache() {
+        use crate::core::{QuotaBucket, QuotaGroup, QuotaWindow};
+        use crate::providers::oauth_refresh::CLAUDE_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let now = Utc::now();
+
+        let rec = make_record(
+            ProviderKind::Claude,
+            "revoked@example.com",
+            Some("expired-at-secret"),
+            Some("revoked-rt-secret"),
+            Some(now - Duration::hours(1)),
+        );
+        vault.upsert(rec.clone()).expect("seed vault");
+        cache
+            .insert(
+                QuotaReport {
+                    provider: ProviderKind::Claude,
+                    account_id: rec.id.clone(),
+                    groups: vec![QuotaGroup {
+                        id: "claude".to_owned(),
+                        name: "Claude Code".to_owned(),
+                        description: None,
+                        buckets: vec![QuotaBucket::new(
+                            "five_hour",
+                            "five hour",
+                            QuotaWindow::FiveHour,
+                            0.55,
+                            None,
+                            None,
+                        )],
+                    }],
+                    fetched_at: now - Duration::hours(1),
+                },
+                now - Duration::hours(1),
+            )
+            .expect("seed cache");
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            400,
+            r#"{"error":"invalid_grant","error_description":"revoked-rt-secret is no longer valid"}"#,
+        )
+        .await;
+        let (usage_url, usage_hits) = spawn_mock_http(200, "{}").await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            None,
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client");
+
+        let err = client
+            .refresh_and_cache(&cache, &rec, now)
+            .await
+            .expect_err("invalid_grant must return AuthRequired");
+        assert!(matches!(err, AppError::AuthRequired(_)));
+        assert!(!err.to_string().contains("revoked-rt-secret"));
+        assert!(!err.to_string().contains("expired-at-secret"));
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(usage_hits.load(Ordering::SeqCst), 0);
+
+        // Vault and cache remain uncorrupted.
+        let saved = vault
+            .find(ProviderKind::Claude, &rec.id)
+            .expect("vault intact")
+            .expect("record intact");
+        assert_eq!(
+            saved
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("revoked-rt-secret")
+        );
+        let stale = cache
+            .get_stale(ProviderKind::Claude, &rec.id)
+            .expect("cache intact");
+        assert!((stale.groups[0].buckets[0].remaining_pct - 55.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_expired_codex_refreshes_and_persists_vault_and_active_auth_json() {
+        use crate::providers::oauth_refresh::CODEX_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let auth_path = dir.path().join("auth.json");
+        let config_path = dir.path().join("config.toml");
+        let store = Arc::new(CodexCredentialStore::with_paths(
+            auth_path.clone(),
+            config_path,
+        ));
+        let now = Utc::now();
+
+        let mut extra = serde_json::Map::new();
+        extra.insert("auth_mode".to_owned(), serde_json::json!("chatgpt"));
+        extra.insert("account_id".to_owned(), serde_json::json!("acct-codex-99"));
+        let rec = AccountRecord {
+            id: AccountId::parse("acct-codex-99").expect("id"),
+            provider: ProviderKind::Codex,
+            display_name: None,
+            source: AccountSource::Cli,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from("codex-old-at")),
+                refresh_token: Some(SecretString::from("codex-old-rt")),
+                id_token: Some(SecretString::from("codex-old-id")),
+                expiry: Some(now - Duration::minutes(30)),
+                extra,
+            },
+            last_updated: now - Duration::hours(1),
+        };
+        vault.upsert(rec.clone()).expect("seed vault");
+        store
+            .write_active(ProviderKind::Codex, &rec.id, &rec.envelope)
+            .expect("seed active codex auth.json");
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"codex-new-at","refresh_token":"codex-new-rt","id_token":"codex-new-id","expires_in":7200}"#,
+        )
+        .await;
+        let (usage_url, usage_hits) = spawn_auth_aware_usage_mock(
+            "codex-new-at",
+            r#"{"rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000}}}"#,
+        )
+        .await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Codex,
+            &usage_url,
+            &token_url,
+            CODEX_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            Some(store.clone()),
+            dir.path().join("switch-codex.lock"),
+        )
+        .expect("client");
+
+        let report = client
+            .refresh_and_cache(&cache, &rec, now)
+            .await
+            .expect("codex refresh succeeds")
+            .expect("report");
+
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(usage_hits.load(Ordering::SeqCst), 1);
+        assert!((report.groups[0].buckets[0].remaining_pct - 75.0).abs() < 0.01);
+
+        let saved = vault
+            .find(ProviderKind::Codex, &rec.id)
+            .expect("find")
+            .expect("saved");
+        assert_eq!(
+            saved
+                .envelope
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("codex-new-rt")
+        );
+        assert_eq!(
+            saved
+                .envelope
+                .id_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("codex-new-id")
+        );
+
+        let disk_raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).expect("read auth.json"))
+                .expect("json");
+        assert_eq!(disk_raw["tokens"]["access_token"], "codex-new-at");
+        assert_eq!(disk_raw["tokens"]["refresh_token"], "codex-new-rt");
+        assert_eq!(disk_raw["tokens"]["id_token"], "codex-new-id");
+    }
+
+    #[tokio::test]
+    async fn oauth_quota_vault_already_refreshed_under_lock_skips_network_refresh() {
+        use crate::providers::oauth_refresh::CLAUDE_OAUTH_CLIENT_ID;
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let cache = Arc::new(QuotaCache::new(
+            dir.path().join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let now = Utc::now();
+
+        // Caller holds stale expired record, while another process already updated vault.
+        let stale_rec = make_record(
+            ProviderKind::Claude,
+            "concurrent@example.com",
+            Some("stale-expired-at"),
+            Some("stale-rt"),
+            Some(now - Duration::hours(1)),
+        );
+        let fresh_vault_rec = make_record(
+            ProviderKind::Claude,
+            "concurrent@example.com",
+            Some("already-refreshed-at"),
+            Some("already-refreshed-rt"),
+            Some(now + Duration::hours(6)),
+        );
+        vault.upsert(fresh_vault_rec).expect("seed fresh vault");
+
+        let (token_url, refresh_hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"must-not-run","refresh_token":"must-not-run","expires_in":3600}"#,
+        )
+        .await;
+        let (usage_url, usage_hits) = spawn_auth_aware_usage_mock(
+            "already-refreshed-at",
+            r#"{"five_hour":{"utilization":15.0,"resets_at":null}}"#,
+        )
+        .await;
+
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            CLAUDE_OAUTH_CLIENT_ID,
+            Arc::clone(&vault),
+            None,
+            dir.path().join("switch-claude.lock"),
+        )
+        .expect("client");
+
+        let report = client
+            .refresh_and_cache(&cache, &stale_rec, now)
+            .await
+            .expect("uses fresher vault token")
+            .expect("report");
+
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(usage_hits.load(Ordering::SeqCst), 1);
+        assert!((report.groups[0].buckets[0].remaining_pct - 85.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn oauth_quota_client_with_base_url_has_no_live_refresher() {
+        let claude = OAuthQuotaClient::with_base_url(ProviderKind::Claude, "http://127.0.0.1:9999")
+            .expect("claude client");
+        assert!(claude.refresh.is_none());
+
+        let codex = OAuthQuotaClient::with_base_url(ProviderKind::Codex, "http://127.0.0.1:9999")
+            .expect("codex client");
+        assert!(codex.refresh.is_none());
     }
 }

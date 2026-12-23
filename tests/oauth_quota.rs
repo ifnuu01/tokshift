@@ -22,6 +22,10 @@ use tokshift::core::vault::{AccountRecord, AccountSource, VaultData, VaultStore}
 use tokshift::infra::crypto::{InMemoryKeyProvider, MasterKey};
 use tokshift::providers::claude::ClaudeOAuthQuotaFetcher;
 use tokshift::providers::codex::{CodexOAuthQuotaFetcher, envelope_from_api_key};
+use tokshift::providers::oauth_refresh::{
+    CLAUDE_OAUTH_CLIENT_ID, CODEX_OAUTH_CLIENT_ID, OAuthTokenRefresher,
+    classify_oauth_refresh_error,
+};
 
 const TOKEN: &str = "tok-SECRET-123";
 const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -131,7 +135,11 @@ fn cli_cmd(dir: &Path) -> Command {
         .env("TOKSHIFT_EVENT_PATH", dir.join("active_switch.json"))
         .env("TOKSHIFT_KEY_HEX", TEST_KEY_HEX)
         .env_remove("TOKSHIFT_CLAUDE_API_BASE_URL")
-        .env_remove("TOKSHIFT_CODEX_API_BASE_URL");
+        .env_remove("TOKSHIFT_CODEX_API_BASE_URL")
+        .env_remove("TOKSHIFT_CLAUDE_OAUTH_TOKEN_URL")
+        .env_remove("TOKSHIFT_CLAUDE_OAUTH_CLIENT_ID")
+        .env_remove("TOKSHIFT_CODEX_OAUTH_TOKEN_URL")
+        .env_remove("TOKSHIFT_CODEX_OAUTH_CLIENT_ID");
     cmd
 }
 
@@ -627,4 +635,298 @@ fn quota_fetchers_validate_https_or_loopback_base_urls() {
             "Codex should reject {invalid:?}"
         );
     }
+}
+
+/// Blocking mock server serving up to `max_requests` requests with bearer-token matching.
+fn spawn_blocking_bearer_usage_mock(
+    expected_bearer: &str,
+    ok_body: &str,
+    max_requests: usize,
+) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let expected = format!(
+        "authorization: bearer {}",
+        expected_bearer.to_ascii_lowercase()
+    );
+    let ok_body = ok_body.to_owned();
+
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && hits_srv.load(Ordering::SeqCst) < max_requests {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let (status, body) = if req.contains(&expected) {
+                        (200_u16, ok_body.as_str())
+                    } else {
+                        (401_u16, r#"{"error":"unauthorized"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (format!("http://{addr}"), hits, handle)
+}
+
+fn read_vault_record(dir: &Path, provider: ProviderKind, account_id: &AccountId) -> AccountRecord {
+    let key_bytes: [u8; 32] = hex::decode(TEST_KEY_HEX).unwrap().try_into().unwrap();
+    let vault = VaultStore::new(
+        dir.join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::from_bytes(key_bytes)),
+    );
+    vault.find(provider, account_id).unwrap().unwrap()
+}
+
+#[test]
+fn cli_usage_claude_expired_token_auto_refreshes_and_persists_rotated_vault() {
+    use secrecy::ExposeSecret;
+
+    let dir = TempDir::new().unwrap();
+    let expired_access = "sk-ant-cli-expired-at-111";
+    let prior_refresh = "sk-ant-cli-old-rt-222";
+    let fresh_access = "sk-ant-cli-fresh-at-333";
+    let rotated_refresh = "sk-ant-cli-rotated-rt-444";
+
+    let account_id = AccountId::parse("claude-refresh@example.com").unwrap();
+    seed_vault(
+        dir.path(),
+        vec![AccountRecord {
+            id: account_id.clone(),
+            provider: ProviderKind::Claude,
+            display_name: None,
+            source: AccountSource::Oauth,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from(expired_access.to_owned())),
+                refresh_token: Some(SecretString::from(prior_refresh.to_owned())),
+                expiry: Some(Utc::now() - ChronoDuration::hours(2)),
+                ..CredentialEnvelope::default()
+            },
+            last_updated: Utc::now() - ChronoDuration::hours(3),
+        }],
+    );
+
+    let token_body = json!({
+        "access_token": fresh_access,
+        "refresh_token": rotated_refresh,
+        "expires_in": 28_800
+    })
+    .to_string();
+    let (token_url, token_hits, token_handle) = spawn_blocking_mock(200, &token_body);
+
+    let usage_body = json!({
+        "five_hour": {"utilization": 25.0, "resets_at": "2026-12-23T18:00:00Z"}
+    })
+    .to_string();
+    let (usage_url, usage_hits, usage_handle) =
+        spawn_blocking_bearer_usage_mock(fresh_access, &usage_body, 1);
+
+    let out = cli_cmd(dir.path())
+        .env("TOKSHIFT_CLAUDE_API_BASE_URL", &usage_url)
+        .env("TOKSHIFT_CLAUDE_OAUTH_TOKEN_URL", &token_url)
+        .args(["--provider", "claude", "usage", "--all", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let _ = token_handle.join();
+    let _ = usage_handle.join();
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    for secret in [expired_access, prior_refresh, fresh_access, rotated_refresh] {
+        assert!(!stdout.contains(secret), "stdout leaked secret");
+        assert!(!stderr.contains(secret), "stderr leaked secret");
+    }
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(usage_hits.load(Ordering::SeqCst), 1);
+
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        (parsed["accounts"][0]["quota"]["lowest_limit"]
+            .as_f64()
+            .unwrap()
+            - 75.0)
+            .abs()
+            < 0.1
+    );
+
+    let saved = read_vault_record(dir.path(), ProviderKind::Claude, &account_id);
+    assert_eq!(
+        saved
+            .envelope
+            .access_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some(fresh_access)
+    );
+    assert_eq!(
+        saved
+            .envelope
+            .refresh_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+        Some(rotated_refresh)
+    );
+}
+
+fn assert_secret_eq(actual: Option<&SecretString>, expected: &str) {
+    use secrecy::ExposeSecret;
+    assert_eq!(actual.map(ExposeSecret::expose_secret), Some(expected));
+}
+
+#[test]
+fn cli_usage_codex_401_auto_refreshes_once_and_persists_rotated_vault() {
+    let dir = TempDir::new().unwrap();
+    let stale_access = "ey-codex-stale-at-111";
+    let prior_refresh = "rt-codex-old-222";
+    let fresh_access = "ey-codex-fresh-at-333";
+    let rotated_refresh = "rt-codex-rotated-444";
+    let rotated_id = "ey-codex-rotated-id-555";
+
+    let account_id = AccountId::parse("codex-401@example.com").unwrap();
+    let mut extra = Map::new();
+    extra.insert(
+        "account_id".to_owned(),
+        Value::String("acct-401".to_owned()),
+    );
+    seed_vault(
+        dir.path(),
+        vec![AccountRecord {
+            id: account_id.clone(),
+            provider: ProviderKind::Codex,
+            display_name: None,
+            source: AccountSource::Oauth,
+            envelope: CredentialEnvelope {
+                access_token: Some(SecretString::from(stale_access.to_owned())),
+                refresh_token: Some(SecretString::from(prior_refresh.to_owned())),
+                id_token: Some(SecretString::from("ey-codex-old-id".to_owned())),
+                expiry: Some(Utc::now() + ChronoDuration::hours(1)),
+                extra,
+            },
+            last_updated: Utc::now(),
+        }],
+    );
+
+    let token_body = json!({
+        "access_token": fresh_access,
+        "refresh_token": rotated_refresh,
+        "id_token": rotated_id,
+        "expires_in": 3_600
+    })
+    .to_string();
+    let (token_url, token_hits, token_handle) = spawn_blocking_mock(200, &token_body);
+
+    let usage_body = json!({
+        "rate_limit": {
+            "primary_window": {"used_percent": 30.0, "limit_window_seconds": 18000}
+        }
+    })
+    .to_string();
+    let (usage_url, usage_hits, usage_handle) =
+        spawn_blocking_bearer_usage_mock(fresh_access, &usage_body, 2);
+
+    let out = cli_cmd(dir.path())
+        .env("TOKSHIFT_CODEX_API_BASE_URL", &usage_url)
+        .env("TOKSHIFT_CODEX_OAUTH_TOKEN_URL", &token_url)
+        .args(["--provider", "codex", "usage", "--all", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let _ = token_handle.join();
+    let _ = usage_handle.join();
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    for secret in [
+        stale_access,
+        prior_refresh,
+        fresh_access,
+        rotated_refresh,
+        rotated_id,
+    ] {
+        assert!(!stdout.contains(secret));
+        assert!(!stderr.contains(secret));
+    }
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(usage_hits.load(Ordering::SeqCst), 2);
+
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    let lowest = parsed["accounts"][0]["quota"]["lowest_limit"]
+        .as_f64()
+        .unwrap();
+    assert!((lowest - 70.0).abs() < 0.1);
+
+    let saved = read_vault_record(dir.path(), ProviderKind::Codex, &account_id);
+    assert_secret_eq(saved.envelope.access_token.as_ref(), fresh_access);
+    assert_secret_eq(saved.envelope.refresh_token.as_ref(), rotated_refresh);
+    assert_secret_eq(saved.envelope.id_token.as_ref(), rotated_id);
+}
+
+#[tokio::test]
+async fn oauth_refresh_public_api_enforces_url_policy_and_zero_retries() {
+    assert!(
+        OAuthTokenRefresher::new(
+            ProviderKind::Claude,
+            "http://evil.example.com/v1/oauth/token",
+            CLAUDE_OAUTH_CLIENT_ID
+        )
+        .is_err()
+    );
+    assert!(
+        OAuthTokenRefresher::new(
+            ProviderKind::Codex,
+            "http://evil.example.com/oauth/token",
+            CODEX_OAUTH_CLIENT_ID
+        )
+        .is_err()
+    );
+
+    let (base, _, hits) = mock_server(500, r#"{"error":"server_error"}"#).await;
+    let refresher = OAuthTokenRefresher::new(
+        ProviderKind::Codex,
+        &format!("{base}/oauth/token"),
+        CODEX_OAUTH_CLIENT_ID,
+    )
+    .unwrap();
+    let env = CredentialEnvelope {
+        refresh_token: Some(SecretString::from("rt-no-retry".to_owned())),
+        ..CredentialEnvelope::default()
+    };
+    let err = refresher.refresh_async(&env, now()).await.unwrap_err();
+    assert!(matches!(
+        err,
+        tokshift::core::RefreshError::Transient { .. }
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let auth_err = classify_oauth_refresh_error(400, r#"{"error":"invalid_grant"}"#);
+    assert!(matches!(
+        auth_err,
+        tokshift::core::RefreshError::NeedsReauth { .. }
+    ));
 }

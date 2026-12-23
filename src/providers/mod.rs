@@ -7,6 +7,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod oauth_refresh;
 
 use serde::{Deserialize, Serialize};
 
