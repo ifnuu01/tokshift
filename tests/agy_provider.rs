@@ -885,18 +885,18 @@ async fn oauth_callback_handles_idle_preconnect_sockets_concurrently() {
 }
 
 #[test]
-fn is_unified_credential_classifies_unified_compat_and_legacy() {
+fn is_unified_credential_requires_the_explicit_marker() {
     use tokshift::providers::agy::is_unified_credential;
 
     let mut explicit = CredentialEnvelope::default();
     explicit.extra.insert("unified".to_owned(), json!(true));
     assert!(is_unified_credential(&explicit));
 
-    let mut compat = CredentialEnvelope::default();
-    compat
+    let mut email_only = CredentialEnvelope::default();
+    email_only
         .extra
         .insert("id_token_email".to_owned(), json!("unified@example.com"));
-    assert!(is_unified_credential(&compat));
+    assert!(!is_unified_credential(&email_only));
 
     let legacy = CredentialEnvelope {
         id_token: Some(SecretString::from("h.p.s")),

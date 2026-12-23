@@ -126,7 +126,8 @@ fn make_envelope(
     expiry: DateTime<Utc>,
     extra: Vec<(&str, Value)>,
 ) -> CredentialEnvelope {
-    let mut map = Map::new();
+    // Current agy sign-ins carry this marker; tests for the old format remove it.
+    let mut map = Map::from_iter([("unified".to_owned(), json!(true))]);
     for (k, v) in extra {
         map.insert(k.to_owned(), v);
     }
@@ -137,6 +138,13 @@ fn make_envelope(
         expiry: Some(expiry),
         extra: map,
     }
+}
+
+/// Old-format envelope, as produced by the IDE.
+fn make_legacy_envelope(access: &str, refresh: &str, expiry: DateTime<Utc>) -> CredentialEnvelope {
+    let mut envelope = make_envelope(access, refresh, expiry, vec![]);
+    envelope.extra.remove("unified");
+    envelope
 }
 
 fn make_record(
@@ -954,7 +962,7 @@ fn expiring_soon_without_refresh_token_skips_refresher_and_warns() {
                 refresh_token: None,
                 id_token: None,
                 expiry: Some(now + Duration::seconds(120)),
-                extra: Map::new(),
+                extra: Map::from_iter([("unified".to_owned(), json!(true))]),
             },
             now,
         ))
@@ -1062,7 +1070,7 @@ fn unsupported_refresh_allows_switch_with_refresh_token_and_blocks_without() {
 }
 
 #[test]
-fn capture_before_switch_reconciles_agy_unified_and_legacy_metadata() {
+fn capture_before_switch_upgrades_legacy_agy_but_never_downgrades_unified() {
     let dir = tempfile::tempdir().expect("tempdir");
     let vault = VaultStore::new(
         dir.path().join("vault.json"),
@@ -1078,6 +1086,7 @@ fn capture_before_switch_reconciles_agy_unified_and_legacy_metadata() {
         now + Duration::minutes(30),
         vec![],
     );
+    legacy_env.extra.remove("unified");
     legacy_env.id_token = Some(SecretString::from("legacy-jwt-1"));
     vault
         .upsert(make_record(
@@ -1131,7 +1140,7 @@ fn capture_before_switch_reconciles_agy_unified_and_legacy_metadata() {
         Some("rt_unified")
     );
 
-    // 2. Reactivate A, then simulate unified -> legacy re-login; stale unified flag must be removed.
+    // 2. Reactivate A, then simulate a fresher legacy session; the unified sign-in must survive.
     mgr.switch_to(ProviderKind::Agy, &id_a, now, SwitchOptions::default())
         .expect("switch B->A activates unified A");
     let mut legacy_active_2 = make_envelope(
@@ -1140,22 +1149,20 @@ fn capture_before_switch_reconciles_agy_unified_and_legacy_metadata() {
         now + Duration::hours(3),
         vec![],
     );
+    legacy_active_2.extra.remove("unified");
     legacy_active_2.id_token = Some(SecretString::from("legacy-jwt-2"));
     store.set(ProviderKind::Agy, id_a.clone(), legacy_active_2);
 
     let outcome_to_b_again = mgr
         .switch_to(ProviderKind::Agy, &id_b, now, SwitchOptions::default())
-        .expect("switch A->B captures legacy A");
-    assert_eq!(outcome_to_b_again.captured_previous.as_ref(), Some(&id_a));
-    let vaulted_legacy = vault.find(ProviderKind::Agy, &id_a).unwrap().unwrap();
-    assert!(vaulted_legacy.envelope.extra.get("unified").is_none());
+        .expect("switch A->B ignores legacy A");
+    assert_eq!(outcome_to_b_again.captured_previous, None);
+    let kept = vault.find(ProviderKind::Agy, &id_a).unwrap().unwrap();
+    assert_eq!(kept.envelope.extra.get("unified"), Some(&json!(true)));
+    assert!(kept.envelope.id_token.is_none());
     assert_eq!(
-        secret_str(vaulted_legacy.envelope.id_token.as_ref()),
-        Some("legacy-jwt-2")
-    );
-    assert_eq!(
-        secret_str(vaulted_legacy.envelope.refresh_token.as_ref()),
-        Some("rt_legacy_2")
+        secret_str(kept.envelope.refresh_token.as_ref()),
+        Some("rt_unified")
     );
 }
 
@@ -1331,7 +1338,7 @@ fn ide_sync_mutate_if_skips_rewrite_when_no_accounts_added_or_updated() {
             "ide@example.com",
             ProviderKind::Agy,
             AccountSource::Ide,
-            make_envelope("at_ide_1", "rt_ide_1", expiry, vec![]),
+            make_legacy_envelope("at_ide_1", "rt_ide_1", expiry),
             now,
         ))
         .unwrap();
@@ -1354,7 +1361,7 @@ fn ide_sync_mutate_if_skips_rewrite_when_no_accounts_added_or_updated() {
         accounts: vec![
             (
                 ide_id.clone(),
-                make_envelope("at_ide_1", "rt_ide_1", expiry, vec![]),
+                make_legacy_envelope("at_ide_1", "rt_ide_1", expiry),
             ),
             (
                 cli_id.clone(),
@@ -1381,7 +1388,7 @@ fn ide_sync_mutate_if_skips_rewrite_when_no_accounts_added_or_updated() {
         accounts: vec![
             (
                 ide_id.clone(),
-                make_envelope("at_ide_2", "rt_ide_1", expiry, vec![]),
+                make_legacy_envelope("at_ide_2", "rt_ide_1", expiry),
             ),
             (
                 cli_id,

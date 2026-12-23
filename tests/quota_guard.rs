@@ -646,7 +646,7 @@ fn make_account_rec(id: &AccountId, at: &str, rt: &str, now: DateTime<Utc>) -> A
             refresh_token: Some(SecretString::from(rt.to_owned())),
             id_token: None,
             expiry: Some(now + chrono::Duration::hours(2)),
-            extra: serde_json::Map::new(),
+            extra: serde_json::Map::from_iter([("unified".to_owned(), true.into())]),
         },
         last_updated: now,
     }
@@ -1244,5 +1244,96 @@ async fn inspect_inactive_accounts_recovers_stale_original_and_captures_refreshe
             .map(ExposeSecret::expose_secret),
         Some("rt-other-refreshed")
     );
+    assert!(!coord.path().exists());
+}
+
+/// Simulates a login or switch finishing right after an inspected account is restored.
+struct LoginAfterRestoreStore {
+    active: Mutex<Option<ActiveCredential>>,
+    original: AccountId,
+    newcomer: AccountRecord,
+}
+
+impl CredentialStore for LoginAfterRestoreStore {
+    fn read_active(&self, _provider: ProviderKind) -> Result<Option<ActiveCredential>, AppError> {
+        Ok(self.active.lock().unwrap().clone())
+    }
+
+    fn write_active(
+        &self,
+        _provider: ProviderKind,
+        account_id: &AccountId,
+        envelope: &CredentialEnvelope,
+    ) -> Result<(), AppError> {
+        let (id, envelope) = if *account_id == self.original {
+            (&self.newcomer.id, &self.newcomer.envelope)
+        } else {
+            (account_id, envelope)
+        };
+        *self.active.lock().unwrap() = Some(ActiveCredential {
+            account_id: Some(id.clone()),
+            envelope: envelope.clone(),
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn inspect_inactive_accounts_stops_when_another_account_signs_in_between_checks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = Utc::now();
+    let original = make_account_rec(&account("orig@example.com"), "at-o", "rt-o", now);
+    let first = make_account_rec(&account("first@example.com"), "at-1", "rt-1", now);
+    let second = make_account_rec(&account("second@example.com"), "at-2", "rt-2", now);
+    let newcomer = make_account_rec(&account("new@example.com"), "at-n", "rt-n", now);
+    let vault = Arc::new(VaultStore::new(
+        dir.path().join("vault.v3.enc"),
+        InMemoryKeyProvider::new(MasterKey::generate()),
+    ));
+    for record in [&original, &first, &second, &newcomer] {
+        vault.upsert(record.clone()).unwrap();
+    }
+    let store = Arc::new(LoginAfterRestoreStore {
+        active: Mutex::new(Some(ActiveCredential {
+            account_id: Some(original.id.clone()),
+            envelope: original.envelope.clone(),
+        })),
+        original: original.id.clone(),
+        newcomer: newcomer.clone(),
+    });
+    let coord = Arc::new(
+        InspectSwapCoordinator::new(dir.path().join("inspect_swap.json"))
+            .with_process_name("__TOKSHIFT_nonexistent_test_proc__"),
+    );
+    let results = [&first, &second]
+        .map(|rec| (rec.id.clone(), Ok(single_5h_report(&rec.id, 0.5, now))))
+        .into_iter()
+        .collect();
+
+    let summary = inspect_inactive_accounts(
+        InspectSwapDeps {
+            coordinator: Arc::clone(&coord),
+            vault,
+            store: Arc::clone(&store),
+            cache: Arc::new(QuotaCache::new(
+                dir.path().join("cache.json"),
+                Duration::from_secs(300),
+            )),
+            fetcher: &MockInspectFetcher { results },
+            provider: ProviderKind::Agy,
+            original_active: original.id,
+            allow: AllowSwap::OnlyIfIdle,
+            switch_lock_path: dir.path().join("switch-agy.lock"),
+        },
+        &[first.clone(), second],
+    )
+    .await
+    .expect("inspect");
+
+    assert!(summary.user_switched, "the new sign-in must end the check");
+    let checked: Vec<_> = summary.reports.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(checked, vec![first.id]);
+    let active = store.read_active(ProviderKind::Agy).unwrap().unwrap();
+    assert_eq!(active.account_id, Some(newcomer.id));
     assert!(!coord.path().exists());
 }

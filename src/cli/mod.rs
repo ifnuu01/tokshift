@@ -247,12 +247,12 @@ pub enum Command {
         all: bool,
     },
 
-    /// Add or re-authenticate an account via OAuth browser flow or manual token.
+    /// Add or re-authenticate an account (`agy` signs in through `agy login`).
     Add {
-        /// Import a refresh token manually instead of launching OAuth (prefer `--token-stdin`).
+        /// Import a Codex API key, or an agy refresh token issued by your own OAuth client (prefer `--token-stdin`).
         #[arg(long, conflicts_with = "token_stdin")]
         token: Option<String>,
-        /// Read the manual refresh token or API key from stdin (or hidden terminal prompt).
+        /// Read the API key or refresh token from stdin (or hidden terminal prompt).
         #[arg(long, conflicts_with = "token")]
         token_stdin: bool,
         /// Browser behavior for interactive OAuth login.

@@ -96,7 +96,7 @@ Run `tokshift` with no subcommand to open the Ratatui interface:
 | `tokshift run [-- <args...>]` | Launch the active provider CLI with scrubbed environment variables |
 | `tokshift status` | Show accounts, active status, token health, and cached quotas (aliases: `list`, `ls`) |
 | `tokshift usage [target] [--all]` | Fetch dynamic quota usage (alias: `quota`) |
-| `tokshift add [--token-stdin \| --token <rt>] [--browser default\|none]` | Add/import or re-authenticate an account (`--token-stdin` recommended over `--token` argv) |
+| `tokshift add [--token-stdin \| --token <rt>] [--browser default\|none]` | Add or re-authenticate an account. `agy` signs in through `agy login`; tokens are for Codex API keys (`--token-stdin` recommended over `--token` argv) |
 | `tokshift sync` | Non-destructively sync accounts from Antigravity IDE (`state.vscdb`) |
 | `tokshift remove <index \| email>` | Remove an account from the vault (aliases: `rm`, `del`, `delete`) |
 | `tokshift guard [--threshold <pct>] [--dry-run]` | Evaluate active quota and fail over if below threshold |
@@ -130,6 +130,8 @@ tokshift status
 tokshift usage --all
 tokshift 2 --resume
 ```
+
+Accounts shown as needing re-authentication with "old agy sign-in format" were saved by an older sign-in that current `agy` builds reject. Run `tokshift add` once for each of them. Until then `switch`, `best`, `next`, `guard`, and refresh-all leave them alone so your working session is not signed out (`--force` still switches to one, for older `agy` versions). Accounts imported with `tokshift sync` use the old format too.
 
 #### `claude` (Claude Code)
 

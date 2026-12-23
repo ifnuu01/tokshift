@@ -23,6 +23,6 @@ pub use model::{
 };
 pub use session::{
     ActiveCredential, CredentialStore, RefreshError, SessionManager, SwitchEvent, SwitchOptions,
-    SwitchOutcome, TokenRefresher, classify_token_health,
+    SwitchOutcome, TokenRefresher, classify_account_health, classify_token_health,
 };
 pub use vault::{AccountRecord, AccountSource, VaultData, VaultIntegrity, VaultStore};

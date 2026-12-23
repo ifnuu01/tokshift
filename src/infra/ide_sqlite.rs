@@ -21,6 +21,7 @@ use crate::core::{
 };
 #[cfg(windows)]
 use crate::infra::fs as infra_fs;
+use crate::providers::agy::is_unified_envelope;
 
 const IDE_FOLDER_CANDIDATES: [&str; 2] = ["Antigravity IDE", "Antigravity"];
 const IDE_QUERY: &str = "SELECT key, value FROM ItemTable WHERE key LIKE 'secret://%ag.account%'";
@@ -344,6 +345,7 @@ fn merge_ide_token(
 /// Non-destructive merge rule for IDE sync (v2.1 parity):
 /// - Never removes existing accounts.
 /// - Never overwrites `AccountSource::Cli`, `AccountSource::Oauth`, or `AccountSource::Manual`.
+/// - Never overwrites a unified `agy` sign-in, whatever its source: IDE tokens are legacy.
 /// - Only adds new accounts (as `AccountSource::Ide`) or updates `AccountSource::Ide` tokens.
 pub fn merge_ide_account(
     vault: &mut VaultData,
@@ -353,7 +355,7 @@ pub fn merge_ide_account(
     now: DateTime<Utc>,
 ) -> MergeOutcome {
     if let Some(existing) = vault.find_mut(provider, &account_id) {
-        if existing.source != AccountSource::Ide {
+        if existing.source != AccountSource::Ide || is_unified_envelope(&existing.envelope) {
             return MergeOutcome::PreservedExisting;
         }
 

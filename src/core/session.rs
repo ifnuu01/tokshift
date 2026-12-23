@@ -16,7 +16,11 @@ use super::vault::{AccountRecord, AccountSource, VaultStore};
 use super::{AccountId, AppError, CredentialEnvelope, ProviderKind, TokenHealth};
 use crate::infra::crypto::KeyProvider;
 use crate::infra::fs as infra_fs;
+use crate::providers::agy::{has_custom_oauth_client_override, is_unified_envelope};
 use crate::providers::claude::{claude_oauth_account_meta, claude_placeholder_account_id};
+
+/// Reason attached to old-format `agy` accounts that current `agy` builds sign out.
+pub const LEGACY_AGY_REAUTH_REASON: &str = "old agy sign-in format that current agy rejects";
 
 /// Default threshold below which an access token is proactively refreshed.
 pub const DEFAULT_EXPIRING_SOON_SECS: i64 = 300;
@@ -192,8 +196,12 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
             .find(provider, target_id)?
             .ok_or_else(|| AppError::NotFound(format!("{provider}:{target_id}")))?;
 
-        let mut health =
-            classify_token_health(&target.envelope, now, opts.expiring_soon_threshold_secs);
+        let mut health = classify_account_health(
+            provider,
+            &target.envelope,
+            now,
+            opts.expiring_soon_threshold_secs,
+        );
         let mut refreshed = false;
         let mut forced = false;
 
@@ -413,6 +421,30 @@ pub fn classify_token_health(
     }
 }
 
+/// Classifies an account's health including provider rules beyond token expiry.
+///
+/// Legacy (non-unified) `agy` credentials are reported as `NeedsReauth` even while their
+/// tokens are valid: activating one clears the unified entry `agy` prefers, which logs the
+/// user out. A custom OAuth client opts out of this rule.
+pub fn classify_account_health(
+    provider: ProviderKind,
+    envelope: &CredentialEnvelope,
+    now: DateTime<Utc>,
+    expiring_soon_threshold_secs: i64,
+) -> TokenHealth {
+    let health = classify_token_health(envelope, now, expiring_soon_threshold_secs);
+    if provider == ProviderKind::Agy
+        && !health.needs_reauth()
+        && !is_unified_envelope(envelope)
+        && !has_custom_oauth_client_override()
+    {
+        return TokenHealth::NeedsReauth {
+            reason: LEGACY_AGY_REAUTH_REASON.to_owned(),
+        };
+    }
+    health
+}
+
 /// Returns `true` when `envelope` contains a non-empty, non-whitespace `refresh_token`.
 pub(crate) fn has_non_empty_refresh_token(envelope: &CredentialEnvelope) -> bool {
     envelope
@@ -548,6 +580,27 @@ pub(crate) fn merge_active_envelope(
     active: &CredentialEnvelope,
     now: DateTime<Utc>,
 ) -> bool {
+    // Unified and legacy agy tokens belong to different OAuth clients, so their fields are
+    // never mixed and expiry says nothing about which sign-in is the better one.
+    if existing.provider == ProviderKind::Agy {
+        match (
+            is_unified_envelope(&existing.envelope),
+            is_unified_envelope(active),
+        ) {
+            (true, false) => return false,
+            (false, true) => {
+                if !has_non_empty_refresh_token(active) {
+                    return false;
+                }
+                existing.envelope = active.clone();
+                existing.source = AccountSource::Cli;
+                existing.last_updated = now;
+                return true;
+            }
+            (true, true) | (false, false) => {}
+        }
+    }
+
     let mut changed = false;
 
     let active_is_strictly_older = match (active.expiry, existing.envelope.expiry) {
@@ -608,20 +661,14 @@ pub(crate) fn merge_active_envelope(
         }
     }
 
-    // 5. Reconcile Agy unified <-> legacy metadata on fresher/equal expiry.
-    if existing.provider == ProviderKind::Agy && active_is_fresher_or_equal {
-        if active.extra.get("unified").and_then(Value::as_bool) == Some(true)
-            && active.id_token.is_none()
-        {
-            if existing.envelope.id_token.take().is_some() {
-                changed = true;
-            }
-        } else if active.extra.get("unified").is_none()
-            && active.id_token.is_some()
-            && existing.envelope.extra.remove("unified").is_some()
-        {
-            changed = true;
-        }
+    // 5. Unified agy sign-ins carry no id_token; drop one left over from an older vault.
+    if existing.provider == ProviderKind::Agy
+        && active_is_fresher_or_equal
+        && is_unified_envelope(active)
+        && active.id_token.is_none()
+        && existing.envelope.id_token.take().is_some()
+    {
+        changed = true;
     }
 
     if changed {
@@ -816,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_active_envelope_removes_stale_unified_flag_on_agy_unified_to_legacy_relogin() {
+    fn merge_active_envelope_keeps_unified_agy_sign_in_over_fresher_legacy_session() {
         use serde_json::json;
 
         use crate::core::vault::AccountSource;
@@ -847,31 +894,18 @@ mod tests {
             extra: serde_json::Map::new(),
         };
 
-        assert!(merge_active_envelope(&mut record, &active, now));
-        assert!(record.envelope.extra.get("unified").is_none());
-        assert_eq!(
-            record
-                .envelope
-                .id_token
-                .as_ref()
-                .map(ExposeSecret::expose_secret),
-            Some("legacy-jwt")
-        );
+        assert!(!merge_active_envelope(&mut record, &active, now));
+        assert_eq!(record.envelope.extra.get("unified"), Some(&json!(true)));
+        assert!(record.envelope.id_token.is_none());
         assert_eq!(
             record
                 .envelope
                 .refresh_token
                 .as_ref()
                 .map(ExposeSecret::expose_secret),
-            Some("legacy-rt")
+            Some("unified-rt")
         );
-        assert_eq!(record.last_updated, now);
-
-        assert!(!merge_active_envelope(
-            &mut record,
-            &active,
-            now + Duration::minutes(5)
-        ));
+        assert_eq!(record.last_updated, now - Duration::hours(1));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::cache::QuotaCache;
 use super::quota::QuotaFetcher;
 use super::scoring::{AccountCandidate, ScoreSummary, find_best_account, score_report};
 use super::session::{
-    CredentialStore, DEFAULT_EXPIRING_SOON_SECS, capture_active_if_fresher, classify_token_health,
+    CredentialStore, DEFAULT_EXPIRING_SOON_SECS, capture_active_if_fresher, classify_account_health,
 };
 use super::vault::{AccountRecord, VaultStore};
 use super::{
@@ -350,6 +350,16 @@ impl InspectSwapCoordinator {
         })
     }
 
+    /// Whether a live inspect-swap currently has another account activated.
+    pub fn is_swap_active(&self, now: DateTime<Utc>) -> Result<bool, AppError> {
+        let lock_path = infra_fs::sidecar_lock_path(&self.path);
+        let _lock = infra_fs::FileLock::acquire(&lock_path)?;
+
+        Ok(self
+            .read_marker()
+            .is_some_and(|marker| !self.is_stale(&marker, now)))
+    }
+
     /// Records an explicit user account switch so an in-flight inspect never reverts it.
     pub fn note_user_switch(&self, new_account: &AccountId) -> Result<bool, AppError> {
         let lock_path = infra_fs::sidecar_lock_path(&self.path);
@@ -499,7 +509,12 @@ where
         if acc.id == original_active {
             continue;
         }
-        let health = classify_token_health(&acc.envelope, Utc::now(), DEFAULT_EXPIRING_SOON_SECS);
+        let health = classify_account_health(
+            deps.provider,
+            &acc.envelope,
+            Utc::now(),
+            DEFAULT_EXPIRING_SOON_SECS,
+        );
         if health.needs_reauth() {
             summary.skipped_unhealthy.push(acc.id.clone());
             continue;
@@ -557,6 +572,7 @@ enum AcquireAndSwapResult {
     Busy {
         holder_pid: u32,
     },
+    UserSwitched,
 }
 
 async fn acquire_and_swap_account<K, C, F>(
@@ -594,6 +610,16 @@ where
                     return Ok(AcquireAndSwapResult::Busy { holder_pid });
                 }
             };
+
+        // A login or switch may have finished between two inspected accounts. Swapping now
+        // would later restore the outdated original over it.
+        if recovered_original.is_none()
+            && let Ok(Some(active)) = store.read_active(provider)
+            && active.account_id.is_some_and(|id| id != orig)
+        {
+            coord.release(marker.owner_pid)?;
+            return Ok(AcquireAndSwapResult::UserSwitched);
+        }
 
         let fresh_env = vault
             .find(provider, &target_id)?
@@ -662,6 +688,10 @@ where
         }
         AcquireAndSwapResult::Busy { holder_pid } => {
             summary.busy_holder_pid = Some(holder_pid);
+            return Ok(false);
+        }
+        AcquireAndSwapResult::UserSwitched => {
+            summary.user_switched = true;
             return Ok(false);
         }
     };

@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 
+use super::commands::AddedAgyAccount;
 use super::{Cli, RuntimePaths, load_config_or_default};
 use crate::core::cache::QuotaCache;
 use crate::core::guard::{
@@ -24,7 +25,8 @@ use crate::core::live_switch::{
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
-    CredentialStore, SwitchOptions, SwitchSource, capture_active_if_fresher, classify_token_health,
+    CredentialStore, SwitchOptions, SwitchSource, capture_active_if_fresher,
+    classify_account_health,
 };
 use crate::core::vault::{AccountRecord, AccountSource, VaultStore};
 use crate::core::{AccountId, AppConfig, ProviderKind};
@@ -33,7 +35,9 @@ use crate::infra::fs as infra_fs;
 use crate::infra::ide_sqlite;
 use crate::infra::orca::{CliOrcaClient, OrcaClient};
 use crate::infra::process::find_running_processes_by_name;
-use crate::providers::agy::{AgyKeyringStore, AgyNativeLoginMode, BrowserOpenMode};
+use crate::providers::agy::{
+    AgyKeyringStore, AgyNativeLoginMode, BrowserOpenMode, has_custom_oauth_client_override,
+};
 use crate::providers::claude::ClaudeCredentialStore;
 use crate::providers::codex::CodexCredentialStore;
 use crate::tui::{
@@ -325,7 +329,7 @@ fn load_account_views(
         .into_iter()
         .map(|rec| {
             let is_active = active_id.as_ref() == Some(&rec.id);
-            let token_health = classify_token_health(&rec.envelope, now, threshold);
+            let token_health = classify_account_health(provider, &rec.envelope, now, threshold);
             let fresh = cache_snapshot.get_fresh(provider, &rec.id, now);
             let (quota, is_stale) = match fresh {
                 Some(report) => (Some(report), false),
@@ -1065,6 +1069,12 @@ async fn handle_refresh_all(
             Ok(summary) => {
                 refreshed_count += summary.reports.len();
                 error_count += summary.errors.len();
+                let needs_sign_in = summary.skipped_unhealthy.len();
+                let sign_in_notice = (needs_sign_in > 0).then(|| {
+                    format!(
+                        "Refreshed {refreshed_count} account(s), {error_count} failed; {needs_sign_in} need to sign in again (press [a])."
+                    )
+                });
                 summary.blocked_pids.map(|pids| {
                     let pid_list = pids
                         .iter()
@@ -1076,6 +1086,7 @@ async fn handle_refresh_all(
                         "Inactive inspection skipped while agy running ({pid_list}); press R again to confirm."
                     )
                 })
+                .or(sign_in_notice)
             }
             Err(err) => {
                 return BgEvent::ActionError {
@@ -1308,7 +1319,7 @@ pub(crate) fn pick_best_account_id(
     let entries: Vec<_> = records
         .iter()
         .filter_map(|rec| {
-            let health = classify_token_health(&rec.envelope, now, threshold);
+            let health = classify_account_health(provider, &rec.envelope, now, threshold);
             let quota = cache.get_stale(provider, &rec.id)?;
             Some((rec.id.clone(), health, quota))
         })
@@ -1502,7 +1513,7 @@ async fn run_add_agy_with_shutdown<Fut, Reload>(
     reload: Reload,
 ) -> BgEvent
 where
-    Fut: std::future::Future<Output = Result<AccountId>>,
+    Fut: std::future::Future<Output = Result<AddedAgyAccount>>,
     Reload: FnOnce() -> Result<UiSnapshot> + Send + 'static,
 {
     let login_result = tokio::select! {
@@ -1517,16 +1528,19 @@ where
     };
 
     match login_result {
-        Ok(id) => {
-            let message = format!("Added account {id} ({label}).");
+        Ok(added) => {
+            let mut message = format!("Added account {} ({label}).", added.id);
+            let severity = if added.warnings.is_empty() {
+                BannerSeverity::Success
+            } else {
+                let _ = write!(message, " (warning: {})", added.warnings.join("; "));
+                BannerSeverity::Warning
+            };
             reload_with_banner(
                 reload,
-                BannerSeverity::Success,
+                severity,
                 message.clone(),
-                BgEvent::StatusMessage {
-                    severity: BannerSeverity::Success,
-                    message,
-                },
+                BgEvent::StatusMessage { severity, message },
             )
             .await
         }
@@ -1558,7 +1572,7 @@ async fn handle_add_agy_account(
         };
     }
 
-    if !super::commands::has_custom_oauth_client_override() {
+    if !has_custom_oauth_client_override() {
         match spawn_blocking(|| resolve_provider_binary(ProviderKind::Agy)).await {
             Ok(Ok(binary)) => {
                 let reload_paths = paths.clone();
@@ -1569,6 +1583,7 @@ async fn handle_add_agy_account(
                         &paths,
                         &binary,
                         AgyNativeLoginMode::BackgroundSilent,
+                        false,
                     )),
                     "agy login",
                     move || load_snapshot(ProviderKind::Agy, &reload_paths, &reload_cfg),
@@ -1576,9 +1591,13 @@ async fn handle_add_agy_account(
                 .await;
             }
             Ok(Err(crate::core::AppError::NotFound(_))) => {
-                tracing::debug!(
-                    "agy binary not found; falling back to built-in OAuth browser login"
-                );
+                return BgEvent::ActionError {
+                    account_id: None,
+                    error: format!(
+                        "Add account failed: {}",
+                        super::commands::agy_cli_required_error()
+                    ),
+                };
             }
             Ok(Err(err)) => {
                 return BgEvent::ActionError {
@@ -1870,7 +1889,7 @@ mod tests {
                 refresh_token: Some(SecretString::from("rt")),
                 id_token: None,
                 expiry: Some(now + ChronoDuration::hours(1)),
-                extra: serde_json::Map::new(),
+                extra: serde_json::Map::from_iter([("unified".to_owned(), true.into())]),
             },
             last_updated: now,
         }
@@ -2145,6 +2164,36 @@ mod tests {
         assert_eq!(msg, "Switched to alice@example.com");
     }
 
+    fn added_account(warnings: &[&str]) -> AddedAgyAccount {
+        AddedAgyAccount {
+            id: AccountId::parse("alice@example.com").expect("valid id"),
+            warnings: warnings.iter().map(|&w| w.to_owned()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_add_agy_with_shutdown_shows_follow_up_warnings() {
+        let (_tx, rx) = watch::channel(false);
+        let event = run_add_agy_with_shutdown(
+            rx,
+            std::future::ready(Ok(added_account(&["server reload failed"]))),
+            "agy login",
+            || Ok((Vec::new(), Vec::new())),
+        )
+        .await;
+        match event {
+            BgEvent::StateReloaded {
+                message: Some((severity, message)),
+                ..
+            } => {
+                assert_eq!(severity, BannerSeverity::Warning);
+                assert!(message.contains("Added account alice@example.com"));
+                assert!(message.contains("server reload failed"));
+            }
+            other => panic!("expected StateReloaded, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn run_add_agy_with_shutdown_reloads_on_success_cancels_on_shutdown_and_surfaces_error() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2158,10 +2207,12 @@ mod tests {
 
         // 1. Success reloads snapshot and emits BannerSeverity::Success.
         let (_tx, rx) = watch::channel(false);
-        let id = AccountId::parse("alice@example.com").expect("valid id");
-        let ok_event = run_add_agy_with_shutdown(rx, async move { Ok(id) }, "agy login", || {
-            Ok((Vec::new(), vec![101]))
-        })
+        let ok_event = run_add_agy_with_shutdown(
+            rx,
+            std::future::ready(Ok(added_account(&[]))),
+            "agy login",
+            || Ok((Vec::new(), vec![101])),
+        )
         .await;
         match ok_event {
             BgEvent::StateReloaded {
@@ -2188,7 +2239,7 @@ mod tests {
             async move {
                 let _guard = drop_guard;
                 let _ = started_tx.send(());
-                std::future::pending::<Result<AccountId>>().await
+                std::future::pending::<Result<AddedAgyAccount>>().await
             },
             "agy login",
             move || {

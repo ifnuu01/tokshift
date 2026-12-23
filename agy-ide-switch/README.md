@@ -19,7 +19,7 @@ An extension for switching Antigravity (`agy`) accounts from the IDE status bar 
 - **QuickPick Quota Integration**:
   - Displays live quota percentages beside each account (`Ctrl+Shift+P` -> `Antigravity: Switch Account`).
   - Disambiguates granular bucket labels across model groups in item detail.
-  - Includes quick actions to refresh quotas, add an account via browser OAuth, or sync accounts from IDE storage.
+  - Includes quick actions to refresh quotas, add an account via `agy login`, or sync accounts from IDE storage.
 - **Zero Telemetry & Redacted v3 Payloads**:
   - No tracking or external network calls from the extension.
   - Under `tokshift` v3, `switch --json` intentionally redacts raw OAuth tokens (`access_token` / `refresh_token`) from CLI stdout. The extension never injects empty or redacted tokens into `setOAuthTokenInfo`; it relies on the OS credential store and triggers `antigravity.handleAuthRefresh`.

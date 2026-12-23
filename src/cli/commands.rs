@@ -26,14 +26,16 @@ use crate::core::guard::{
     evaluate_guard, inspect_inactive_accounts, run_watch_loop,
 };
 use crate::core::live_switch::{
-    AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, coordinate_live_switch,
-    launch_provider_command, resolve_provider_binary,
+    AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, ServerReloadOutcome,
+    ServerReloader, coordinate_live_switch, launch_provider_command, resolve_provider_binary,
+    run_server_reload,
 };
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
     CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
-    capture_active_if_fresher, classify_token_health, has_non_empty_refresh_token,
+    capture_active_if_fresher, classify_account_health, classify_token_health,
+    has_non_empty_refresh_token,
 };
 use crate::core::update::{
     UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
@@ -52,7 +54,8 @@ use crate::infra::notify::{DesktopNotifier, NoopNotifier};
 use crate::infra::orca::CliOrcaClient;
 use crate::providers::agy::{
     AgyKeyringStore, AgyNativeLoginMode, AgyOAuthClient, BrowserOpenMode, OAuthCredentials,
-    OAuthEndpoints, ensure_default_auth_method, is_unified_credential, run_native_agy_login,
+    OAuthEndpoints, ensure_default_auth_method, has_custom_oauth_client_override,
+    is_unified_envelope, run_native_agy_login,
 };
 use crate::providers::claude::{
     CLAUDE_API_BASE_URL, ClaudeCredentialStore, ClaudeOAuthQuotaFetcher, NoopClaudeRefresher,
@@ -65,9 +68,6 @@ use crate::providers::codex::{
 use crate::providers::oauth_refresh::OAuthTokenRefresher;
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
-const ENV_OAUTH_CLIENT_ID: &str = "TOKSHIFT_OAUTH_CLIENT_ID";
-const ENV_OAUTH_CLIENT_SECRET: &str = "TOKSHIFT_OAUTH_CLIENT_SECRET";
-const LEGACY_NON_UNIFIED_AGY_WARNING: &str = "legacy non-unified agy credential; if agy CLI asks to sign in again, re-add this account via 'tokshift add' (or press [a] in TUI)";
 
 /// No-op token refresher for Codex so `SessionManager` still performs
 /// Capture-Before-Switch without inventing an unconfigured OAuth endpoint.
@@ -1092,28 +1092,20 @@ pub(super) fn build_oauth_client() -> Result<AgyOAuthClient> {
     ))
 }
 
-fn maybe_warn_legacy_non_unified_agy<K: KeyProvider>(
-    vault: &VaultStore<K>,
-    outcome: &mut crate::core::session::SwitchOutcome,
-) {
-    if outcome.provider != ProviderKind::Agy {
-        return;
-    }
-    match vault.find(ProviderKind::Agy, &outcome.account_id) {
-        Ok(Some(rec)) if !is_unified_credential(&rec.envelope) => {
-            outcome
-                .warnings
-                .push(LEGACY_NON_UNIFIED_AGY_WARNING.to_owned());
+/// Acquires the provider switch lock, explaining a timeout instead of naming a lock file.
+fn acquire_switch_lock(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+) -> Result<infra_fs::FileLock, AppError> {
+    infra_fs::FileLock::acquire(&paths.provider_switch_lock_path(provider)).map_err(|err| match err
+    {
+        AppError::WriteFile { ref source, .. } if source.kind() == io::ErrorKind::TimedOut => {
+            AppError::Transient(format!(
+                "another tokshift operation for {provider} is still running (for example adding an account); finish it and try again"
+            ))
         }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(
-                account = %outcome.account_id,
-                error = %err,
-                "failed to inspect vaulted agy credential for unified check"
-            );
-        }
-    }
+        other => other,
+    })
 }
 
 pub(super) fn switch_provider_account(
@@ -1123,7 +1115,7 @@ pub(super) fn switch_provider_account(
     force: bool,
     source: SwitchSource,
 ) -> Result<crate::core::session::SwitchOutcome> {
-    let _switch_lock = infra_fs::FileLock::acquire(&paths.provider_switch_lock_path(provider))?;
+    let _switch_lock = acquire_switch_lock(provider, paths)?;
     let vault = open_vault(paths)?;
     let opts = SwitchOptions {
         force,
@@ -1132,7 +1124,7 @@ pub(super) fn switch_provider_account(
     };
     let now = Utc::now();
 
-    let mut outcome = match provider {
+    let outcome = match provider {
         ProviderKind::Agy => {
             let store = AgyKeyringStore::default();
             let refresher = build_oauth_client()?;
@@ -1155,7 +1147,6 @@ pub(super) fn switch_provider_account(
     .map_err(map_switch_error)?;
 
     if provider == ProviderKind::Agy {
-        maybe_warn_legacy_non_unified_agy(&vault, &mut outcome);
         let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
         if let Err(err) = coord.note_user_switch(&outcome.account_id) {
             tracing::warn!(error = %err, "failed to record user switch on inspect_swap marker");
@@ -1224,7 +1215,8 @@ fn cmd_status(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result
         .enumerate()
         .map(|(idx, acc)| {
             let is_active = active_id.as_ref() == Some(&acc.id);
-            let token_health = classify_token_health(
+            let token_health = classify_account_health(
+                provider,
                 &acc.envelope,
                 now,
                 SwitchOptions::default().expiring_soon_threshold_secs,
@@ -1287,7 +1279,8 @@ fn cmd_best(
         .iter()
         .filter_map(|acc| {
             let report = cache.get_stale(provider, &acc.id)?;
-            let health = classify_token_health(
+            let health = classify_account_health(
+                provider,
                 &acc.envelope,
                 now,
                 SwitchOptions::default().expiring_soon_threshold_secs,
@@ -1356,7 +1349,8 @@ fn select_next_account(
         if current_pos == Some(idx) {
             return Ok(NextSelection::AlreadyOnlyAccount(candidate.id.clone()));
         }
-        let health = classify_token_health(&candidate.envelope, now, threshold);
+        let health =
+            classify_account_health(candidate.provider, &candidate.envelope, now, threshold);
         if !health.needs_reauth() {
             return Ok(NextSelection::SwitchTo(candidate.id.clone()));
         }
@@ -1747,14 +1741,7 @@ async fn cmd_add_agy_token(
         oauth.fetch_userinfo(access).await?.email
     };
     let id = AccountId::parse(&email)?;
-    vault.upsert(AccountRecord {
-        id: id.clone(),
-        provider: ProviderKind::Agy,
-        display_name: None,
-        source: AccountSource::Manual,
-        envelope,
-        last_updated: now,
-    })?;
+    upsert_agy_preserving_display_name(vault, &id, AccountSource::Manual, envelope, now)?;
     render_added_account(cli, ProviderKind::Agy, &id, "manual", "manual token")
 }
 
@@ -1868,31 +1855,6 @@ fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
     Ok(SecretString::from(trimmed.to_owned()))
 }
 
-fn has_custom_oauth_client_override_values(
-    tokshift_client_id: Option<&str>,
-    tokshift_client_secret: Option<&str>,
-    agy_client_id: Option<&str>,
-    agy_client_secret: Option<&str>,
-) -> bool {
-    let non_empty = |val: Option<&str>| val.is_some_and(|v| !v.trim().is_empty());
-    let has_id = non_empty(agy_client_id) || non_empty(tokshift_client_id);
-    let has_secret = non_empty(agy_client_secret) || non_empty(tokshift_client_secret);
-    has_id && has_secret
-}
-
-pub(super) fn has_custom_oauth_client_override() -> bool {
-    let tokshift_id = std::env::var(ENV_OAUTH_CLIENT_ID).ok();
-    let tokshift_secret = std::env::var(ENV_OAUTH_CLIENT_SECRET).ok();
-    let agy_id = std::env::var("AGY_CLIENT_ID").ok();
-    let agy_secret = std::env::var("AGY_CLIENT_SECRET").ok();
-    has_custom_oauth_client_override_values(
-        tokshift_id.as_deref(),
-        tokshift_secret.as_deref(),
-        agy_id.as_deref(),
-        agy_secret.as_deref(),
-    )
-}
-
 /// Restores the previously active `agy` credential if native login fails,
 /// returns no account ID, or is cancelled (future dropped mid-`.await`).
 struct RestorePreviousActiveGuard<'a, C: CredentialStore> {
@@ -1932,6 +1894,8 @@ impl<C: CredentialStore> Drop for RestorePreviousActiveGuard<'_, C> {
     }
 }
 
+/// Upserts an `agy` account, keeping its display name and refusing to replace a unified
+/// sign-in with a legacy one that current `agy` builds reject.
 pub(super) fn upsert_agy_preserving_display_name<K: KeyProvider>(
     vault: &VaultStore<K>,
     id: &AccountId,
@@ -1941,8 +1905,15 @@ pub(super) fn upsert_agy_preserving_display_name<K: KeyProvider>(
 ) -> Result<(), AppError> {
     let derived_name = crate::core::session::derive_display_name(ProviderKind::Agy, &envelope);
     vault.mutate_if_changed(|data| {
-        let preserved_display_name = data
-            .find(ProviderKind::Agy, id)
+        let existing = data.find(ProviderKind::Agy, id);
+        if existing.is_some_and(|rec| is_unified_envelope(&rec.envelope))
+            && !is_unified_envelope(&envelope)
+        {
+            return Err(AppError::InvalidInput(format!(
+                "{id} already has a newer agy sign-in; remove the account first to replace it with an old-format token"
+            )));
+        }
+        let preserved_display_name = existing
             .and_then(|existing| existing.display_name.clone())
             .or(derived_name);
         data.upsert(AccountRecord {
@@ -2011,19 +1982,104 @@ where
     Ok(id)
 }
 
+/// Account saved by a native `agy login`, plus follow-ups the user should know about.
+#[derive(Debug)]
+pub(super) struct AddedAgyAccount {
+    pub(super) id: AccountId,
+    pub(super) warnings: Vec<String>,
+}
+
+/// Error for `add` on machines without the `agy` CLI, the only issuer of usable sign-ins.
+pub(super) fn agy_cli_required_error() -> AppError {
+    AppError::NotFound(
+        "agy CLI; install it and try again, because agy accounts are added through `agy login`"
+            .to_owned(),
+    )
+}
+
+/// Takes the `agy` switch lock for a login, refusing while a quota check has another
+/// account temporarily active (its restore would undo the new sign-in).
+fn lock_agy_for_login(paths: &RuntimePaths) -> Result<infra_fs::FileLock, AppError> {
+    let lock = acquire_switch_lock(ProviderKind::Agy, paths)?;
+    let coordinator = InspectSwapCoordinator::new(paths.inspect_swap_path());
+    if coordinator.is_swap_active(Utc::now())? {
+        return Err(AppError::Transient(
+            "a quota check of other agy accounts is still running; try again when it finishes"
+                .to_owned(),
+        ));
+    }
+    Ok(lock)
+}
+
+/// Reloads the shared `agy server` for the new sign-in and collects user-facing warnings.
+fn finish_agy_add<K: KeyProvider, S: ServerReloader>(
+    vault: &VaultStore<K>,
+    id: AccountId,
+    server_reloader: &S,
+    force_server_restart: bool,
+) -> Result<AddedAgyAccount, AppError> {
+    let mut warnings = Vec::new();
+    if vault
+        .find(ProviderKind::Agy, &id)?
+        .is_some_and(|rec| !is_unified_envelope(&rec.envelope))
+    {
+        warnings.push(
+            "agy saved an old-format sign-in; run `agy update`, then add this account again"
+                .to_owned(),
+        );
+    }
+    let reload_opts = LiveSwitchOptions {
+        force_server_restart,
+        ..LiveSwitchOptions::default()
+    };
+    if let ServerReloadOutcome::Failed(err) =
+        run_server_reload(ProviderKind::Agy, &reload_opts, server_reloader)
+    {
+        warnings.push(format!(
+            "agy server reload failed, run `agy server restart`: {err}"
+        ));
+    }
+    Ok(AddedAgyAccount { id, warnings })
+}
+
 /// Runs native `agy login` with Capture-Before-Add and cancellation-safe rollback.
+///
+/// Holds the `agy` switch lock for the whole login so `watch`, `switch`, and quota checks
+/// never swap the active credential underneath it.
 pub(super) async fn add_agy_account_with_native_login(
     paths: &RuntimePaths,
     binary: &Path,
     mode: AgyNativeLoginMode,
-) -> Result<AccountId> {
-    let vault = open_vault(paths)?;
+    force_server_restart: bool,
+) -> Result<AddedAgyAccount> {
+    let init_paths = paths.clone();
+    let (vault, switch_lock) = spawn_blocking(move || -> Result<_> {
+        let vault = open_vault(&init_paths)?;
+        recover_stale_inspect_swap_if_needed(ProviderKind::Agy, &init_paths, Some(&vault));
+        let lock = lock_agy_for_login(&init_paths)?;
+        Ok((vault, lock))
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("add account setup task failed: {err}")))??;
+
     let store = AgyKeyringStore::default();
     let id = capture_and_upsert_agy_native_login(&vault, &store, Utc::now(), || {
         run_native_agy_login(binary, mode)
     })
     .await?;
-    Ok(id)
+    drop(switch_lock);
+
+    let added = spawn_blocking(move || {
+        finish_agy_add(
+            &vault,
+            id,
+            &AgyServerReloader::default(),
+            force_server_restart,
+        )
+    })
+    .await
+    .map_err(|err| AppError::Transient(format!("add account reload task failed: {err}")))??;
+    Ok(added)
 }
 
 async fn cmd_add(
@@ -2034,6 +2090,16 @@ async fn cmd_add(
     token_stdin: bool,
     browser: BrowserChoice,
 ) -> Result<()> {
+    if provider == ProviderKind::Agy
+        && (token_stdin || token_arg.is_some())
+        && !has_custom_oauth_client_override()
+    {
+        return Err(AppError::Unsupported(
+            "agy accounts are added through `agy login`, not by token; run `tokshift add` without a token".to_owned(),
+        )
+        .into());
+    }
+
     let manual_token: Option<SecretString> = if token_stdin {
         Some(read_token_from_stdin()?)
     } else if let Some(raw_arg) = token_arg {
@@ -2088,22 +2154,22 @@ async fn cmd_add(
     }
 
     if !has_custom_oauth_client_override() {
-        match resolve_provider_binary(ProviderKind::Agy) {
-            Ok(binary) => {
-                let native_mode = match browser {
-                    BrowserChoice::Default => AgyNativeLoginMode::Interactive,
-                    BrowserChoice::None => AgyNativeLoginMode::NoBrowser,
-                };
-                let id = add_agy_account_with_native_login(paths, &binary, native_mode).await?;
-                return render_added_account(cli, provider, &id, "cli", "agy login");
+        let binary = resolve_provider_binary(ProviderKind::Agy).map_err(|err| match err {
+            AppError::NotFound(_) => agy_cli_required_error(),
+            other => other,
+        })?;
+        let native_mode = match browser {
+            BrowserChoice::Default => AgyNativeLoginMode::Interactive,
+            BrowserChoice::None => AgyNativeLoginMode::NoBrowser,
+        };
+        let added =
+            add_agy_account_with_native_login(paths, &binary, native_mode, cli.force).await?;
+        if !cli.silent {
+            for warning in &added.warnings {
+                eprintln!("warning: {warning}");
             }
-            Err(AppError::NotFound(_)) => {
-                tracing::debug!(
-                    "agy binary not found; falling back to built-in OAuth browser login"
-                );
-            }
-            Err(err) => return Err(err.into()),
         }
+        return render_added_account(cli, provider, &added.id, "cli", "agy login");
     }
 
     let open_mode = match browser {
@@ -2365,7 +2431,8 @@ async fn load_guard_prepared(
                 } else {
                     cache_clone.get_stale(provider, &acc.id)?
                 };
-                let health = classify_token_health(
+                let health = classify_account_health(
+                    provider,
                     &acc.envelope,
                     now,
                     SwitchOptions::default().expiring_soon_threshold_secs,
@@ -2723,6 +2790,10 @@ mod tests {
         refresh: Option<&str>,
         expiry: Option<chrono::DateTime<Utc>>,
     ) -> AccountRecord {
+        let mut extra = serde_json::Map::new();
+        if provider == ProviderKind::Agy {
+            extra.insert("unified".to_owned(), serde_json::json!(true));
+        }
         AccountRecord {
             id: AccountId::parse(id).expect("valid id"),
             provider,
@@ -2733,7 +2804,7 @@ mod tests {
                 refresh_token: refresh.map(|s| SecretString::from(s.to_owned())),
                 id_token: None,
                 expiry,
-                extra: serde_json::Map::new(),
+                extra,
             },
             last_updated: Utc::now(),
         }
@@ -3746,7 +3817,7 @@ mod tests {
                     refresh_token: Some(SecretString::from("crashed-rotated-rt")),
                     id_token: None,
                     expiry: Some(now + Duration::hours(3)),
-                    extra: serde_json::Map::new(),
+                    extra: serde_json::Map::from_iter([("unified".to_owned(), true.into())]),
                 },
             })),
         };
@@ -4179,7 +4250,7 @@ mod tests {
             .expect("bob present");
         assert_eq!(saved_bob.source, AccountSource::Cli);
         assert_eq!(saved_bob.display_name.as_deref(), Some("Bob Work"));
-        assert!(is_unified_credential(&saved_bob.envelope));
+        assert!(is_unified_envelope(&saved_bob.envelope));
         assert_eq!(
             saved_bob
                 .envelope
@@ -4337,90 +4408,9 @@ mod tests {
     }
 
     #[test]
-    fn switch_warns_for_legacy_non_unified_agy_and_clean_for_unified() {
-        let dir = TempDir::new().expect("tempdir");
-        let vault = VaultStore::new(
-            dir.path().join("vault.v3.enc"),
-            InMemoryKeyProvider::new(MasterKey::generate()),
-        );
-        let now = Utc::now();
-        let legacy_id = AccountId::parse("legacy@example.com").expect("legacy id");
-        let unified_id = AccountId::parse("unified@example.com").expect("unified id");
-
-        vault
-            .upsert(AccountRecord {
-                id: legacy_id.clone(),
-                provider: ProviderKind::Agy,
-                display_name: None,
-                source: AccountSource::Oauth,
-                envelope: CredentialEnvelope {
-                    access_token: Some(SecretString::from("legacy-at")),
-                    refresh_token: Some(SecretString::from("legacy-rt")),
-                    id_token: Some(SecretString::from("h.p.s")),
-                    expiry: Some(now + Duration::hours(1)),
-                    extra: serde_json::Map::new(),
-                },
-                last_updated: now,
-            })
-            .expect("seed legacy");
-        vault
-            .upsert(AccountRecord {
-                id: unified_id.clone(),
-                provider: ProviderKind::Agy,
-                display_name: None,
-                source: AccountSource::Cli,
-                envelope: make_unified_agy_envelope(
-                    "unified@example.com",
-                    "unified-at",
-                    "unified-rt",
-                    now + Duration::hours(1),
-                ),
-                last_updated: now,
-            })
-            .expect("seed unified");
-
-        let store = CaptureMockStore {
-            active: std::sync::Mutex::new(None),
-        };
-        let refresher = NoopCodexRefresher;
-        let session =
-            SessionManager::new(&vault, &store, &refresher, dir.path().join("event.json"));
-
-        let mut legacy_outcome = session
-            .switch_to(ProviderKind::Agy, &legacy_id, now, SwitchOptions::default())
-            .expect("switch to legacy");
-        maybe_warn_legacy_non_unified_agy(&vault, &mut legacy_outcome);
-        assert!(
-            legacy_outcome
-                .warnings
-                .iter()
-                .any(|w| w == LEGACY_NON_UNIFIED_AGY_WARNING),
-            "expected legacy warning, got {:?}",
-            legacy_outcome.warnings
-        );
-
-        let mut unified_outcome = session
-            .switch_to(
-                ProviderKind::Agy,
-                &unified_id,
-                now,
-                SwitchOptions::default(),
-            )
-            .expect("switch to unified");
-        maybe_warn_legacy_non_unified_agy(&vault, &mut unified_outcome);
-        assert!(
-            !unified_outcome
-                .warnings
-                .iter()
-                .any(|w| w == LEGACY_NON_UNIFIED_AGY_WARNING),
-            "unified switch must not warn, got {:?}",
-            unified_outcome.warnings
-        );
-        assert_eq!(unified_outcome.warnings, Vec::<String>::new());
-    }
-
-    #[test]
     fn custom_oauth_client_override_detection() {
+        use crate::providers::agy::has_custom_oauth_client_override_values;
+
         // All None -> false
         assert!(!has_custom_oauth_client_override_values(
             None, None, None, None
@@ -4543,7 +4533,194 @@ mod tests {
             &paths,
             binary,
             AgyNativeLoginMode::BackgroundSilent,
+            false,
         ));
+    }
+
+    fn agy_test_paths(dir: &Path) -> RuntimePaths {
+        RuntimePaths {
+            vault: dir.join("vault.v3.enc"),
+            legacy_aisw_v3_vault: None,
+            legacy_v3_vault: None,
+            legacy_vault: None,
+            config: dir.join("config.toml"),
+            cache: dir.join("quota_cache.json"),
+            legacy_caches: Vec::new(),
+            event: dir.join("active_switch.json"),
+            update_cache: dir.join("update_check.json"),
+        }
+    }
+
+    #[test]
+    fn select_next_account_skips_legacy_agy_accounts() {
+        let now = Utc::now();
+        let future = Some(now + Duration::hours(1));
+        let mut accounts = vec![
+            make_record(
+                ProviderKind::Agy,
+                "a@example.com",
+                Some("a"),
+                Some("r"),
+                future,
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "old@example.com",
+                Some("o"),
+                Some("r"),
+                future,
+            ),
+            make_record(
+                ProviderKind::Agy,
+                "c@example.com",
+                Some("c"),
+                Some("r"),
+                future,
+            ),
+        ];
+        accounts[1].envelope.extra.remove("unified");
+
+        assert_eq!(
+            select_next_account(&accounts, Some(&accounts[0].id), now).expect("next"),
+            NextSelection::SwitchTo(accounts[2].id.clone())
+        );
+    }
+
+    #[test]
+    fn agy_login_waits_for_quota_checks_and_blocks_other_switches() {
+        let dir = TempDir::new().expect("tempdir");
+        let paths = agy_test_paths(dir.path());
+        let coordinator = InspectSwapCoordinator::new(paths.inspect_swap_path());
+        let original = AccountId::parse("a@example.com").expect("id");
+        let inspected = AccountId::parse("b@example.com").expect("id");
+        coordinator
+            .try_acquire(&original, &inspected, AllowSwap::Force, Utc::now())
+            .expect("marker");
+
+        assert!(matches!(
+            lock_agy_for_login(&paths),
+            Err(AppError::Transient(_))
+        ));
+
+        coordinator.release(std::process::id()).expect("release");
+        let lock = lock_agy_for_login(&paths).expect("lock once idle");
+        let lock_path = paths.provider_switch_lock_path(ProviderKind::Agy);
+        assert!(
+            infra_fs::FileLock::try_acquire(&lock_path)
+                .expect("probe")
+                .is_none(),
+            "switch and watch must be kept out while a login is running"
+        );
+        drop(lock);
+        assert!(
+            infra_fs::FileLock::try_acquire(&lock_path)
+                .expect("probe")
+                .is_some()
+        );
+    }
+
+    use crate::core::live_switch::{ServerRestartMode, ServerStatus};
+
+    struct FakeServer {
+        restart_ok: bool,
+        restarts: std::sync::Mutex<usize>,
+    }
+
+    impl ServerReloader for FakeServer {
+        fn status(&self) -> Result<ServerStatus, AppError> {
+            Ok(ServerStatus::Active { active_turns: None })
+        }
+
+        fn restart(&self, _mode: ServerRestartMode) -> Result<(), AppError> {
+            *self.restarts.lock().expect("lock") += 1;
+            if self.restart_ok {
+                Ok(())
+            } else {
+                Err(AppError::Transient("server busy".to_owned()))
+            }
+        }
+    }
+
+    #[test]
+    fn finishing_an_agy_add_reloads_the_server_and_reports_problems() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let future = Some(Utc::now() + Duration::hours(1));
+        let good = make_record(
+            ProviderKind::Agy,
+            "a@example.com",
+            Some("a"),
+            Some("r"),
+            future,
+        );
+        let mut old = make_record(
+            ProviderKind::Agy,
+            "o@example.com",
+            Some("o"),
+            Some("r"),
+            future,
+        );
+        old.envelope.extra.remove("unified");
+        vault.upsert(good.clone()).expect("seed");
+        vault.upsert(old.clone()).expect("seed");
+
+        let healthy = FakeServer {
+            restart_ok: true,
+            restarts: std::sync::Mutex::new(0),
+        };
+        let added = finish_agy_add(&vault, good.id, &healthy, false).expect("finish");
+        assert!(added.warnings.is_empty(), "{:?}", added.warnings);
+        assert_eq!(*healthy.restarts.lock().expect("lock"), 1);
+
+        let failing = FakeServer {
+            restart_ok: false,
+            restarts: std::sync::Mutex::new(0),
+        };
+        let added = finish_agy_add(&vault, old.id, &failing, false).expect("finish");
+        assert_eq!(added.warnings.len(), 2, "{:?}", added.warnings);
+        assert!(added.warnings[0].contains("old-format"));
+        assert!(added.warnings[1].contains("server busy"));
+    }
+
+    #[test]
+    fn legacy_token_never_replaces_a_unified_agy_account() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        let future = Some(now + Duration::hours(1));
+        let good = make_record(
+            ProviderKind::Agy,
+            "a@example.com",
+            Some("a"),
+            Some("good"),
+            future,
+        );
+        vault.upsert(good.clone()).expect("seed");
+        let mut incoming = good.envelope.clone();
+        incoming.extra.remove("unified");
+        incoming.refresh_token = Some(SecretString::from("old"));
+
+        let err = upsert_agy_preserving_display_name(
+            &vault,
+            &good.id,
+            AccountSource::Manual,
+            incoming,
+            now,
+        )
+        .expect_err("must refuse");
+
+        assert!(matches!(err, AppError::InvalidInput(_)));
+        let kept = vault
+            .find(ProviderKind::Agy, &good.id)
+            .expect("find")
+            .expect("kept");
+        assert_secret_eq(kept.envelope.refresh_token.as_ref(), "good");
     }
 
     async fn spawn_auth_aware_usage_mock(

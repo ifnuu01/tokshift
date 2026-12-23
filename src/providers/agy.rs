@@ -534,18 +534,12 @@ fn parse_flat_legacy_agy_object(
 
 /// Returns `true` when `envelope` belongs to `agy`'s unified OAuth client
 /// (`gemini:antigravity-unified`) rather than the legacy `gemini:antigravity` client.
+///
+/// Trusts only the explicit `unified` marker. Guessing from other fields can file a
+/// legacy refresh token under the unified client, which Google then rejects with
+/// `unauthorized_client`.
 pub fn is_unified_envelope(envelope: &CredentialEnvelope) -> bool {
-    if envelope.extra.get(KEY_UNIFIED).and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    // Backward-compatibility for unified accounts already vaulted by v3.2.2,
-    // which stripped `unified` from `extra` on read.
-    envelope.id_token.is_none()
-        && envelope
-            .extra
-            .get(KEY_ID_TOKEN_EMAIL)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+    envelope.extra.get(KEY_UNIFIED).and_then(Value::as_bool) == Some(true)
 }
 
 /// Returns `true` when `envelope` belongs to `agy`'s unified OAuth client.
@@ -845,6 +839,31 @@ impl OAuthCredentials {
     pub fn from_env_or_default() -> Self {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
+}
+
+/// Pure check behind [`has_custom_oauth_client_override`]: requires both an ID and a secret.
+pub(crate) fn has_custom_oauth_client_override_values(
+    tokshift_client_id: Option<&str>,
+    tokshift_client_secret: Option<&str>,
+    agy_client_id: Option<&str>,
+    agy_client_secret: Option<&str>,
+) -> bool {
+    let non_empty = |val: Option<&str>| val.is_some_and(|v| !v.trim().is_empty());
+    let has_id = non_empty(agy_client_id) || non_empty(tokshift_client_id);
+    let has_secret = non_empty(agy_client_secret) || non_empty(tokshift_client_secret);
+    has_id && has_secret
+}
+
+/// Whether the user supplied their own OAuth client, the only setup in which legacy
+/// (non-unified) `agy` credentials are still added and activated without `--force`.
+pub(crate) fn has_custom_oauth_client_override() -> bool {
+    let read = |key: &str| std::env::var(key).ok();
+    has_custom_oauth_client_override_values(
+        read("TOKSHIFT_OAUTH_CLIENT_ID").as_deref(),
+        read("TOKSHIFT_OAUTH_CLIENT_SECRET").as_deref(),
+        read("AGY_CLIENT_ID").as_deref(),
+        read("AGY_CLIENT_SECRET").as_deref(),
+    )
 }
 
 /// PKCE verifier/challenge pair (RFC 7636 S256).
@@ -1829,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn is_unified_envelope_classifies_explicit_compat_and_legacy() {
+    fn is_unified_envelope_classifies_explicit_and_legacy() {
         // Explicit `"unified": true` (both with and without id_token).
         let mut explicit_no_id = CredentialEnvelope::default();
         explicit_no_id
@@ -1841,12 +1860,12 @@ mod tests {
         explicit_with_id.id_token = Some(SecretString::from("h.p.s"));
         assert!(is_unified_envelope(&explicit_with_id));
 
-        // Backward-compatibility for unified accounts vaulted by v3.2.2 (no `unified`, no `id_token`).
-        let mut compat = CredentialEnvelope::default();
-        compat
+        // An email without the `unified` marker is never guessed to be unified.
+        let mut email_only = CredentialEnvelope::default();
+        email_only
             .extra
             .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("unified@example.com"));
-        assert!(is_unified_envelope(&compat));
+        assert!(!is_unified_envelope(&email_only));
 
         // Whitespace-only or empty `id_token_email` without `unified` is not unified.
         let mut ws_email = CredentialEnvelope::default();
@@ -2016,21 +2035,6 @@ mod tests {
             .refresh_async(&explicit_unified)
             .await
             .expect_err("explicit unified must be unsupported");
-        assert!(
-            matches!(err, RefreshError::Unsupported(ref msg) if msg.contains("unified agy token is refreshed natively by agy CLI"))
-        );
-
-        let mut compat_unified = CredentialEnvelope {
-            refresh_token: Some(SecretString::from("1//compat-rt")),
-            ..CredentialEnvelope::default()
-        };
-        compat_unified
-            .extra
-            .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("unified@example.com"));
-        let err = client
-            .refresh_async(&compat_unified)
-            .await
-            .expect_err("v3.2.2 compat unified must be unsupported");
         assert!(
             matches!(err, RefreshError::Unsupported(ref msg) if msg.contains("unified agy token is refreshed natively by agy CLI"))
         );
@@ -2258,11 +2262,11 @@ mod tests {
         explicit.extra.insert(KEY_UNIFIED.to_owned(), json!(true));
         assert!(is_unified_credential(&explicit));
 
-        let mut compat = CredentialEnvelope::default();
-        compat
+        let mut email_only = CredentialEnvelope::default();
+        email_only
             .extra
             .insert(KEY_ID_TOKEN_EMAIL.to_owned(), json!("unified@example.com"));
-        assert!(is_unified_credential(&compat));
+        assert!(!is_unified_credential(&email_only));
 
         let legacy = CredentialEnvelope {
             id_token: Some(SecretString::from("h.p.s")),
