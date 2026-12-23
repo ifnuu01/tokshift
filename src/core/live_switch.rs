@@ -57,6 +57,15 @@ enum ExitWaitMode {
 /// Maximum allowed length (in bytes) for a conversation or session ID.
 pub const MAX_CONVERSATION_ID_LEN: usize = 256;
 
+/// How long to wait for an agent that has exited to print its conversation ID.
+const CONVERSATION_ID_MAX_WAIT: Duration = Duration::from_secs(2);
+
+/// Length of the conversation IDs printed by agy, Claude and Codex.
+const UUID_LEN: usize = 36;
+
+/// Panes reloaded at the same time.
+const MAX_PARALLEL_RELOADS: usize = 4;
+
 /// Substrings disqualifying an Orca pane from automatic interactive reload.
 const FORBIDDEN_ORCA_KEYWORDS: &[&str] = &[
     "worker",
@@ -461,6 +470,8 @@ pub enum OrcaReloadOutcome {
     Reloaded {
         handle: String,
         resume_command: String,
+        /// `false` when the pane had no conversation yet, so the agent started empty.
+        continued: bool,
     },
 }
 
@@ -748,6 +759,9 @@ pub struct OrcaReloadOptions<'a> {
     pub caller_handle: Option<&'a str>,
     pub current_workspace: Option<&'a Path>,
     pub delay: Duration,
+    /// Start the agent with `tokshift run`, so it uses the account selected now instead of
+    /// the one the terminal was opened with.
+    pub via_tokshift: bool,
 }
 
 /// Executes the opt-in Orca live pane reload sequence: `/exit` -> delay -> resume command.
@@ -755,7 +769,7 @@ pub fn reload_orca_pane<O: OrcaClient>(
     client: &O,
     opts: &OrcaReloadOptions<'_>,
 ) -> Result<OrcaReloadOutcome, AppError> {
-    let resume_command = format_provider_resume_shell_command(opts.provider, opts.conversation_id)?;
+    let requested = format_provider_resume_shell_command(opts.provider, opts.conversation_id)?;
 
     let (target_handle, had_agent_identity) = if let Some(raw_handle) = opts.explicit_handle {
         let validated = validate_orca_terminal_handle(raw_handle)?.to_owned();
@@ -783,6 +797,12 @@ pub fn reload_orca_pane<O: OrcaClient>(
         )
     };
 
+    // Read before `/exit`, so an ID printed by an earlier session is never picked up.
+    let cursor = if opts.conversation_id.is_none() {
+        client.output_cursor(&target_handle)?
+    } else {
+        None
+    };
     client.send_exit(&target_handle)?;
     if !opts.delay.is_zero() {
         let wait_mode = if had_agent_identity {
@@ -790,20 +810,147 @@ pub fn reload_orca_pane<O: OrcaClient>(
         } else {
             ExitWaitMode::FixedDelay
         };
-        wait_for_orca_exit_ready(
-            client,
-            &target_handle,
-            wait_mode,
-            opts.delay,
-            &resume_command,
-        )?;
+        wait_for_orca_exit_ready(client, &target_handle, wait_mode, opts.delay, &requested)?;
     }
+
+    let conversation = cursor
+        .map(|cursor| wait_for_printed_conversation(client, opts.provider, &target_handle, &cursor))
+        .transpose()?;
+    let continued = !matches!(conversation, Some(None));
+    let command = match conversation {
+        Some(Some(id)) => format_provider_resume_shell_command(opts.provider, Some(&id))?,
+        // Resuming "the latest" here could open the conversation of another pane.
+        Some(None) => opts.provider.as_str().to_owned(),
+        None => requested,
+    };
+    let resume_command = if opts.via_tokshift {
+        run_through_tokshift(opts.provider, &command)
+    } else {
+        command
+    };
     client.send_command(&target_handle, &resume_command)?;
 
     Ok(OrcaReloadOutcome::Reloaded {
         handle: target_handle,
         resume_command,
+        continued,
     })
+}
+
+/// Reloads several panes at once, returning one result per handle in the same order.
+///
+/// A pane that no longer runs `provider` is left alone, and one failure never stops the rest.
+pub fn reload_orca_panes<O: OrcaClient>(
+    client: &O,
+    provider: ProviderKind,
+    handles: &[&str],
+    via_tokshift: bool,
+    delay: Duration,
+) -> Result<Vec<Result<OrcaReloadOutcome, AppError>>, AppError> {
+    let terminals = client.list_terminals()?;
+    let reload = |handle: &str| {
+        if !terminals
+            .iter()
+            .any(|term| term.handle == handle && terminal_matches_provider(term, provider))
+        {
+            return Err(AppError::Transient(format!(
+                "{provider} is no longer running there"
+            )));
+        }
+        reload_orca_pane(
+            client,
+            &OrcaReloadOptions {
+                provider,
+                conversation_id: None,
+                explicit_handle: Some(handle),
+                caller_handle: None,
+                current_workspace: None,
+                delay,
+                via_tokshift,
+            },
+        )
+    };
+    let reload = &reload;
+
+    let mut results = Vec::with_capacity(handles.len());
+    for group in handles.chunks(MAX_PARALLEL_RELOADS) {
+        thread::scope(|scope| {
+            let jobs: Vec<_> = group
+                .iter()
+                .map(|handle| scope.spawn(move || reload(handle)))
+                .collect();
+            results.extend(jobs.into_iter().map(|job| {
+                job.join().unwrap_or_else(|_| {
+                    Err(AppError::Transient(
+                        "the reload stopped unexpectedly".to_owned(),
+                    ))
+                })
+            }));
+        });
+    }
+    Ok(results)
+}
+
+/// Turns `claude --resume <id>` into `tokshift --provider claude run -- --resume <id>`.
+fn run_through_tokshift(provider: ProviderKind, command: &str) -> String {
+    let run = format!("tokshift --provider {provider} run");
+    match command.split_once(' ') {
+        Some((_, args)) => format!("{run} -- {args}"),
+        None => run,
+    }
+}
+
+/// Waits for the agent to print which conversation it just closed.
+///
+/// Returns `None` when it prints none, which happens when nothing was said yet.
+fn wait_for_printed_conversation<O: OrcaClient>(
+    client: &O,
+    provider: ProviderKind,
+    handle: &str,
+    cursor: &str,
+) -> Result<Option<String>, AppError> {
+    let started = Instant::now();
+    loop {
+        let output = client.output_since(handle, cursor).map_err(|err| {
+            AppError::Transient(format!(
+                "{provider} was closed but its conversation could not be read ({err}); continue it in that pane with the command it printed"
+            ))
+        })?;
+        if let Some(id) = printed_conversation_id(provider, &output) {
+            return Ok(Some(id));
+        }
+        if started.elapsed() >= CONVERSATION_ID_MAX_WAIT {
+            return Ok(None);
+        }
+        thread::sleep(ORCA_EXIT_POLL_INTERVAL);
+    }
+}
+
+/// Finds the conversation ID in the resume command an agent prints when it exits.
+fn printed_conversation_id(provider: ProviderKind, output: &str) -> Option<String> {
+    let marker = match provider {
+        ProviderKind::Agy => "--conversation=",
+        ProviderKind::Claude => "claude--resume",
+        ProviderKind::Codex => "codexresume",
+    };
+    // A narrow pane can wrap the command anywhere, so whitespace is ignored.
+    let compact: String = output.chars().filter(|c| !c.is_whitespace()).collect();
+    compact
+        .rmatch_indices(marker)
+        .filter_map(|(start, _)| {
+            let start = start + marker.len();
+            compact.get(start..start + UUID_LEN)
+        })
+        .find(|id| is_uuid(id))
+        .map(str::to_owned)
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == UUID_LEN
+        && text.bytes().enumerate().all(|(idx, byte)| match idx {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 fn wait_for_orca_exit_ready<O: OrcaClient>(
@@ -879,6 +1026,8 @@ pub struct LiveSwitchOptions {
     pub caller_handle: Option<String>,
     pub current_workspace: Option<PathBuf>,
     pub orca_delay: Duration,
+    /// See [`OrcaReloadOptions::via_tokshift`].
+    pub orca_via_tokshift: bool,
 }
 
 impl Default for LiveSwitchOptions {
@@ -893,6 +1042,7 @@ impl Default for LiveSwitchOptions {
             caller_handle: None,
             current_workspace: None,
             orca_delay: DEFAULT_ORCA_RELOAD_DELAY,
+            orca_via_tokshift: false,
         }
     }
 }
@@ -954,6 +1104,7 @@ pub fn coordinate_live_switch<S: ServerReloader, O: OrcaClient>(
                 caller_handle: opts.caller_handle.as_deref(),
                 current_workspace: opts.current_workspace.as_deref(),
                 delay: opts.orca_delay,
+                via_tokshift: opts.orca_via_tokshift,
             },
         )?)
     } else {

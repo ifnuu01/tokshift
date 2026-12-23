@@ -1355,67 +1355,6 @@ fn add_account_modal_flow_and_rendering_for_all_providers() {
 }
 
 #[test]
-fn orca_reload_modal_renders_clear_scope_folder_basename_and_safety_at_80x24() {
-    let mut app = App::new(
-        vec![],
-        TuiOptions::default(),
-        ScoringConfig::default(),
-        fixed_now(),
-    );
-    app.apply_event(BgEvent::OrcaReloadCandidate {
-        handle: "term_65488770-3b09-47a7-aa9a-e636cf15ed57".to_owned(),
-        title: r"C:\Program Files\PowerShell\7\pwsh.exe".to_owned(),
-        workspace_path: Some(r"C:\Users\dev\projects\tokshift".to_owned()),
-        agent_identity: Some("antigravity".to_owned()),
-        resume_command: "agy -c".to_owned(),
-    });
-
-    let rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
-    assert!(rendered.contains("Confirm Orca Reload"), "{rendered}");
-    assert!(rendered.contains("1 pane ONLY"), "{rendered}");
-    assert!(rendered.contains("antigravity"), "{rendered}");
-    assert!(
-        rendered.contains(r"C:\Users\dev\projects\tokshift"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("pwsh.exe"), "{rendered}");
-    assert!(
-        !rendered.contains(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-        "expected executable basename only:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("exit -> wait for shell -> run 'agy -c'"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("NOT be touched"), "{rendered}");
-    assert!(rendered.contains("Proceed? [y/N]"), "{rendered}");
-
-    // cmd.exe title reduces to basename cleanly and long folder keeps its tail.
-    app.mode = InputMode::Normal;
-    app.apply_event(BgEvent::OrcaReloadCandidate {
-        handle: "term_cmd_1".to_owned(),
-        title: r"C:\Windows\System32\cmd.exe".to_owned(),
-        workspace_path: Some(
-            r"C:\Users\very-long-user-name\workspaces\organization\repositories\tokshift-main-branch"
-                .to_owned(),
-        ),
-        agent_identity: Some("antigravity".to_owned()),
-        resume_command: "agy -c".to_owned(),
-    });
-    let cmd_rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
-    assert!(cmd_rendered.contains("cmd.exe"), "{cmd_rendered}");
-    assert!(
-        cmd_rendered.contains("tokshift-main-branch"),
-        "{cmd_rendered}"
-    );
-
-    // Narrow viewports render without panicking.
-    for (width, height) in [(40_u16, 16_u16), (20, 10)] {
-        let _ = render_buffer_snapshot(&mut app, width, height);
-    }
-}
-
-#[test]
 fn switch_warning_banner_surfaces_via_state_reloaded_and_switch_completed() {
     let accounts = vec![
         make_account(
@@ -1636,46 +1575,6 @@ fn sample_orca_candidates() -> Vec<OrcaPaneCandidate> {
 }
 
 #[test]
-fn orca_reload_candidates_empty_warns_and_single_opens_confirm_directly() {
-    let mut app = App::new(
-        vec![],
-        TuiOptions::default(),
-        ScoringConfig::default(),
-        fixed_now(),
-    );
-
-    // 0 candidates -> warning banner, stays in Normal.
-    app.apply_event(BgEvent::OrcaReloadCandidates {
-        candidates: vec![],
-        resume_command: "agy -c".to_owned(),
-    });
-    assert_eq!(app.mode, InputMode::Normal);
-    let banner = app.banner.as_ref().expect("warning banner");
-    assert_eq!(banner.severity, BannerSeverity::Warning);
-    assert_eq!(banner.message, "No live agy agent pane found in Orca.");
-
-    // 1 candidate -> goes straight to ConfirmOrcaReload (fast 1-key confirmation).
-    let single = sample_orca_candidates().remove(0);
-    let expected_handle = single.handle.clone();
-    app.apply_event(BgEvent::OrcaReloadCandidates {
-        candidates: vec![single],
-        resume_command: "agy -c".to_owned(),
-    });
-    assert!(app.banner.is_none());
-    match &app.mode {
-        InputMode::ConfirmOrcaReload {
-            handle,
-            resume_command,
-            ..
-        } => {
-            assert_eq!(handle, &expected_handle);
-            assert_eq!(resume_command, "agy -c");
-        }
-        other => panic!("expected ConfirmOrcaReload for single candidate, got {other:?}"),
-    }
-}
-
-#[test]
 fn orca_pane_picker_navigation_selection_confirm_and_cancel_flow() {
     let mut app = App::new(
         vec![],
@@ -1684,12 +1583,8 @@ fn orca_pane_picker_navigation_selection_confirm_and_cancel_flow() {
         fixed_now(),
     );
     let candidates = sample_orca_candidates();
-    let groople_handle = candidates[1].handle.clone();
 
-    app.apply_event(BgEvent::OrcaReloadCandidates {
-        candidates: candidates.clone(),
-        resume_command: "agy -c".to_owned(),
-    });
+    app.apply_event(BgEvent::OrcaReloadCandidates(candidates.clone()));
     assert!(matches!(
         app.mode,
         InputMode::SelectOrcaPane { selected: 0, .. }
@@ -1728,50 +1623,47 @@ fn orca_pane_picker_navigation_selection_confirm_and_cancel_flow() {
         InputMode::SelectOrcaPane { selected: 1, .. }
     ));
 
-    // Enter transitions to ConfirmOrcaReload for Groople-Brain.
-    let enter = map_key_event(key_event(KeyCode::Enter, KeyEventKind::Press), &app.mode)
-        .expect("Enter maps to Select");
-    assert_eq!(enter, Action::Select);
-    assert_eq!(app.handle_action(enter), None);
-    match &app.mode {
-        InputMode::ConfirmOrcaReload {
-            handle,
-            title,
-            workspace_path,
-            resume_command,
-            ..
-        } => {
-            assert_eq!(handle, &groople_handle);
-            assert_eq!(title, "Groople Project Context Introduction");
-            assert_eq!(
-                workspace_path.as_deref(),
-                Some(r"C:\Users\dev\projects\Groople-Brain")
-            );
-            assert_eq!(resume_command, "agy -c");
-        }
-        other => panic!("expected ConfirmOrcaReload, got {other:?}"),
-    }
-
-    // Pressing y emits ConfirmOrcaReload with that exact handle.
-    let yes = map_key_event(
-        key_event(KeyCode::Char('y'), KeyEventKind::Press),
-        &app.mode,
-    )
-    .expect("y maps to ConfirmYes");
+    // Every pane starts checked; Space unchecks one and Enter reloads the rest right away.
+    let press = |app: &mut App, code| {
+        let action = map_key_event(key_event(code, KeyEventKind::Press), &app.mode).unwrap();
+        app.handle_action(action)
+    };
+    assert_eq!(press(&mut app, KeyCode::Char(' ')), None);
     assert_eq!(
-        app.handle_action(yes),
-        Some(BgCommand::ConfirmOrcaReload {
-            handle: groople_handle,
-        })
+        press(&mut app, KeyCode::Enter),
+        Some(BgCommand::ReloadOrcaPanes(vec![candidates[0].clone()]))
     );
     assert_eq!(app.mode, InputMode::Normal);
+    assert_eq!(
+        app.banner.as_ref().unwrap().message,
+        "Reloading 1 agy pane(s)..."
+    );
+
+    // `a` clears all, Enter then refuses, and `a` again checks all.
+    app.apply_event(BgEvent::OrcaReloadCandidates(candidates.clone()));
+    assert_eq!(press(&mut app, KeyCode::Char('a')), None);
+    assert_eq!(press(&mut app, KeyCode::Enter), None);
+    assert!(matches!(app.mode, InputMode::SelectOrcaPane { .. }));
+    assert_eq!(press(&mut app, KeyCode::Char('a')), None);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(BgCommand::ReloadOrcaPanes(candidates.clone()))
+    );
+
+    assert_eq!(
+        press(&mut app, KeyCode::Char('l')),
+        Some(BgCommand::ProbeOrcaReload)
+    );
+    app.apply_event(BgEvent::OrcaReloadCandidates(vec![]));
+    assert_eq!(app.mode, InputMode::Normal);
+    assert_eq!(
+        app.banner.as_ref().unwrap().message,
+        "No live agy agent pane found in Orca."
+    );
 
     // Re-open picker and cancel with Esc and q.
     for cancel_key in [KeyCode::Esc, KeyCode::Char('q')] {
-        app.apply_event(BgEvent::OrcaReloadCandidates {
-            candidates: candidates.clone(),
-            resume_command: "agy -c".to_owned(),
-        });
+        app.apply_event(BgEvent::OrcaReloadCandidates(candidates.clone()));
         assert!(matches!(app.mode, InputMode::SelectOrcaPane { .. }));
         let cancel_action =
             map_key_event(key_event(cancel_key, KeyEventKind::Press), &app.mode).expect("cancel");
@@ -1792,20 +1684,17 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
         ScoringConfig::default(),
         fixed_now(),
     );
-    app.apply_event(BgEvent::OrcaReloadCandidates {
-        candidates: sample_orca_candidates(),
-        resume_command: "agy -c".to_owned(),
-    });
+    app.apply_event(BgEvent::OrcaReloadCandidates(sample_orca_candidates()));
 
     for (width, height) in [(80_u16, 24_u16), (120, 24)] {
         let buffer = render_buffer_snapshot(&mut app, width, height);
         let rendered = buffer_to_text(&buffer);
         assert!(
-            rendered.contains("Select Orca Pane to Reload"),
+            rendered.contains("Reload agy Panes in Orca"),
             "missing modal title at {width}x{height}:\n{rendered}"
         );
         assert!(
-            rendered.contains("Choose 1 live pane ONLY"),
+            rendered.contains("even mid-task"),
             "missing subtitle at {width}x{height}:\n{rendered}"
         );
         assert!(
@@ -1829,7 +1718,7 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
             .map(|x| buffer[(x, last_row)].symbol())
             .collect();
         assert!(
-            footer_row.contains("j/k move  Enter select  Esc cancel"),
+            footer_row.contains("Space pick  a all  Enter reload"),
             "unexpected footer at {width}x{height}: {footer_row:?}"
         );
     }
@@ -1837,7 +1726,7 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
     // ASCII mode uses '>' selection marker instead of '▶'.
     app.options.ascii = true;
     let ascii_rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
-    assert!(ascii_rendered.contains("> Script"), "{ascii_rendered}");
+    assert!(ascii_rendered.contains("> [x] Script"), "{ascii_rendered}");
     assert!(!ascii_rendered.contains('▶'), "{ascii_rendered}");
     app.options.ascii = false;
 
@@ -1854,7 +1743,7 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
         .map(|x| tiny_buf[(x, tiny_buf.area.height - 1)].symbol())
         .collect();
     assert!(
-        tiny_footer.contains("j/k move  Enter select  Esc cancel"),
+        tiny_footer.contains("Space pick  a all  Enter reload"),
         "unexpected tiny footer: {tiny_footer:?}"
     );
 
@@ -1874,10 +1763,7 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
         })
         .collect();
     app.mode = InputMode::Normal;
-    app.apply_event(BgEvent::OrcaReloadCandidates {
-        candidates: many,
-        resume_command: "agy -c".to_owned(),
-    });
+    app.apply_event(BgEvent::OrcaReloadCandidates(many));
     for _ in 0..13 {
         app.handle_action(Action::Down);
     }

@@ -44,7 +44,6 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Option<Action> {
         InputMode::SelectOrcaPane { .. } => map_select_orca_pane_key(key.code),
         InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
-        | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. } => map_confirm_key(key.code),
         InputMode::Help => map_help_key(key.code),
     }
@@ -87,6 +86,8 @@ fn map_select_orca_pane_key(code: KeyCode) -> Option<Action> {
     match code {
         KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
         KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
+        KeyCode::Char(' ') => Some(Action::ToggleMark),
+        KeyCode::Char('a') => Some(Action::ToggleAllMarks),
         KeyCode::Enter => Some(Action::Select),
         KeyCode::Esc | KeyCode::Char('q') => Some(Action::ConfirmNo),
         _ => None,

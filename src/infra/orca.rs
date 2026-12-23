@@ -38,9 +38,20 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// Delay between sending raw `/exit` and raw `\r` to an Orca terminal pane.
 const ORCA_EXIT_ENTER_DELAY: Duration = Duration::from_millis(150);
 
+/// Time an agent needs to stop its current turn before it accepts `/exit`.
+const ORCA_INTERRUPT_DELAY: Duration = Duration::from_millis(400);
+
+/// Most output lines requested from Orca per read.
+const ORCA_READ_LINES: &str = "1000";
+
+/// Most reads made to catch up with a pane's output.
+const ORCA_MAX_READS: usize = 20;
+
 /// Hardcoded raw control sequences permitted without `--enter`.
 #[derive(Debug, Clone, Copy)]
 enum RawControlSequence {
+    Interrupt,
+    ClearLine,
     ExitCommand,
     CarriageReturn,
 }
@@ -48,6 +59,8 @@ enum RawControlSequence {
 impl RawControlSequence {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::Interrupt => "\u{3}",
+            Self::ClearLine => "\u{15}",
             Self::ExitCommand => "/exit",
             Self::CarriageReturn => "\r",
         }
@@ -190,6 +203,28 @@ pub trait OrcaClient: Send + Sync {
     fn send_enter(&self, _handle: &str) -> Result<(), AppError> {
         Ok(())
     }
+
+    /// Marks the current end of the pane's output, or `None` when it cannot be read.
+    fn output_cursor(&self, _handle: &str) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+
+    /// Returns what the pane printed after `cursor`.
+    fn output_since(&self, _handle: &str, _cursor: &str) -> Result<String, AppError> {
+        Ok(String::new())
+    }
+}
+
+/// The part of `orca terminal read --json` used to follow a pane's output.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalOutput {
+    #[serde(default)]
+    tail: Vec<String>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    latest_cursor: Option<String>,
 }
 
 /// Mockable boundary for choosing which managed account Orca starts agents with.
@@ -219,6 +254,30 @@ impl CliOrcaClient {
     fn send_raw_sequence(&self, handle: &str, seq: RawControlSequence) -> Result<(), AppError> {
         let safe_handle = validate_orca_terminal_handle(handle)?;
         self.exec_terminal_send(safe_handle, seq.as_str(), SendEnterMode::Raw)
+    }
+
+    fn read_output(&self, handle: &str, cursor: Option<&str>) -> Result<TerminalOutput, AppError> {
+        let safe_handle = validate_orca_terminal_handle(handle)?;
+        let mut cmd = Command::new(resolve_binary_in_path("orca")?);
+        cmd.args(["terminal", "read", "--terminal", safe_handle])
+            .args(["--limit", ORCA_READ_LINES, "--json"]);
+        if let Some(cursor) = cursor {
+            cmd.args(["--cursor", cursor]);
+        }
+        scrub_sensitive_env(&mut cmd);
+
+        let output = run_command_with_timeout(&mut cmd, self.timeout)?;
+        if !output.status.success() {
+            let clean_err = sanitize_stderr(&output.stderr);
+            return Err(AppError::Transient(format!(
+                "orca terminal read exited with {}: {clean_err}",
+                output.status
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let value: Value = serde_json::from_str(stdout.trim_start_matches('\u{FEFF}').trim())?;
+        check_orca_ok_envelope(&value, "terminal read")?;
+        Ok(serde_json::from_value(value["result"]["terminal"].clone())?)
     }
 
     fn exec_terminal_send(
@@ -322,6 +381,10 @@ impl OrcaClient for CliOrcaClient {
     }
 
     fn send_exit(&self, handle: &str) -> Result<(), AppError> {
+        // Stop the current turn and drop an unsent draft, or `/exit` would be added to it.
+        self.send_raw_sequence(handle, RawControlSequence::Interrupt)?;
+        thread::sleep(ORCA_INTERRUPT_DELAY);
+        self.send_raw_sequence(handle, RawControlSequence::ClearLine)?;
         self.send_raw_sequence(handle, RawControlSequence::ExitCommand)?;
         thread::sleep(ORCA_EXIT_ENTER_DELAY);
         self.send_enter(handle)
@@ -329,6 +392,26 @@ impl OrcaClient for CliOrcaClient {
 
     fn send_enter(&self, handle: &str) -> Result<(), AppError> {
         self.send_raw_sequence(handle, RawControlSequence::CarriageReturn)
+    }
+
+    fn output_cursor(&self, handle: &str) -> Result<Option<String>, AppError> {
+        Ok(self.read_output(handle, None)?.latest_cursor)
+    }
+
+    fn output_since(&self, handle: &str, cursor: &str) -> Result<String, AppError> {
+        let mut cursor = cursor.to_owned();
+        let mut lines = Vec::new();
+        for _ in 0..ORCA_MAX_READS {
+            let page = self.read_output(handle, Some(&cursor))?;
+            lines.extend(page.tail);
+            match page.next_cursor {
+                Some(next) if next != cursor && page.latest_cursor.as_ref() != Some(&next) => {
+                    cursor = next;
+                }
+                _ => break,
+            }
+        }
+        Ok(lines.join("\n"))
     }
 }
 

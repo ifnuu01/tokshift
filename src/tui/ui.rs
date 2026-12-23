@@ -78,7 +78,6 @@ pub fn status_bar_height(app: &App, width: u16, total_height: u16) -> u16 {
         InputMode::Normal
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::SelectOrcaPane { .. }
-        | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. }
         | InputMode::Help => {
             let Some(banner) = &app.banner else {
@@ -301,32 +300,16 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         InputMode::SelectOrcaPane {
             candidates,
             selected,
-            ..
+            checked,
         } => {
-            draw_orca_pane_picker_modal(
-                frame,
-                area,
+            let picker = OrcaPanePicker {
+                provider: app.options.active_provider,
                 candidates,
-                *selected,
-                app.options.ascii,
-                palette,
-            );
-        }
-        InputMode::ConfirmOrcaReload {
-            handle,
-            title,
-            workspace_path,
-            agent_identity,
-            resume_command,
-        } => {
-            let data = OrcaReloadModalData {
-                handle,
-                title,
-                workspace_path: workspace_path.as_deref(),
-                agent_identity: agent_identity.as_deref(),
-                resume_command,
+                selected: *selected,
+                checked,
+                ascii: app.options.ascii,
             };
-            draw_orca_reload_modal(frame, area, &data, palette);
+            draw_orca_pane_picker_modal(frame, area, &picker, palette);
         }
         InputMode::ConfirmAdd { provider } => {
             let in_orca = *provider == ProviderKind::Claude && app.claude_managed_by_orca;
@@ -412,7 +395,6 @@ fn draw_account_list(
         | InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::SelectOrcaPane { .. }
-        | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. }
         | InputMode::Help => " Accounts ".to_owned(),
     };
@@ -730,7 +712,6 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         InputMode::Normal
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::SelectOrcaPane { .. }
-        | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. }
         | InputMode::Help => {
             if let Some(banner) = &app.banner {
@@ -756,10 +737,9 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
 fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
     let hints = match &app.mode {
         InputMode::Filter { .. } => " Type to filter  Up/Down move  Enter/Esc done ",
-        InputMode::SelectOrcaPane { .. } => " j/k move  Enter select  Esc cancel ",
+        InputMode::SelectOrcaPane { .. } => " Space pick  a all  Enter reload  Esc cancel ",
         InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
-        | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. } => " y confirm  n/Esc cancel ",
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
@@ -789,7 +769,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, palette: Palette) {
         Line::from("  r                    Refresh active account quota"),
         Line::from("  R                    Refresh all accounts (opt-in swap)"),
         Line::from("  s                    Sync accounts from IDE (agy only)"),
-        Line::from("  l                    Reload live Orca pane [y/N]"),
+        Line::from("  l                    Reload Orca panes, each keeps its chat"),
         Line::from("  a                    Add account [y/N]"),
         Line::from("  d                    Delete selected account [y/N]"),
         Line::from("  /                    Filter accounts"),
@@ -854,14 +834,21 @@ fn draw_global_refresh_modal(
 
 const MAX_ORCA_PICKER_ROWS: usize = 10;
 
+struct OrcaPanePicker<'a> {
+    provider: ProviderKind,
+    candidates: &'a [OrcaPaneCandidate],
+    selected: usize,
+    checked: &'a [bool],
+    ascii: bool,
+}
+
 fn draw_orca_pane_picker_modal(
     frame: &mut Frame,
     area: Rect,
-    candidates: &[OrcaPaneCandidate],
-    selected: usize,
-    ascii: bool,
+    picker: &OrcaPanePicker<'_>,
     palette: Palette,
 ) {
+    let candidates = picker.candidates;
     let desired_rows = candidates.len().clamp(1, MAX_ORCA_PICKER_ROWS);
     let desired_height = u16::try_from(desired_rows.saturating_add(6)).unwrap_or(16);
     let popup = centered_rect(area, 74, desired_height);
@@ -870,7 +857,7 @@ fn draw_orca_pane_picker_modal(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.border_active))
-        .title(" Select Orca Pane to Reload ");
+        .title(format!(" Reload {} Panes in Orca ", picker.provider));
 
     let inner_width = usize::from(popup.width.saturating_sub(2));
     let inner_height = usize::from(popup.height.saturating_sub(2));
@@ -890,7 +877,7 @@ fn draw_orca_pane_picker_modal(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_height);
     if show_subtitle {
         let subtitle = truncate_to_width(
-            "Choose 1 live pane ONLY (other panes will NOT be touched):",
+            "Checked panes stop now, even mid-task, then continue their own chat.",
             inner_width,
         );
         lines.push(Line::from(Span::styled(subtitle, palette.accent_style())));
@@ -900,7 +887,7 @@ fn draw_orca_pane_picker_modal(
     }
 
     let total = candidates.len();
-    let clamped_selected = selected.min(total.saturating_sub(1));
+    let clamped_selected = picker.selected.min(total.saturating_sub(1));
     if total == 0 {
         lines.push(Line::from(Span::styled(
             truncate_to_width("  No live Orca panes available.", inner_width),
@@ -914,10 +901,11 @@ fn draw_orca_pane_picker_modal(
         };
         let end = (start + visible_rows).min(total);
         for (idx, candidate) in candidates.iter().enumerate().take(end).skip(start) {
+            let is_checked = picker.checked.get(idx) == Some(&true);
             lines.push(render_orca_picker_row(
                 candidate,
-                idx == clamped_selected,
-                ascii,
+                [idx == clamped_selected, is_checked],
+                picker.ascii,
                 inner_width,
                 palette,
             ));
@@ -928,14 +916,15 @@ fn draw_orca_pane_picker_modal(
         lines.push(Line::from(""));
     }
     if show_hint {
-        let hint = if total > visible_rows {
-            format!(
-                "  {}/{total}  j/k move  Enter select  Esc cancel",
-                clamped_selected + 1
-            )
+        let checked = picker.checked.iter().filter(|checked| **checked).count();
+        let position = if total > visible_rows {
+            format!("{}/{total}  ", clamped_selected + 1)
         } else {
-            "  j/k move  Enter select  Esc cancel".to_owned()
+            String::new()
         };
+        let hint = format!(
+            "  {position}{checked} of {total} checked  Space pick  a all  Enter reload  Esc cancel"
+        );
         lines.push(Line::from(Span::styled(
             truncate_to_width(&hint, inner_width),
             palette.muted_style(),
@@ -981,17 +970,18 @@ fn is_generic_shell_title(title: &str) -> bool {
 
 fn render_orca_picker_row(
     candidate: &OrcaPaneCandidate,
-    is_selected: bool,
+    [is_selected, is_checked]: [bool; 2],
     ascii: bool,
     inner_width: usize,
     palette: Palette,
 ) -> Line<'static> {
-    let marker = if is_selected {
-        if ascii { " > " } else { " ▶ " }
-    } else {
-        "   "
+    let cursor = match (is_selected, ascii) {
+        (false, _) => " ",
+        (true, true) => ">",
+        (true, false) => "▶",
     };
-    let marker_w = Span::raw(marker).width();
+    let marker = format!(" {cursor} [{}] ", if is_checked { 'x' } else { ' ' });
+    let marker_w = Span::raw(marker.as_str()).width();
 
     let handle_tag = if inner_width >= 24 {
         let max_handle = (inner_width / 4).clamp(8, 14);
@@ -1056,78 +1046,6 @@ fn render_orca_picker_row(
     }
 }
 
-struct OrcaReloadModalData<'a> {
-    handle: &'a str,
-    title: &'a str,
-    workspace_path: Option<&'a str>,
-    agent_identity: Option<&'a str>,
-    resume_command: &'a str,
-}
-
-fn draw_orca_reload_modal(
-    frame: &mut Frame,
-    area: Rect,
-    data: &OrcaReloadModalData<'_>,
-    palette: Palette,
-) {
-    let popup = centered_rect(area, 72, 12);
-    frame.render_widget(Clear, popup);
-
-    let inner_width = usize::from(popup.width.saturating_sub(2));
-    // Each row prefix ("  Scope:   ", "  Folder:  ", ...) occupies 11 columns.
-    let value_width = inner_width.saturating_sub(11);
-
-    let agent = data
-        .agent_identity
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
-    let folder = data
-        .workspace_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("(unknown)");
-
-    let scope_val = truncate(&format!("1 pane ONLY (agent: {agent})"), value_width);
-    let folder_val = truncate_left_to_width(folder, value_width);
-    let pane_val = format_pane_summary(data.handle, data.title, value_width);
-    let action_val = truncate(
-        &format!("exit -> wait for shell -> run '{}'", data.resume_command),
-        value_width,
-    );
-    let safe_val = truncate("Other terminals & agents will NOT be touched.", value_width);
-
-    let lines = vec![
-        Line::from(Span::styled(
-            "Reload live Orca terminal pane",
-            palette.accent_style(),
-        )),
-        Line::from(""),
-        Line::from(format!("  Scope:   {scope_val}")),
-        Line::from(format!("  Folder:  {folder_val}")),
-        Line::from(format!("  Pane:    {pane_val}")),
-        Line::from(format!("  Action:  {action_val}")),
-        Line::from(vec![
-            Span::raw("  Safe:    "),
-            Span::styled(safe_val, palette.level_style(palette.good)),
-        ]),
-        Line::from(""),
-        Line::from("  Proceed? [y/N]"),
-    ];
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.border_active))
-        .title(" Confirm Orca Reload ");
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(palette.text_style())
-            .block(block),
-        popup,
-    );
-}
-
 fn short_pane_title(title: &str) -> &str {
     let short = short_terminal_title(title);
     if short.is_empty() {
@@ -1135,46 +1053,6 @@ fn short_pane_title(title: &str) -> &str {
     } else {
         short
     }
-}
-
-fn format_pane_summary(handle: &str, title: &str, max_cols: usize) -> String {
-    let short_title = short_pane_title(title);
-    let full = format!("{handle} ({short_title})");
-    if Span::raw(full.as_str()).width() <= max_cols {
-        return full;
-    }
-    // Reserve 3 columns for " (" and ")".
-    let avail = max_cols.saturating_sub(3);
-    let title_w = Span::raw(short_title).width();
-    let title_budget = (max_cols / 3).max(12).min(title_w).min(avail);
-    let handle_budget = avail.saturating_sub(title_budget);
-    let short_handle = truncate_to_width(handle, handle_budget);
-    let clipped_title = truncate_to_width(short_title, title_budget);
-    truncate_to_width(&format!("{short_handle} ({clipped_title})"), max_cols)
-}
-
-fn truncate_left_to_width(text: &str, max_cols: usize) -> String {
-    if Span::raw(text).width() <= max_cols {
-        return text.to_owned();
-    }
-    if max_cols <= 3 {
-        return truncate_to_width(text, max_cols);
-    }
-    let budget = max_cols - 3;
-    let mut kept = Vec::new();
-    let mut used = 0;
-    for ch in text.chars().rev() {
-        let w = char_display_width(ch);
-        if used + w > budget {
-            break;
-        }
-        kept.push(ch);
-        used += w;
-    }
-    kept.reverse();
-    let mut out = String::from("...");
-    out.extend(kept);
-    out
 }
 
 fn draw_add_account_modal(

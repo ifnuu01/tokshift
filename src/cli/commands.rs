@@ -358,6 +358,13 @@ pub(super) fn orca_claude_accounts(provider: ProviderKind) -> Option<OrcaClaudeA
     OrcaClaudeAccounts::detect()
 }
 
+/// Whether an agent reopened in an existing terminal must be started by tokshift.
+///
+/// Orca terminals keep the Claude account they were opened with.
+pub(super) fn relaunch_via_tokshift(provider: ProviderKind) -> bool {
+    orca_claude_accounts(provider).is_some() && infra_fs::resolve_binary_in_path("tokshift").is_ok()
+}
+
 /// Copies every Orca Claude sign-in into `vault`, returning the accounts found.
 pub(super) fn capture_orca_claude_accounts<K: KeyProvider>(
     vault: &VaultStore<K>,
@@ -1309,7 +1316,11 @@ pub(super) fn switch_provider_account(
     Ok(outcome)
 }
 
-fn build_live_switch_options(cli: &Cli, live: &LiveSwitchArgs) -> Result<LiveSwitchOptions> {
+fn build_live_switch_options(
+    cli: &Cli,
+    provider: ProviderKind,
+    live: &LiveSwitchArgs,
+) -> Result<LiveSwitchOptions> {
     let opts = LiveSwitchOptions {
         no_reload_server: live.no_reload_server,
         force_server_restart: cli.force,
@@ -1320,6 +1331,7 @@ fn build_live_switch_options(cli: &Cli, live: &LiveSwitchArgs) -> Result<LiveSwi
         caller_handle: std::env::var("ORCA_TERMINAL_HANDLE").ok(),
         current_workspace: std::env::current_dir().ok(),
         orca_delay: DEFAULT_ORCA_RELOAD_DELAY,
+        orca_via_tokshift: relaunch_via_tokshift(provider),
     };
     opts.validate()?;
     Ok(opts)
@@ -1333,7 +1345,7 @@ fn build_session_and_switch(
     source: SwitchSource,
     live: &LiveSwitchArgs,
 ) -> Result<ExitCode> {
-    let live_opts = build_live_switch_options(cli, live)?;
+    let live_opts = build_live_switch_options(cli, provider, live)?;
     let outcome = switch_provider_account(provider, paths, target_id, cli.force, source)?;
     let server_reloader = AgyServerReloader::default();
     let orca_client = CliOrcaClient::default();
@@ -1407,7 +1419,7 @@ fn cmd_switch(
     source: SwitchSource,
     live: &LiveSwitchArgs,
 ) -> Result<ExitCode> {
-    let _ = build_live_switch_options(cli, live)?;
+    let _ = build_live_switch_options(cli, provider, live)?;
     let vault = open_vault(paths)?;
     recover_stale_inspect_swap_if_needed(provider, paths, Some(&vault));
     let accounts = load_accounts_or_empty(&vault, provider)?;
@@ -1421,7 +1433,7 @@ fn cmd_best(
     paths: &RuntimePaths,
     live: &LiveSwitchArgs,
 ) -> Result<ExitCode> {
-    let _ = build_live_switch_options(cli, live)?;
+    let _ = build_live_switch_options(cli, provider, live)?;
     let config = load_config_or_default(paths)?;
     let vault = open_vault(paths)?;
     let accounts = load_accounts_or_empty(&vault, provider)?;
@@ -1520,7 +1532,7 @@ fn cmd_next(
     paths: &RuntimePaths,
     live: &LiveSwitchArgs,
 ) -> Result<ExitCode> {
-    let _ = build_live_switch_options(cli, live)?;
+    let _ = build_live_switch_options(cli, provider, live)?;
     let vault = open_vault(paths)?;
     recover_stale_inspect_swap_if_needed(provider, paths, Some(&vault));
     let accounts = load_accounts_or_empty(&vault, provider)?;

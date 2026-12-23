@@ -5,25 +5,18 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use assert_cmd::Command;
-use chrono::{TimeZone, Utc};
 use predicates::str::contains;
-use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::json;
 use tempfile::TempDir;
 use tokshift::core::live_switch::{
     DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome,
     ServerReloadOutcome, ServerReloader, ServerRestartMode, ServerStatus, build_resume_command,
     coordinate_live_switch, format_provider_resume_shell_command, is_safe_interactive_target,
-    list_orca_candidates_for_provider, parse_server_status, reload_orca_pane, select_orca_target,
-    select_orca_target_for_provider, validate_conversation_id,
+    list_orca_candidates_for_provider, parse_server_status, reload_orca_pane, reload_orca_panes,
+    select_orca_target, select_orca_target_for_provider, validate_conversation_id,
 };
-use tokshift::core::{AppError, ProviderKind, ScoringConfig};
+use tokshift::core::{AppError, ProviderKind};
 use tokshift::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
-use tokshift::tui::App;
-use tokshift::tui::app::{Action, BgCommand, BgEvent, InputMode, TuiOptions};
-use tokshift::tui::events::map_key_event;
-use tokshift::tui::ui::render_buffer_snapshot;
 
 const TEST_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -145,21 +138,6 @@ fn cli_cmd(dir: &Path) -> Command {
         .env("TOKSHIFT_EVENT_PATH", dir.join("active_switch.json"))
         .env("TOKSHIFT_KEY_HEX", TEST_KEY_HEX);
     cmd
-}
-
-fn buffer_to_text(buffer: &Buffer) -> String {
-    let mut out = String::new();
-    for y in 0..buffer.area.height {
-        for x in 0..buffer.area.width {
-            out.push_str(buffer[(x, y)].symbol());
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn press_key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press)
 }
 
 #[test]
@@ -445,6 +423,7 @@ fn mode3_ambiguous_panes_error_listing_handles_without_sending() {
             caller_handle: Some("term_caller"),
             current_workspace: Some(Path::new("C:/repo/main")),
             delay: Duration::ZERO,
+            via_tokshift: false,
         },
     )
     .unwrap_err();
@@ -488,6 +467,7 @@ fn mode3_confirmed_reload_sends_exact_exit_then_resume_sequence() {
                 caller_handle: None,
                 current_workspace: None,
                 delay: Duration::ZERO,
+                via_tokshift: false,
             },
         )
         .unwrap();
@@ -497,6 +477,7 @@ fn mode3_confirmed_reload_sends_exact_exit_then_resume_sequence() {
             OrcaReloadOutcome::Reloaded {
                 handle: "term_live_1".to_owned(),
                 resume_command: expected_resume.to_owned(),
+                continued: true,
             }
         );
         assert_eq!(
@@ -522,6 +503,7 @@ fn mode3_invalid_orca_terminal_handle_rejected_before_client_call() {
                 caller_handle: None,
                 current_workspace: None,
                 delay: Duration::ZERO,
+                via_tokshift: false,
             },
         )
         .unwrap_err();
@@ -573,50 +555,189 @@ fn cli_exposes_live_switch_flags_and_rejects_invalid_inputs() {
         .stderr(contains("invalid orca terminal handle"));
 }
 
+/// Panes whose agent prints a resume command when it exits, like the real CLIs do.
+struct TalkingOrcaClient {
+    /// Handle, agent, and what the agent prints on exit.
+    panes: Vec<(&'static str, &'static str, &'static str)>,
+    exited: Mutex<Vec<String>>,
+    sent: Mutex<Vec<(String, String)>>,
+}
+
+impl TalkingOrcaClient {
+    fn new(panes: Vec<(&'static str, &'static str, &'static str)>) -> Self {
+        Self {
+            panes,
+            exited: Mutex::default(),
+            sent: Mutex::default(),
+        }
+    }
+
+    fn sent_to(&self, handle: &str) -> Vec<String> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter()
+            .filter(|(target, _)| target == handle)
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+}
+
+impl OrcaClient for TalkingOrcaClient {
+    fn list_terminals(&self) -> Result<Vec<OrcaTerminal>, AppError> {
+        let exited = self.exited.lock().unwrap();
+        let panes = self.panes.iter().map(|(handle, agent, _)| {
+            // Same folder everywhere, where "the latest conversation" would be ambiguous.
+            let mut term = interactive_terminal(handle, "Shell", "C:/repo/main");
+            term.agent_identity =
+                (!exited.iter().any(|done| done == handle)).then(|| (*agent).to_owned());
+            term
+        });
+        Ok(panes.collect())
+    }
+
+    fn send_command(&self, handle: &str, text: &str) -> Result<(), AppError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((handle.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    fn send_exit(&self, handle: &str) -> Result<(), AppError> {
+        self.exited.lock().unwrap().push(handle.to_owned());
+        Ok(())
+    }
+
+    fn output_cursor(&self, handle: &str) -> Result<Option<String>, AppError> {
+        assert!(
+            !self
+                .exited
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|done| done == handle),
+            "the cursor must be taken before the agent exits"
+        );
+        Ok(Some("41".to_owned()))
+    }
+
+    fn output_since(&self, handle: &str, cursor: &str) -> Result<String, AppError> {
+        assert_eq!(cursor, "41");
+        let pane = self.panes.iter().find(|(name, _, _)| *name == handle);
+        match pane.unwrap().2 {
+            "unreadable" => Err(AppError::Transient("orca went away".to_owned())),
+            printed => Ok(printed.to_owned()),
+        }
+    }
+}
+
+const FIRST_ID: &str = "b8e5cde8-b574-4424-955f-33624ddffb09";
+const SECOND_ID: &str = "48ac712e-185c-402a-b9df-aca95660839f";
+
 #[test]
-fn tui_l_shortcut_probes_and_requires_confirmation_before_reload() {
-    let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
-    let mut app = App::new(vec![], TuiOptions::default(), ScoringConfig::default(), now);
+fn bulk_reload_continues_each_pane_in_its_own_conversation() {
+    let client = TalkingOrcaClient::new(vec![
+        (
+            "term_a",
+            "antigravity",
+            "Resume with -c (or command below):\nagy --conversation=b8e5cde8-b574-4424-955f-33624ddffb09\n~/repo",
+        ),
+        // Wrapped by a narrow pane, after an older ID quoted in the chat.
+        (
+            "term_b",
+            "antigravity",
+            "agy --conversation=b8e5cde8-b574-4424-955f-33624ddffb09\nagy --conversa\ntion=48ac712e-185c-402a-b9\ndf-aca95660839f\n~/repo",
+        ),
+        ("term_empty", "antigravity", "~/repo"),
+        ("term_lost", "antigravity", "unreadable"),
+        ("term_other", "claude", ""),
+    ]);
+    let handles = [
+        "term_a",
+        "term_b",
+        "term_empty",
+        "term_lost",
+        "term_other",
+        "term_gone",
+    ];
 
-    let action = map_key_event(press_key(KeyCode::Char('l')), &app.mode).expect("l action");
-    assert_eq!(action, Action::RequestOrcaReload);
-    assert_eq!(app.handle_action(action), Some(BgCommand::ProbeOrcaReload));
-    assert_eq!(app.mode, InputMode::Normal);
+    let results = reload_orca_panes(
+        &client,
+        ProviderKind::Agy,
+        &handles,
+        false,
+        Duration::from_millis(100),
+    )
+    .unwrap();
 
-    app.apply_event(BgEvent::OrcaReloadCandidate {
-        handle: "term_user_1".to_owned(),
-        title: "Interactive Dev".to_owned(),
-        workspace_path: Some("C:/repo/main".to_owned()),
-        agent_identity: Some("antigravity".to_owned()),
-        resume_command: "agy -c".to_owned(),
-    });
-    assert!(matches!(app.mode, InputMode::ConfirmOrcaReload { .. }));
-
-    let modal_text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
-    assert!(modal_text.contains("Confirm Orca Reload"));
-    assert!(modal_text.contains("term_user_1"));
-    assert!(modal_text.contains("agy -c"));
-    assert!(modal_text.contains("[y/N]"));
-
-    let cancel = map_key_event(press_key(KeyCode::Char('n')), &app.mode).expect("cancel");
-    assert_eq!(app.handle_action(cancel), None);
-    assert_eq!(app.mode, InputMode::Normal);
-
-    app.apply_event(BgEvent::OrcaReloadCandidate {
-        handle: "term_user_1".to_owned(),
-        title: "Interactive Dev".to_owned(),
-        workspace_path: Some("C:/repo/main".to_owned()),
-        agent_identity: Some("antigravity".to_owned()),
-        resume_command: "agy -c".to_owned(),
-    });
-    let confirm = map_key_event(press_key(KeyCode::Char('y')), &app.mode).expect("confirm");
+    let succeeded: Vec<bool> = results.iter().map(Result::is_ok).collect();
+    assert_eq!(succeeded, [true, true, true, false, false, false]);
     assert_eq!(
-        app.handle_action(confirm),
-        Some(BgCommand::ConfirmOrcaReload {
-            handle: "term_user_1".to_owned(),
-        })
+        client.sent_to("term_a"),
+        [format!("agy --conversation {FIRST_ID}")]
     );
-    assert_eq!(app.mode, InputMode::Normal);
+    assert_eq!(
+        client.sent_to("term_b"),
+        [format!("agy --conversation {SECOND_ID}")]
+    );
+    // Never "latest": that would be the conversation of one of the panes above.
+    assert_eq!(client.sent_to("term_empty"), ["agy"]);
+    assert!(matches!(
+        results[2],
+        Ok(OrcaReloadOutcome::Reloaded {
+            continued: false,
+            ..
+        })
+    ));
+    for untouched in ["term_lost", "term_other", "term_gone"] {
+        assert!(client.sent_to(untouched).is_empty(), "{untouched}");
+    }
+    assert!(
+        !client
+            .exited
+            .lock()
+            .unwrap()
+            .contains(&"term_other".to_owned())
+    );
+}
+
+#[test]
+fn claude_and_codex_panes_also_continue_their_own_conversation() {
+    let cases = [
+        (
+            ProviderKind::Claude,
+            "claude",
+            "Resume this session with:\nclaude --resume 48ac712e-185c-402a-b9df-aca95660839f\n",
+            true,
+            format!("tokshift --provider claude run -- --resume {SECOND_ID}"),
+        ),
+        (
+            ProviderKind::Claude,
+            "claude",
+            "",
+            true,
+            "tokshift --provider claude run".to_owned(),
+        ),
+        (
+            ProviderKind::Codex,
+            "codex",
+            "To continue this session, run codex resume 48ac712e-185c-402a-b9df-aca95660839f",
+            false,
+            format!("codex resume {SECOND_ID}"),
+        ),
+    ];
+    for (provider, agent, printed, via_tokshift, expected) in cases {
+        let client = TalkingOrcaClient::new(vec![("term_a", agent, printed)]);
+        let results = reload_orca_panes(
+            &client,
+            provider,
+            &["term_a"],
+            via_tokshift,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert!(results[0].is_ok());
+        assert_eq!(client.sent_to("term_a"), [expected]);
+    }
 }
 
 #[test]
@@ -786,6 +907,7 @@ fn mode3_reload_orca_pane_aborts_without_sending_resume_when_agent_never_exits()
             caller_handle: None,
             current_workspace: None,
             delay: Duration::from_millis(100),
+            via_tokshift: false,
         },
     )
     .unwrap_err();
@@ -851,6 +973,7 @@ fn mode3_reload_orca_pane_succeeds_once_agent_identity_clears() {
             caller_handle: None,
             current_workspace: Some(Path::new("C:/repo/main")),
             delay: Duration::from_millis(100),
+            via_tokshift: false,
         },
     )
     .unwrap();
@@ -859,6 +982,7 @@ fn mode3_reload_orca_pane_succeeds_once_agent_identity_clears() {
         OrcaReloadOutcome::Reloaded {
             handle: "term_clear".to_owned(),
             resume_command: "agy -c".to_owned(),
+            continued: true,
         }
     );
     assert_eq!(*client.exit_calls.lock().unwrap(), 1);
@@ -912,6 +1036,7 @@ fn mode3_default_orca_reload_delay_is_2000ms_and_polls_agent_identity() {
             caller_handle: None,
             current_workspace: None,
             delay: Duration::from_millis(100),
+            via_tokshift: false,
         },
     )
     .unwrap();

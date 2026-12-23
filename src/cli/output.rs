@@ -335,6 +335,7 @@ pub fn render_switch(
         if let Some(OrcaReloadOutcome::Reloaded {
             handle,
             resume_command,
+            ..
         }) = &report.orca_reload
         {
             writeln!(out, "Reloaded Orca pane {handle} with `{resume_command}`.")?;
