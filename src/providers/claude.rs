@@ -26,6 +26,12 @@ use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
 
 /// macOS Keychain service name used by Claude Code.
 pub const CLAUDE_KEYRING_SERVICE: &str = "Claude Code-credentials";
+/// Standard Claude Code configuration directory environment variable.
+pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+/// Orca environment variable pointing directly to the active Claude Code profile directory.
+pub const ORCA_CLAUDE_CONFIG_DIR_ENV: &str = "ORCA_CLAUDE_CONFIG_DIR";
+/// Orca environment variable pointing to the file that records the active Claude profile directory.
+pub const ORCA_CLAUDE_PROFILE_POINTER_ENV: &str = "ORCA_CLAUDE_PROFILE_POINTER";
 /// Top-level JSON key inside `.credentials.json` holding OAuth tokens.
 pub const CLAUDE_OAUTH_KEY: &str = "claudeAiOauth";
 /// Top-level JSON key inside `~/.claude.json` holding active account metadata.
@@ -42,6 +48,10 @@ const EXPIRES_AT_KEY: &str = "expiresAt";
 const EMAIL_ADDRESS_KEY: &str = "emailAddress";
 const ACCOUNT_UUID_KEY: &str = "accountUuid";
 const ORGANIZATION_UUID_KEY: &str = "organizationUuid";
+
+const ORCA_SELECTED_HOST_SEGMENTS: [&str; 3] = ["orca", "claude-profiles", "selected-host"];
+const MAX_ORCA_POINTER_BYTES: u64 = 16 * 1024;
+const MAX_CREDS_PEEK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Claude Code provider metadata and capability matrix.
 #[derive(Debug, Default, Clone, Copy)]
@@ -150,6 +160,187 @@ pub fn resolve_claude_paths(
     Ok((creds_path, claude_json_path))
 }
 
+/// Resolved Claude Code credential paths together with the effective config
+/// directory override (if any) used to derive macOS Keychain service names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedClaudePaths {
+    pub creds_path: PathBuf,
+    pub claude_json_path: PathBuf,
+    pub effective_config_dir: Option<PathBuf>,
+}
+
+/// Resolves the Orca Claude profile pointer file path.
+///
+/// Honors `ORCA_CLAUDE_PROFILE_POINTER` when non-empty after trimming whitespace;
+/// otherwise falls back to `<config_dir>/orca/claude-profiles/selected-host`.
+pub fn resolve_orca_pointer_path(
+    pointer_env: Option<&OsStr>,
+    config_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = non_empty_config_dir(pointer_env) {
+        return Some(explicit);
+    }
+    let mut path = config_dir?;
+    for segment in ORCA_SELECTED_HOST_SEGMENTS {
+        path.push(segment);
+    }
+    Some(path)
+}
+
+/// Resolves Claude Code paths with Orca profile awareness.
+///
+/// Precedence:
+/// 1. `claude_config_dir` (`CLAUDE_CONFIG_DIR`, if non-empty after trim) — always wins.
+/// 2. `orca_config_dir` (`ORCA_CLAUDE_CONFIG_DIR`, if non-empty after trim) — direct override.
+/// 3. `orca_pointer_path` (e.g. `ORCA_CLAUDE_PROFILE_POINTER` or
+///    `<config_dir>/orca/claude-profiles/selected-host`) — selected only when it points
+///    to an existing absolute directory whose `.credentials.json` exists and is strictly
+///    fresher than `<home>/.claude/.credentials.json` (or when the default file is absent).
+/// 4. Default `<home>/.claude/.credentials.json` and `<home>/.claude.json`.
+pub fn resolve_claude_paths_with_orca(
+    claude_config_dir: Option<&OsStr>,
+    orca_config_dir: Option<&OsStr>,
+    orca_pointer_path: Option<&Path>,
+    home: Option<PathBuf>,
+) -> Result<ResolvedClaudePaths, AppError> {
+    if let Some(base) = non_empty_config_dir(claude_config_dir) {
+        return Ok(paths_for_config_dir(base));
+    }
+
+    if let Some(base) = non_empty_config_dir(orca_config_dir) {
+        return Ok(paths_for_config_dir(base));
+    }
+
+    let orca_dir = orca_pointer_path.and_then(read_orca_profile_pointer);
+
+    let Some(home) = home else {
+        if let Some(dir) = orca_dir
+            && dir.join(".credentials.json").is_file()
+        {
+            return Ok(paths_for_config_dir(dir));
+        }
+        return Err(AppError::NotFound(
+            "could not determine home directory for Claude Code".to_owned(),
+        ));
+    };
+
+    let default_creds = home.join(".claude").join(".credentials.json");
+    let mut default_claude_json = home;
+    default_claude_json.push(".claude.json");
+
+    if let Some(dir) = orca_dir {
+        let orca_creds = dir.join(".credentials.json");
+        if orca_creds.is_file() {
+            let select_orca = if default_creds.is_file() {
+                is_orca_credentials_strictly_fresher(&orca_creds, &default_creds)
+            } else {
+                true
+            };
+            if select_orca {
+                tracing::debug!(
+                    orca_dir = %dir.display(),
+                    "selected Orca Claude profile directory via pointer file"
+                );
+                return Ok(paths_for_config_dir(dir));
+            }
+        }
+    }
+
+    Ok(ResolvedClaudePaths {
+        creds_path: default_creds,
+        claude_json_path: default_claude_json,
+        effective_config_dir: None,
+    })
+}
+
+fn non_empty_config_dir(raw: Option<&OsStr>) -> Option<PathBuf> {
+    let val = raw?;
+    match val.to_str() {
+        Some(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        }
+        None => (!val.is_empty()).then(|| PathBuf::from(val)),
+    }
+}
+
+fn paths_for_config_dir(base: PathBuf) -> ResolvedClaudePaths {
+    ResolvedClaudePaths {
+        creds_path: base.join(".credentials.json"),
+        claude_json_path: base.join(".claude.json"),
+        effective_config_dir: Some(base),
+    }
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if u64::try_from(buf.len()).ok()? > max_bytes {
+        tracing::debug!(
+            path = %path.display(),
+            max_bytes,
+            "ignoring oversized file during Orca Claude profile discovery"
+        );
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_orca_profile_pointer(pointer_path: &Path) -> Option<PathBuf> {
+    let raw = read_bounded_utf8(pointer_path, MAX_ORCA_POINTER_BYTES)?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        tracing::debug!(
+            path = %pointer_path.display(),
+            "ignoring empty or malformed Orca Claude profile pointer"
+        );
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() || !candidate.is_dir() {
+        tracing::debug!(
+            path = %pointer_path.display(),
+            "ignoring non-absolute or missing Orca Claude profile directory"
+        );
+        return None;
+    }
+    Some(candidate)
+}
+
+fn read_credentials_expires_at(path: &Path) -> Option<i64> {
+    let raw = read_bounded_utf8(path, MAX_CREDS_PEEK_BYTES)?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value.get(CLAUDE_OAUTH_KEY)?.get(EXPIRES_AT_KEY)?.as_i64()
+}
+
+fn is_orca_credentials_strictly_fresher(orca_creds: &Path, default_creds: &Path) -> bool {
+    if let (Some(orca_exp), Some(default_exp)) = (
+        read_credentials_expires_at(orca_creds),
+        read_credentials_expires_at(default_creds),
+    ) {
+        return orca_exp > default_exp;
+    }
+
+    let orca_mtime = std::fs::metadata(orca_creds)
+        .and_then(|m| m.modified())
+        .ok();
+    let default_mtime = std::fs::metadata(default_creds)
+        .and_then(|m| m.modified())
+        .ok();
+    match (orca_mtime, default_mtime) {
+        (Some(orca), Some(default)) => orca > default,
+        _ => false,
+    }
+}
+
 /// Derives the macOS Keychain service name used by Claude Code.
 ///
 /// When `config_dir` (e.g. `CLAUDE_CONFIG_DIR`) is present and non-empty after
@@ -227,28 +418,45 @@ fn encode_credentials_for_backend(
 
 impl ClaudeCredentialStore {
     /// Constructs a store targeting the platform's default Claude Code locations,
-    /// honoring `CLAUDE_CONFIG_DIR` when set and non-empty.
+    /// honoring `CLAUDE_CONFIG_DIR`, `ORCA_CLAUDE_CONFIG_DIR`, and Orca's active
+    /// Claude profile pointer (`ORCA_CLAUDE_PROFILE_POINTER` or
+    /// `<config_dir>/orca/claude-profiles/selected-host`).
     pub fn default_paths() -> Result<Self, AppError> {
-        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
-        let (creds_path, claude_json_path) =
-            resolve_claude_paths(config_dir.as_deref(), dirs::home_dir())?;
+        let claude_config_dir = std::env::var_os(CLAUDE_CONFIG_DIR_ENV);
+        let orca_config_dir = std::env::var_os(ORCA_CLAUDE_CONFIG_DIR_ENV);
+        let orca_pointer_env = std::env::var_os(ORCA_CLAUDE_PROFILE_POINTER_ENV);
+        let orca_pointer_path =
+            resolve_orca_pointer_path(orca_pointer_env.as_deref(), dirs::config_dir());
+
+        let resolved = resolve_claude_paths_with_orca(
+            claude_config_dir.as_deref(),
+            orca_config_dir.as_deref(),
+            orca_pointer_path.as_deref(),
+            dirs::home_dir(),
+        )?;
 
         #[cfg(target_os = "macos")]
         {
-            drop(creds_path);
-            let service = claude_keychain_service(config_dir.as_deref());
+            let service = claude_keychain_service(
+                resolved
+                    .effective_config_dir
+                    .as_deref()
+                    .map(Path::as_os_str),
+            );
             let user = resolve_macos_keychain_user();
             Ok(Self {
                 backend: CredentialBackend::Keychain { service, user },
-                claude_json_path,
+                claude_json_path: resolved.claude_json_path,
             })
         }
 
         #[cfg(not(target_os = "macos"))]
         {
             Ok(Self {
-                backend: CredentialBackend::File { creds_path },
-                claude_json_path,
+                backend: CredentialBackend::File {
+                    creds_path: resolved.creds_path,
+                },
+                claude_json_path: resolved.claude_json_path,
             })
         }
     }
@@ -1041,5 +1249,19 @@ mod tests {
         };
         let result = build_next_oauth_account(None, &account_id, &both_envelope);
         assert_eq!(Value::Object(result), current);
+    }
+
+    #[test]
+    fn read_orca_profile_pointer_rejects_oversized_and_non_utf8_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let oversized = dir.path().join("oversized-pointer");
+        let limit = usize::try_from(MAX_ORCA_POINTER_BYTES).expect("fits usize");
+        std::fs::write(&oversized, vec![b'a'; limit + 1]).expect("write oversized");
+        assert!(read_orca_profile_pointer(&oversized).is_none());
+
+        let invalid_utf8 = dir.path().join("non-utf8-pointer");
+        std::fs::write(&invalid_utf8, [0xFF, 0xFE, 0x00]).expect("write invalid utf8");
+        assert!(read_orca_profile_pointer(&invalid_utf8).is_none());
     }
 }

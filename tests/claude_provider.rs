@@ -20,8 +20,9 @@ use tokshift::infra::crypto::{InMemoryKeyProvider, MASTER_KEY_LEN, MasterKey};
 use tokshift::providers::claude::{
     CLAUDE_KEYRING_SERVICE, CLAUDE_OAUTH_ACCOUNT_META_KEY, CLAUDE_OAUTH_KEY, ClaudeCredentialStore,
     ClaudeProvider, LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY, NoopClaudeRefresher,
-    claude_keychain_service, claude_placeholder_account_id, resolve_claude_keychain_user,
-    resolve_claude_paths,
+    ResolvedClaudePaths, claude_keychain_service, claude_placeholder_account_id,
+    resolve_claude_keychain_user, resolve_claude_paths, resolve_claude_paths_with_orca,
+    resolve_orca_pointer_path,
 };
 use tokshift::providers::{AccountProvider, IdeSyncSupport, OAuthSupport, QuotaSupport};
 
@@ -1111,4 +1112,376 @@ fn claude_placeholder_account_id_falls_back_to_legacy_meta_when_current_meta_is_
         ..CredentialEnvelope::default()
     };
     assert!(claude_placeholder_account_id(&neither).is_none());
+}
+
+fn write_claude_creds_with_expiry(dir: &Path, expires_at: Option<i64>) -> PathBuf {
+    fs::create_dir_all(dir).expect("create creds dir");
+    let creds_path = dir.join(".credentials.json");
+    let oauth = match expires_at {
+        Some(ms) => json!({
+            "accessToken": "sk-ant-oat-test",
+            "refreshToken": "sk-ant-ort-test",
+            "expiresAt": ms
+        }),
+        None => json!({
+            "accessToken": "sk-ant-oat-test",
+            "refreshToken": "sk-ant-ort-test"
+        }),
+    };
+    TestEnv::write_json(&creds_path, &json!({ "claudeAiOauth": oauth }));
+    creds_path
+}
+
+fn set_file_mtime_offset(path: &Path, secs_ago: u64) {
+    let ts = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(secs_ago))
+        .expect("valid system time");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open file for set_modified");
+    file.set_modified(ts).expect("set_modified");
+}
+
+#[test]
+fn resolve_orca_pointer_path_prefers_env_over_config_dir() {
+    let config_dir = PathBuf::from("/fake/config");
+    let explicit = OsStr::new("/explicit/orca/pointer");
+
+    assert_eq!(
+        resolve_orca_pointer_path(Some(explicit), Some(config_dir.clone())),
+        Some(PathBuf::from(explicit))
+    );
+    assert_eq!(
+        resolve_orca_pointer_path(
+            Some(OsStr::new("  /trimmed/pointer  ")),
+            Some(config_dir.clone())
+        ),
+        Some(PathBuf::from("/trimmed/pointer"))
+    );
+    assert_eq!(
+        resolve_orca_pointer_path(Some(OsStr::new("   ")), Some(config_dir.clone())),
+        Some(
+            config_dir
+                .join("orca")
+                .join("claude-profiles")
+                .join("selected-host")
+        )
+    );
+    assert_eq!(
+        resolve_orca_pointer_path(None, Some(config_dir.clone())),
+        Some(
+            config_dir
+                .join("orca")
+                .join("claude-profiles")
+                .join("selected-host")
+        )
+    );
+    assert_eq!(resolve_orca_pointer_path(None, None), None);
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_claude_config_dir_beats_orca_env_and_fresher_pointer() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let explicit_claude = tmp.path().join("explicit-claude");
+    let orca_env_dir = tmp.path().join("orca-env");
+    let orca_pointer_dir = tmp.path().join("orca-pointer");
+    let pointer_file = tmp.path().join("selected-host");
+
+    write_claude_creds_with_expiry(&home.join(".claude"), Some(1_000));
+    write_claude_creds_with_expiry(&orca_pointer_dir, Some(9_999_999));
+    fs::write(&pointer_file, orca_pointer_dir.to_string_lossy().as_bytes()).expect("write pointer");
+
+    let resolved = resolve_claude_paths_with_orca(
+        Some(explicit_claude.as_os_str()),
+        Some(orca_env_dir.as_os_str()),
+        Some(&pointer_file),
+        Some(home),
+    )
+    .expect("resolve with explicit CLAUDE_CONFIG_DIR");
+
+    assert_eq!(
+        resolved,
+        ResolvedClaudePaths {
+            creds_path: explicit_claude.join(".credentials.json"),
+            claude_json_path: explicit_claude.join(".claude.json"),
+            effective_config_dir: Some(explicit_claude.clone()),
+        }
+    );
+    assert_eq!(
+        claude_keychain_service(
+            resolved
+                .effective_config_dir
+                .as_deref()
+                .map(Path::as_os_str)
+        ),
+        claude_keychain_service(Some(explicit_claude.as_os_str()))
+    );
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_uses_orca_config_dir_when_claude_config_dir_unset_or_blank() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let orca_env_dir = tmp.path().join("orca-env");
+    let orca_pointer_dir = tmp.path().join("orca-pointer");
+    let pointer_file = tmp.path().join("selected-host");
+
+    // Even when default ~/.claude is fresher and orca_env_dir has no files yet,
+    // ORCA_CLAUDE_CONFIG_DIR wins directly when CLAUDE_CONFIG_DIR is unset/blank.
+    write_claude_creds_with_expiry(&home.join(".claude"), Some(9_999_999));
+    write_claude_creds_with_expiry(&orca_pointer_dir, Some(9_999_999));
+    fs::write(&pointer_file, orca_pointer_dir.to_string_lossy().as_bytes()).expect("write pointer");
+
+    for claude_env in [None, Some(OsStr::new("")), Some(OsStr::new("  \t\n "))] {
+        let resolved = resolve_claude_paths_with_orca(
+            claude_env,
+            Some(orca_env_dir.as_os_str()),
+            Some(&pointer_file),
+            Some(home.clone()),
+        )
+        .expect("resolve with ORCA_CLAUDE_CONFIG_DIR");
+
+        assert_eq!(
+            resolved,
+            ResolvedClaudePaths {
+                creds_path: orca_env_dir.join(".credentials.json"),
+                claude_json_path: orca_env_dir.join(".claude.json"),
+                effective_config_dir: Some(orca_env_dir.clone()),
+            }
+        );
+        assert_eq!(
+            claude_keychain_service(
+                resolved
+                    .effective_config_dir
+                    .as_deref()
+                    .map(Path::as_os_str)
+            ),
+            claude_keychain_service(Some(orca_env_dir.as_os_str()))
+        );
+    }
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_pointer_selects_strictly_fresher_orca_profile() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let orca_dir = tmp.path().join("orca-profile");
+    let pointer_file = tmp.path().join("selected-host");
+
+    write_claude_creds_with_expiry(&home.join(".claude"), Some(1_700_000_000_000));
+    write_claude_creds_with_expiry(&orca_dir, Some(1_700_003_600_000));
+    fs::write(&pointer_file, orca_dir.to_string_lossy().as_bytes()).expect("write pointer");
+
+    let resolved = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home))
+        .expect("resolve fresher Orca profile");
+
+    assert_eq!(
+        resolved,
+        ResolvedClaudePaths {
+            creds_path: orca_dir.join(".credentials.json"),
+            claude_json_path: orca_dir.join(".claude.json"),
+            effective_config_dir: Some(orca_dir.clone()),
+        }
+    );
+    assert_eq!(
+        claude_keychain_service(
+            resolved
+                .effective_config_dir
+                .as_deref()
+                .map(Path::as_os_str)
+        ),
+        claude_keychain_service(Some(orca_dir.as_os_str()))
+    );
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_pointer_keeps_default_when_older_or_tied() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let orca_dir = tmp.path().join("orca-profile");
+    let pointer_file = tmp.path().join("selected-host");
+    let expected_default = ResolvedClaudePaths {
+        creds_path: home.join(".claude").join(".credentials.json"),
+        claude_json_path: home.join(".claude.json"),
+        effective_config_dir: None,
+    };
+
+    fs::write(&pointer_file, orca_dir.to_string_lossy().as_bytes()).expect("write pointer");
+
+    // Strictly older Orca expiresAt -> keeps ~/.claude.
+    write_claude_creds_with_expiry(&home.join(".claude"), Some(2_000_000_000_000));
+    write_claude_creds_with_expiry(&orca_dir, Some(1_000_000_000_000));
+    let older = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+        .expect("older Orca profile falls back to default");
+    assert_eq!(older, expected_default);
+    assert_eq!(
+        claude_keychain_service(older.effective_config_dir.as_deref().map(Path::as_os_str)),
+        CLAUDE_KEYRING_SERVICE
+    );
+
+    // Tied expiresAt -> keeps ~/.claude.
+    write_claude_creds_with_expiry(&orca_dir, Some(2_000_000_000_000));
+    let tied = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home))
+        .expect("tied Orca profile keeps default");
+    assert_eq!(tied, expected_default);
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_pointer_selects_orca_when_default_missing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let orca_dir = tmp.path().join("orca-profile");
+    let pointer_file = tmp.path().join("selected-host");
+
+    write_claude_creds_with_expiry(&orca_dir, Some(1_700_000_000_000));
+    fs::write(&pointer_file, orca_dir.to_string_lossy().as_bytes()).expect("write pointer");
+
+    let resolved_with_home =
+        resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+            .expect("select Orca when ~/.claude/.credentials.json is absent");
+    assert_eq!(
+        resolved_with_home,
+        ResolvedClaudePaths {
+            creds_path: orca_dir.join(".credentials.json"),
+            claude_json_path: orca_dir.join(".claude.json"),
+            effective_config_dir: Some(orca_dir.clone()),
+        }
+    );
+
+    // Also works when home cannot be determined, as long as Orca profile has credentials.
+    let resolved_without_home =
+        resolve_claude_paths_with_orca(None, None, Some(&pointer_file), None)
+            .expect("select Orca even when home is unavailable");
+    assert_eq!(resolved_without_home, resolved_with_home);
+
+    // When neither default nor Orca has .credentials.json, fall back to ~/.claude.
+    fs::remove_file(orca_dir.join(".credentials.json")).expect("remove orca creds");
+    let fallback =
+        resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+            .expect("fall back to default when neither creds file exists");
+    assert_eq!(
+        fallback,
+        ResolvedClaudePaths {
+            creds_path: home.join(".claude").join(".credentials.json"),
+            claude_json_path: home.join(".claude.json"),
+            effective_config_dir: None,
+        }
+    );
+
+    // When home is also missing and Orca has no .credentials.json, return NotFound.
+    let err = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), None)
+        .expect_err("missing home and missing Orca creds must fail");
+    assert!(matches!(err, AppError::NotFound(_)));
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_handles_bom_whitespace_and_invalid_pointer_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let orca_dir = tmp.path().join("orca-profile");
+    let pointer_file = tmp.path().join("selected-host");
+    let regular_file = tmp.path().join("not-a-dir.txt");
+    fs::write(&regular_file, b"hello").expect("write regular file");
+
+    write_claude_creds_with_expiry(&orca_dir, Some(1_700_000_000_000));
+
+    let expected_default = ResolvedClaudePaths {
+        creds_path: home.join(".claude").join(".credentials.json"),
+        claude_json_path: home.join(".claude.json"),
+        effective_config_dir: None,
+    };
+
+    // Valid path wrapped in UTF-8 BOM + whitespace + CRLF is trimmed cleanly.
+    let bom_payload = format!("\u{feff}   {}  \r\n", orca_dir.display());
+    fs::write(&pointer_file, bom_payload.as_bytes()).expect("write BOM pointer");
+    let resolved_bom =
+        resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+            .expect("BOM + whitespace pointer should succeed");
+    assert_eq!(
+        resolved_bom,
+        ResolvedClaudePaths {
+            creds_path: orca_dir.join(".credentials.json"),
+            claude_json_path: orca_dir.join(".claude.json"),
+            effective_config_dir: Some(orca_dir.clone()),
+        }
+    );
+
+    // Missing pointer file -> falls back cleanly.
+    let missing_pointer = tmp.path().join("does-not-exist");
+    assert_eq!(
+        resolve_claude_paths_with_orca(None, None, Some(&missing_pointer), Some(home.clone()))
+            .expect("missing pointer falls back"),
+        expected_default
+    );
+
+    // Invalid pointer payloads -> all fall back cleanly without errors.
+    let non_existent_abs = tmp.path().join("no-such-dir");
+    let orca_str = orca_dir.to_string_lossy().into_owned();
+    let invalid_cases: Vec<(&str, String)> = vec![
+        ("empty", String::new()),
+        ("whitespace-only", "   \r\n\t ".to_owned()),
+        ("bom-only", "\u{feff} \r\n".to_owned()),
+        ("relative-path", "relative/orca/profile".to_owned()),
+        (
+            "non-existent-dir",
+            non_existent_abs.to_string_lossy().into_owned(),
+        ),
+        (
+            "regular-file-not-dir",
+            regular_file.to_string_lossy().into_owned(),
+        ),
+        ("embedded-nul", format!("{orca_str}\0extra")),
+        ("embedded-lf", format!("{orca_str}\n{orca_str}")),
+        ("embedded-cr", format!("{orca_str}\r{orca_str}")),
+        ("embedded-tab", format!("{orca_str}\textra")),
+    ];
+
+    for (label, content) in invalid_cases {
+        fs::write(&pointer_file, content.as_bytes()).expect("write invalid pointer");
+        let resolved =
+            resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+                .expect("invalid pointer must fall back without error");
+        assert_eq!(
+            resolved, expected_default,
+            "invalid pointer case '{label}' must fall back to ~/.claude"
+        );
+    }
+}
+
+#[test]
+fn resolve_claude_paths_with_orca_falls_back_to_mtime_when_expires_at_missing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let orca_dir = tmp.path().join("orca-profile");
+    let pointer_file = tmp.path().join("selected-host");
+
+    let default_creds = write_claude_creds_with_expiry(&home.join(".claude"), None);
+    let orca_creds = write_claude_creds_with_expiry(&orca_dir, None);
+    fs::write(&pointer_file, orca_dir.to_string_lossy().as_bytes()).expect("write pointer");
+
+    // Orca file strictly newer mtime -> selects Orca dir.
+    set_file_mtime_offset(&default_creds, 120);
+    set_file_mtime_offset(&orca_creds, 10);
+    let newer = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+        .expect("newer mtime selects Orca");
+    assert_eq!(newer.effective_config_dir, Some(orca_dir.clone()));
+    assert_eq!(newer.creds_path, orca_creds);
+
+    // Orca file strictly older mtime -> keeps ~/.claude.
+    set_file_mtime_offset(&default_creds, 10);
+    set_file_mtime_offset(&orca_creds, 120);
+    let older = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+        .expect("older mtime keeps default");
+    assert_eq!(older.effective_config_dir, None);
+    assert_eq!(older.creds_path, default_creds);
+
+    // Mixed: one file has expiresAt and the other lacks it -> falls back to mtime.
+    write_claude_creds_with_expiry(&orca_dir, Some(1_700_000_000_000));
+    set_file_mtime_offset(&default_creds, 120);
+    set_file_mtime_offset(&orca_creds, 10);
+    let mixed = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home))
+        .expect("mixed expiresAt falls back to mtime");
+    assert_eq!(mixed.effective_config_dir, Some(orca_dir));
 }
