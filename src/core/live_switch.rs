@@ -22,6 +22,7 @@ use crate::infra::fs::{resolve_binary_with_fallbacks, scrub_sensitive_env};
 use crate::infra::orca::{
     OrcaClient, OrcaTerminal, run_command_with_timeout, validate_orca_terminal_handle,
 };
+use crate::providers::orca_claude::OrcaClaudeAccounts;
 
 /// Default timeout when querying `agy server status`.
 pub const DEFAULT_SERVER_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -433,6 +434,11 @@ pub fn launch_provider_command(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     scrub_sensitive_env(&mut cmd);
+    if provider == ProviderKind::Claude
+        && let Some(orca) = OrcaClaudeAccounts::detect()
+    {
+        orca.use_selected_account(&mut cmd);
+    }
 
     let status = cmd.status()?;
     Ok(exit_status_to_exit_code(status))

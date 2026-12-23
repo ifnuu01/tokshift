@@ -8,6 +8,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod oauth_refresh;
+pub mod orca_claude;
 
 use serde::{Deserialize, Serialize};
 

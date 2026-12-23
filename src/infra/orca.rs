@@ -192,6 +192,12 @@ pub trait OrcaClient: Send + Sync {
     }
 }
 
+/// Mockable boundary for choosing which managed account Orca starts agents with.
+pub trait OrcaAccountSelector: Send + Sync {
+    /// Selects a Claude account by its Orca id (or `system`).
+    fn select_claude_account(&self, orca_id: &str) -> Result<(), AppError>;
+}
+
 /// Production [`OrcaClient`] backed by the `orca` CLI executable in `PATH`.
 #[derive(Debug, Clone)]
 pub struct CliOrcaClient {
@@ -253,6 +259,38 @@ impl CliOrcaClient {
             check_orca_ok_envelope(&value, "terminal send")?;
         }
 
+        Ok(())
+    }
+}
+
+impl OrcaAccountSelector for CliOrcaClient {
+    fn select_claude_account(&self, orca_id: &str) -> Result<(), AppError> {
+        let safe_id = validate_orca_terminal_handle(orca_id)?;
+        let binary = resolve_binary_in_path("orca")?;
+        let mut cmd = Command::new(binary);
+        cmd.args([
+            "account",
+            "select",
+            "--agent",
+            "claude",
+            "--account",
+            safe_id,
+            "--json",
+        ]);
+        scrub_sensitive_env(&mut cmd);
+
+        let output = run_command_with_timeout(&mut cmd, self.timeout)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let cleaned = stdout.trim_start_matches('\u{FEFF}').trim();
+        if let Ok(value) = serde_json::from_str::<Value>(cleaned) {
+            check_orca_ok_envelope(&value, "account select")?;
+        }
+        if !output.status.success() {
+            let clean_err = sanitize_stderr(&output.stderr);
+            return Err(AppError::Transient(format!(
+                "Orca could not switch the Claude account; check that Orca is open and try again: {clean_err}"
+            )));
+        }
         Ok(())
     }
 }

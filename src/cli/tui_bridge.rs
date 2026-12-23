@@ -86,22 +86,32 @@ where
     Some(result)
 }
 
-/// Builds initial TUI state, spawns the bounded background worker, and runs the TUI.
-pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
-    super::commands::recover_stale_inspect_swap_if_needed(ProviderKind::Agy, paths, None);
-
-    let config = load_config_or_default(paths)?;
-    let (accounts, running_pids) = load_snapshot(provider, paths, &config)?;
-
+fn build_app(
+    cli: &Cli,
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    config: &AppConfig,
+) -> Result<App> {
+    let (accounts, running_pids) = load_snapshot(provider, paths, config)?;
     let options = TuiOptions {
         ascii: cli.ascii || config.tui.ascii_mode,
         no_color: !cli.use_color(),
         active_provider: provider,
         force: cli.force,
     };
-
     let mut app = App::new(accounts, options, config.scoring.clone(), Utc::now());
     app.running_pids = running_pids;
+    app.claude_managed_by_orca =
+        super::commands::orca_claude_accounts(ProviderKind::Claude).is_some();
+    Ok(app)
+}
+
+/// Builds initial TUI state, spawns the bounded background worker, and runs the TUI.
+pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
+    super::commands::recover_stale_inspect_swap_if_needed(ProviderKind::Agy, paths, None);
+
+    let config = load_config_or_default(paths)?;
+    let app = build_app(cli, provider, paths, &config)?;
 
     let (cmd_tx, mut cmd_rx, event_tx, event_rx) = crate::tui::bg_channels();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1273,11 +1283,14 @@ async fn handle_switch(
         } else {
             None
         };
-        let (severity, message) = format_switch_banner(
+        let (severity, mut message) = format_switch_banner(
             &outcome.account_id,
             server_reload.as_ref(),
             &outcome.warnings,
         );
+        if let Some(note) = &outcome.note {
+            let _ = write!(message, ". {note}");
+        }
         let snapshot = load_snapshot(provider, &paths, &config).ok();
         Ok::<_, anyhow::Error>((severity, message, snapshot))
     })
@@ -1458,6 +1471,7 @@ async fn handle_delete(
 ) -> BgEvent {
     let target_clone = target_id.clone();
     let res = spawn_blocking(move || -> Result<()> {
+        super::commands::ensure_removable(provider, &target_clone)?;
         let vault = open_vault(&paths)?;
         let cache = open_cache(&paths, &config);
         super::commands::remove_account_and_cache(&vault, &cache, provider, &target_clone)?;
@@ -1689,9 +1703,17 @@ async fn handle_add_cli_account(
     paths: RuntimePaths,
     config: AppConfig,
 ) -> BgEvent {
-    let res = spawn_blocking(move || -> Result<(AccountId, UiSnapshot)> {
+    let res = spawn_blocking(move || -> Result<(String, UiSnapshot)> {
         let vault = open_vault(&paths)?;
         let now = Utc::now();
+        if let Some(orca) = super::commands::orca_claude_accounts(provider) {
+            let ids = super::commands::capture_orca_claude_accounts(&vault, &orca, now)?;
+            let snapshot = load_snapshot(provider, &paths, &config)?;
+            return Ok((
+                format!("{} Claude account(s) ready from Orca.", ids.len()),
+                snapshot,
+            ));
+        }
         let id = match provider {
             ProviderKind::Claude => {
                 let store = ClaudeCredentialStore::default_paths()?;
@@ -1706,18 +1728,18 @@ async fn handle_add_cli_account(
             }
         };
         let snapshot = load_snapshot(provider, &paths, &config)?;
-        Ok((id, snapshot))
+        Ok((
+            format!("Added account {id} (imported active {provider} session)."),
+            snapshot,
+        ))
     })
     .await;
 
     match res {
-        Ok(Ok((id, (accounts, running_pids)))) => BgEvent::StateReloaded {
+        Ok(Ok((message, (accounts, running_pids)))) => BgEvent::StateReloaded {
             accounts,
             running_pids,
-            message: Some((
-                BannerSeverity::Success,
-                format!("Added account {id} (imported active {provider} session)."),
-            )),
+            message: Some((BannerSeverity::Success, message)),
         },
         Ok(Err(err)) => BgEvent::ActionError {
             account_id: None,

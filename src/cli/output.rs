@@ -321,6 +321,11 @@ pub fn render_switch(
         writeln!(out, "warning: {warning}")?;
     }
     if !cli.silent
+        && let Some(note) = &outcome.note
+    {
+        writeln!(out, "{note}")?;
+    }
+    if !cli.silent
         && let Some(report) = live_switch
     {
         if let Some(ServerReloadOutcome::Reloaded { forced }) = &report.server_reload {

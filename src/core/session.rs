@@ -17,10 +17,15 @@ use super::{AccountId, AppError, CredentialEnvelope, ProviderKind, TokenHealth};
 use crate::infra::crypto::KeyProvider;
 use crate::infra::fs as infra_fs;
 use crate::providers::agy::{has_custom_oauth_client_override, is_unified_envelope};
-use crate::providers::claude::{claude_oauth_account_meta, claude_placeholder_account_id};
+use crate::providers::claude::{
+    CLAUDE_REFRESH_EXPIRES_AT_KEY, claude_oauth_account_meta, claude_placeholder_account_id,
+};
 
 /// Reason attached to old-format `agy` accounts that current `agy` builds sign out.
 pub const LEGACY_AGY_REAUTH_REASON: &str = "old agy sign-in format that current agy rejects";
+
+/// Vault-only marker for a refreshed token its owning store could not save.
+pub(crate) const UNSAVED_REFRESH_KEY: &str = "__tokshift_unsaved_refresh";
 
 /// Default threshold below which an access token is proactively refreshed.
 pub const DEFAULT_EXPIRING_SOON_SECS: i64 = 300;
@@ -53,6 +58,16 @@ pub trait CredentialStore: Send + Sync {
         account_id: &AccountId,
         envelope: &CredentialEnvelope,
     ) -> Result<(), AppError>;
+
+    /// Whether this store, rather than the vault, holds the authoritative tokens.
+    fn owns_tokens(&self) -> bool {
+        false
+    }
+
+    /// Takes the native CLI's own token refresh lock, if it has one.
+    fn lock_for_refresh(&self) -> Result<Option<infra_fs::DirLock>, AppError> {
+        Ok(None)
+    }
 }
 
 /// Abstraction over provider OAuth token refresh.
@@ -147,6 +162,8 @@ pub struct SwitchOutcome {
     pub captured_previous: Option<AccountId>,
     pub refreshed: bool,
     pub forced: bool,
+    /// Follow-up worth telling the user about a switch that worked.
+    pub note: Option<String>,
 }
 
 /// Orchestrates lossless, verified account switching.
@@ -281,6 +298,7 @@ impl<'a, K: KeyProvider, C: CredentialStore, R: TokenRefresher> SessionManager<'
             captured_previous,
             refreshed,
             forced,
+            note: None,
         })
     }
 }
@@ -340,7 +358,12 @@ pub(crate) fn capture_active_if_fresher<K: KeyProvider, C: CredentialStore>(
             .and_then(|pid| data.remove(provider, pid));
         if let Some(existing) = data.find_mut(provider, &active_id) {
             let mut modified = removed_placeholder.is_some();
-            if merge_active_envelope(existing, &active.envelope, now) {
+            let merged = if store.owns_tokens() {
+                replace_with_owned_envelope(existing, &active.envelope, now)
+            } else {
+                merge_active_envelope(existing, &active.envelope, now)
+            };
+            if merged {
                 modified = true;
             }
             let candidate_name =
@@ -375,6 +398,37 @@ pub(crate) fn capture_active_if_fresher<K: KeyProvider, C: CredentialStore>(
     })?;
 
     Ok(captured.then_some(active_id))
+}
+
+/// Replaces the vault copy with the tokens of the store that owns them.
+///
+/// The exception is a refreshed token that could not be saved to that store: it is the only
+/// valid one, so it stays until the store holds something newer.
+fn replace_with_owned_envelope(
+    existing: &mut AccountRecord,
+    owned: &CredentialEnvelope,
+    now: DateTime<Utc>,
+) -> bool {
+    let secret = |value: &Option<SecretString>| {
+        value
+            .as_ref()
+            .map(|token| token.expose_secret().to_owned())
+            .map(zeroize::Zeroizing::new)
+    };
+    let current = &existing.envelope;
+    if current.extra.contains_key(UNSAVED_REFRESH_KEY) && current.expiry > owned.expiry {
+        return false;
+    }
+    if secret(&current.access_token) == secret(&owned.access_token)
+        && secret(&current.refresh_token) == secret(&owned.refresh_token)
+        && current.expiry == owned.expiry
+        && current.extra == owned.extra
+    {
+        return false;
+    }
+    existing.envelope = owned.clone();
+    existing.last_updated = now;
+    true
 }
 
 /// Classifies a [`CredentialEnvelope`]'s [`TokenHealth`] relative to `now`.
@@ -440,6 +494,18 @@ pub fn classify_account_health(
     {
         return TokenHealth::NeedsReauth {
             reason: LEGACY_AGY_REAUTH_REASON.to_owned(),
+        };
+    }
+    if provider == ProviderKind::Claude
+        && health == TokenHealth::ExpiredRefreshable
+        && envelope
+            .extra
+            .get(CLAUDE_REFRESH_EXPIRES_AT_KEY)
+            .and_then(Value::as_i64)
+            .is_some_and(|millis| millis <= now.timestamp_millis())
+    {
+        return TokenHealth::NeedsReauth {
+            reason: "the Claude sign-in has expired".to_owned(),
         };
     }
     health

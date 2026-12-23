@@ -27,6 +27,10 @@ pub fn cycle_provider(current: ProviderKind, forward: bool) -> ProviderKind {
 
 /// Default lifetime of a transient status banner.
 pub const BANNER_DURATION: Duration = Duration::from_secs(4);
+/// Warnings and errors stay longer because they usually say what to do next.
+pub const PROBLEM_BANNER_DURATION: Duration = Duration::from_secs(12);
+/// Upper bound for a progress banner; normally the action's result replaces it.
+const PROGRESS_BANNER_DURATION: Duration = Duration::from_secs(600);
 
 /// Visual and provider configuration passed into the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +132,8 @@ pub struct Banner {
     pub message: String,
     pub severity: BannerSeverity,
     pub expires_at: Instant,
+    /// Shown while an action runs and cleared when it reports back.
+    pub is_progress: bool,
 }
 
 /// Commands emitted by the UI thread to the background async worker.
@@ -239,6 +245,8 @@ pub struct App {
     pub mode: InputMode,
     pub banner: Option<Banner>,
     pub running_pids: Vec<u32>,
+    /// Orca owns the Claude sign-ins, so adding an account happens there.
+    pub claude_managed_by_orca: bool,
     pub last_error: Option<String>,
     pub should_quit: bool,
     pub options: TuiOptions,
@@ -268,6 +276,7 @@ impl App {
             mode: InputMode::Normal,
             banner: None,
             running_pids: Vec::new(),
+            claude_managed_by_orca: false,
             last_error: None,
             should_quit: false,
             options,
@@ -328,11 +337,32 @@ impl App {
         message: impl Into<String>,
         now: Instant,
     ) {
+        let duration = match severity {
+            BannerSeverity::Info | BannerSeverity::Success => BANNER_DURATION,
+            BannerSeverity::Warning | BannerSeverity::Error => PROBLEM_BANNER_DURATION,
+        };
         self.banner = Some(Banner {
             message: message.into(),
             severity,
-            expires_at: now + BANNER_DURATION,
+            expires_at: now + duration,
+            is_progress: false,
         });
+    }
+
+    /// Displays a banner that stays until the running action reports back.
+    fn set_progress(&mut self, message: impl Into<String>) {
+        self.banner = Some(Banner {
+            message: message.into(),
+            severity: BannerSeverity::Info,
+            expires_at: Instant::now() + PROGRESS_BANNER_DURATION,
+            is_progress: true,
+        });
+    }
+
+    fn clear_progress(&mut self) {
+        if self.banner.as_ref().is_some_and(|b| b.is_progress) {
+            self.banner = None;
+        }
     }
 
     /// Advances time-based UI state, expiring stale banners.
@@ -392,29 +422,31 @@ impl App {
                 None
             }
             Action::Select => self.request_switch_selected(),
-            Action::SwitchBest => Some(BgCommand::SwitchBest),
+            Action::SwitchBest => {
+                self.set_progress("Finding the account with the most quota left...");
+                Some(BgCommand::SwitchBest)
+            }
             Action::RefreshActive => {
                 self.mark_active_refreshing(true);
+                self.set_progress("Refreshing the active account...");
                 Some(BgCommand::RefreshActive)
             }
             Action::RefreshAll => {
-                if self.options.active_provider != ProviderKind::Agy || self.running_pids.is_empty()
+                if self.options.active_provider == ProviderKind::Agy
+                    && !self.running_pids.is_empty()
                 {
-                    self.mark_all_refreshing(true);
-                    Some(BgCommand::RefreshAll { force_swap: false })
-                } else {
                     self.mode = InputMode::ConfirmGlobalRefresh {
                         running_pids: self.running_pids.clone(),
                     };
-                    None
+                    return None;
                 }
+                self.mark_all_refreshing(true);
+                self.set_progress("Refreshing all accounts...");
+                Some(BgCommand::RefreshAll { force_swap: false })
             }
-            Action::SyncIde => {
-                self.set_banner(BannerSeverity::Info, "Syncing accounts from IDE...");
-                Some(BgCommand::SyncIde)
-            }
+            Action::SyncIde => self.request_ide_sync(),
             Action::RequestOrcaReload => {
-                self.set_banner(BannerSeverity::Info, "Inspecting Orca panes...");
+                self.set_progress("Inspecting Orca panes...");
                 Some(BgCommand::ProbeOrcaReload)
             }
             Action::RequestAdd => {
@@ -711,7 +743,7 @@ impl App {
         match action {
             Action::ConfirmYes => {
                 self.mode = InputMode::Normal;
-                self.set_banner(BannerSeverity::Info, "Reloading Orca pane...");
+                self.set_progress("Reloading Orca pane...");
                 Some(BgCommand::ConfirmOrcaReload { handle })
             }
             Action::ConfirmNo | Action::Quit => {
@@ -755,11 +787,13 @@ impl App {
             Action::ConfirmYes => {
                 self.mode = InputMode::Normal;
                 let msg = if provider == ProviderKind::Agy {
-                    "Running native agy login to add account...".to_owned()
+                    "Finish signing in to agy in your browser...".to_owned()
+                } else if provider == ProviderKind::Claude && self.claude_managed_by_orca {
+                    "Loading Claude accounts from Orca...".to_owned()
                 } else {
                     format!("Importing active {provider} session...")
                 };
-                self.set_banner(BannerSeverity::Info, msg);
+                self.set_progress(msg);
                 Some(BgCommand::AddAccount)
             }
             Action::ConfirmNo | Action::Quit => {
@@ -811,22 +845,35 @@ impl App {
         }
     }
 
+    fn request_ide_sync(&mut self) -> Option<BgCommand> {
+        if self.options.active_provider != ProviderKind::Agy {
+            self.set_banner(
+                BannerSeverity::Info,
+                "Only agy accounts can be synced from the IDE.",
+            );
+            return None;
+        }
+        self.set_progress("Syncing accounts from IDE...");
+        Some(BgCommand::SyncIde)
+    }
+
     fn request_switch_selected(&mut self) -> Option<BgCommand> {
         let selected = self.selected_account()?;
         let id = selected.id.clone();
 
         if selected.token_health.needs_reauth() && !self.options.force {
-            let add_cmd = if self.options.active_provider == ProviderKind::Agy {
-                "tokshift add".to_owned()
-            } else {
-                format!("tokshift --provider {} add", self.options.active_provider)
+            // Offer the fix right away instead of naming a command to run elsewhere.
+            self.set_banner(
+                BannerSeverity::Warning,
+                format!("{id} needs to sign in again before you can switch to it."),
+            );
+            self.mode = InputMode::ConfirmAdd {
+                provider: self.options.active_provider,
             };
-            let msg = format!("{id}: re-login required: run '{add_cmd}' before switching.");
-            self.last_error = Some(msg.clone());
-            self.set_banner(BannerSeverity::Error, msg);
             return None;
         }
 
+        self.set_progress(format!("Switching to {id}..."));
         Some(BgCommand::SwitchAccount(id))
     }
 
@@ -926,6 +973,7 @@ impl App {
                     acc.is_stale = is_stale;
                     acc.is_refreshing = false;
                 }
+                self.clear_progress();
             }
             BgEvent::SwitchCompleted {
                 account_id,
@@ -1058,6 +1106,7 @@ impl App {
         message: Option<(BannerSeverity, String)>,
     ) {
         let previously_selected_id = self.selected_account().map(|a| a.id.clone());
+        self.clear_progress();
         self.accounts = accounts;
         self.running_pids = running_pids;
         self.mark_all_refreshing(false);

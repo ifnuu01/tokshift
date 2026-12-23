@@ -9,6 +9,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
@@ -45,13 +46,21 @@ pub const LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY: &str = "__aisw_claude_oauth
 const ACCESS_TOKEN_KEY: &str = "accessToken";
 const REFRESH_TOKEN_KEY: &str = "refreshToken";
 const EXPIRES_AT_KEY: &str = "expiresAt";
+/// Millisecond timestamp after which the refresh token itself stops working.
+pub(crate) const CLAUDE_REFRESH_EXPIRES_AT_KEY: &str = "refreshTokenExpiresAt";
 const EMAIL_ADDRESS_KEY: &str = "emailAddress";
 const ACCOUNT_UUID_KEY: &str = "accountUuid";
 const ORGANIZATION_UUID_KEY: &str = "organizationUuid";
 
 const ORCA_SELECTED_HOST_SEGMENTS: [&str; 3] = ["orca", "claude-profiles", "selected-host"];
+/// Folder Claude Code creates in its config directory while refreshing tokens.
+const CLAUDE_REFRESH_LOCK_NAME: &str = ".oauth_refresh.lock";
+/// How long to wait for Claude Code to finish with a lock.
+const CLAUDE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Claude Code keeps touching its config lock, so an older one was left by a crash.
+const CLAUDE_CONFIG_LOCK_STALE: Duration = Duration::from_secs(15);
+
 const MAX_ORCA_POINTER_BYTES: u64 = 16 * 1024;
-const MAX_CREDS_PEEK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Claude Code provider metadata and capability matrix.
 #[derive(Debug, Default, Clone, Copy)]
@@ -132,6 +141,7 @@ enum CredentialBackend {
 pub struct ClaudeCredentialStore {
     backend: CredentialBackend,
     claude_json_path: PathBuf,
+    owns_tokens: bool,
 }
 
 /// Resolves Claude Code's `(.credentials.json, .claude.json)` paths.
@@ -190,12 +200,14 @@ pub fn resolve_orca_pointer_path(
 /// Resolves Claude Code paths with Orca profile awareness.
 ///
 /// Precedence:
+/// The first two are skipped when they name an Orca-managed profile while a profile is
+/// selected: Orca sets them once per terminal, so they go stale after a switch.
+///
 /// 1. `claude_config_dir` (`CLAUDE_CONFIG_DIR`, if non-empty after trim) — always wins.
 /// 2. `orca_config_dir` (`ORCA_CLAUDE_CONFIG_DIR`, if non-empty after trim) — direct override.
 /// 3. `orca_pointer_path` (e.g. `ORCA_CLAUDE_PROFILE_POINTER` or
 ///    `<config_dir>/orca/claude-profiles/selected-host`) — selected only when it points
-///    to an existing absolute directory whose `.credentials.json` exists and is strictly
-///    fresher than `<home>/.claude/.credentials.json` (or when the default file is absent).
+///    to an existing absolute directory whose `.credentials.json` exists.
 /// 4. Default `<home>/.claude/.credentials.json` and `<home>/.claude.json`.
 pub fn resolve_claude_paths_with_orca(
     claude_config_dir: Option<&OsStr>,
@@ -203,22 +215,33 @@ pub fn resolve_claude_paths_with_orca(
     orca_pointer_path: Option<&Path>,
     home: Option<PathBuf>,
 ) -> Result<ResolvedClaudePaths, AppError> {
-    if let Some(base) = non_empty_config_dir(claude_config_dir) {
-        return Ok(paths_for_config_dir(base));
+    let selected = orca_pointer_path
+        .and_then(read_orca_profile_pointer)
+        .filter(|dir| dir.join(".credentials.json").is_file());
+    let is_outdated = |dir: &Path| {
+        selected.is_some()
+            && orca_pointer_path
+                .and_then(Path::parent)
+                .is_some_and(|root| is_orca_managed_home(root, dir))
+    };
+
+    for raw in [claude_config_dir, orca_config_dir] {
+        if let Some(base) = non_empty_config_dir(raw)
+            && !is_outdated(&base)
+        {
+            return Ok(paths_for_config_dir(base));
+        }
     }
 
-    if let Some(base) = non_empty_config_dir(orca_config_dir) {
-        return Ok(paths_for_config_dir(base));
+    // `~/.claude` keeps its `.claude.json` one level up, unlike other config directories.
+    let is_default_dir = |dir: &Path| home.as_ref().is_some_and(|h| dir == h.join(".claude"));
+    if let Some(dir) = selected
+        && !is_default_dir(&dir)
+    {
+        return Ok(paths_for_config_dir(dir));
     }
-
-    let orca_dir = orca_pointer_path.and_then(read_orca_profile_pointer);
 
     let Some(home) = home else {
-        if let Some(dir) = orca_dir
-            && dir.join(".credentials.json").is_file()
-        {
-            return Ok(paths_for_config_dir(dir));
-        }
         return Err(AppError::NotFound(
             "could not determine home directory for Claude Code".to_owned(),
         ));
@@ -228,24 +251,6 @@ pub fn resolve_claude_paths_with_orca(
     let mut default_claude_json = home;
     default_claude_json.push(".claude.json");
 
-    if let Some(dir) = orca_dir {
-        let orca_creds = dir.join(".credentials.json");
-        if orca_creds.is_file() {
-            let select_orca = if default_creds.is_file() {
-                is_orca_credentials_strictly_fresher(&orca_creds, &default_creds)
-            } else {
-                true
-            };
-            if select_orca {
-                tracing::debug!(
-                    orca_dir = %dir.display(),
-                    "selected Orca Claude profile directory via pointer file"
-                );
-                return Ok(paths_for_config_dir(dir));
-            }
-        }
-    }
-
     Ok(ResolvedClaudePaths {
         creds_path: default_creds,
         claude_json_path: default_claude_json,
@@ -253,7 +258,7 @@ pub fn resolve_claude_paths_with_orca(
     })
 }
 
-fn non_empty_config_dir(raw: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn non_empty_config_dir(raw: Option<&OsStr>) -> Option<PathBuf> {
     let val = raw?;
     match val.to_str() {
         Some(s) => {
@@ -294,7 +299,21 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn read_orca_profile_pointer(pointer_path: &Path) -> Option<PathBuf> {
+/// Whether `dir` is a Claude config directory Orca created under its profiles `root`.
+pub(crate) fn is_orca_managed_home(root: &Path, dir: &Path) -> bool {
+    let Some(profile) = dir.parent().filter(|p| p.join("profile.json").is_file()) else {
+        return false;
+    };
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    canonical(root).is_some_and(|root| {
+        profile
+            .parent()
+            .and_then(canonical)
+            .is_some_and(|parent| parent == root)
+    })
+}
+
+pub(crate) fn read_orca_profile_pointer(pointer_path: &Path) -> Option<PathBuf> {
     let raw = read_bounded_utf8(pointer_path, MAX_ORCA_POINTER_BYTES)?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -313,32 +332,6 @@ fn read_orca_profile_pointer(pointer_path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(candidate)
-}
-
-fn read_credentials_expires_at(path: &Path) -> Option<i64> {
-    let raw = read_bounded_utf8(path, MAX_CREDS_PEEK_BYTES)?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    value.get(CLAUDE_OAUTH_KEY)?.get(EXPIRES_AT_KEY)?.as_i64()
-}
-
-fn is_orca_credentials_strictly_fresher(orca_creds: &Path, default_creds: &Path) -> bool {
-    if let (Some(orca_exp), Some(default_exp)) = (
-        read_credentials_expires_at(orca_creds),
-        read_credentials_expires_at(default_creds),
-    ) {
-        return orca_exp > default_exp;
-    }
-
-    let orca_mtime = std::fs::metadata(orca_creds)
-        .and_then(|m| m.modified())
-        .ok();
-    let default_mtime = std::fs::metadata(default_creds)
-        .and_then(|m| m.modified())
-        .ok();
-    match (orca_mtime, default_mtime) {
-        (Some(orca), Some(default)) => orca > default,
-        _ => false,
-    }
 }
 
 /// Derives the macOS Keychain service name used by Claude Code.
@@ -447,6 +440,7 @@ impl ClaudeCredentialStore {
             Ok(Self {
                 backend: CredentialBackend::Keychain { service, user },
                 claude_json_path: resolved.claude_json_path,
+                owns_tokens: false,
             })
         }
 
@@ -457,6 +451,7 @@ impl ClaudeCredentialStore {
                     creds_path: resolved.creds_path,
                 },
                 claude_json_path: resolved.claude_json_path,
+                owns_tokens: false,
             })
         }
     }
@@ -466,7 +461,20 @@ impl ClaudeCredentialStore {
         Self {
             backend: CredentialBackend::File { creds_path },
             claude_json_path,
+            owns_tokens: false,
         }
+    }
+
+    /// Store for an Orca-managed Claude config directory, which owns its tokens.
+    pub fn for_orca_home(home: &Path) -> Self {
+        Self::with_paths(home.join(".credentials.json"), home.join(".claude.json")).owning_tokens()
+    }
+
+    /// Marks this store, rather than the vault, as the owner of its tokens.
+    #[must_use]
+    pub fn owning_tokens(mut self) -> Self {
+        self.owns_tokens = true;
+        self
     }
 
     /// Returns the `.credentials.json` path when using the file backend.
@@ -509,8 +517,8 @@ impl ClaudeCredentialStore {
             return Ok(());
         }
 
-        let _cj_lock =
-            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+        let _cj_lock = acquire_sidecar_lock(&self.claude_json_path)?;
+        let _native_lock = lock_claude_config(&self.claude_json_path)?;
         let Some(mut root) = read_json_object_if_exists(&self.claude_json_path)? else {
             tracing::debug!(
                 path = %self.claude_json_path.display(),
@@ -572,13 +580,10 @@ impl ClaudeCredentialStore {
         &self,
     ) -> Result<(Option<infra_fs::FileLock>, infra_fs::FileLock), AppError> {
         let creds_lock = match &self.backend {
-            CredentialBackend::File { creds_path } => Some(infra_fs::FileLock::acquire(
-                &infra_fs::sidecar_lock_path(creds_path),
-            )?),
+            CredentialBackend::File { creds_path } => Some(acquire_sidecar_lock(creds_path)?),
             CredentialBackend::Keychain { .. } => None,
         };
-        let claude_json_lock =
-            infra_fs::FileLock::acquire(&infra_fs::sidecar_lock_path(&self.claude_json_path))?;
+        let claude_json_lock = acquire_sidecar_lock(&self.claude_json_path)?;
         Ok((creds_lock, claude_json_lock))
     }
 
@@ -611,7 +616,7 @@ impl CredentialStore for ClaudeCredentialStore {
         // Avoid creating `~/.claude/` on machines where neither credentials nor lock exist.
         if let CredentialBackend::File { creds_path } = &self.backend
             && !creds_path.exists()
-            && !infra_fs::sidecar_lock_path(creds_path).exists()
+            && !tokshift_lock_path(creds_path).exists()
         {
             return Ok(None);
         }
@@ -660,6 +665,7 @@ impl CredentialStore for ClaudeCredentialStore {
         // Acquire sidecar locks in deterministic order before reading to prevent
         // concurrent `watch` + `switch` from clobbering `mcpOAuth` or settings.
         let _locks = self.acquire_store_locks()?;
+        let _native_lock = lock_claude_config(&self.claude_json_path)?;
 
         let mut root = match self.read_raw_credentials()? {
             Some(raw) => parse_json_object(&raw, "Claude credentials")?,
@@ -695,6 +701,77 @@ impl CredentialStore for ClaudeCredentialStore {
             }
         }
         Ok(())
+    }
+
+    fn owns_tokens(&self) -> bool {
+        self.owns_tokens
+    }
+
+    fn lock_for_refresh(&self) -> Result<Option<infra_fs::DirLock>, AppError> {
+        let Some(config_dir) = self
+            .creds_path()
+            .and_then(Path::parent)
+            .filter(|dir| dir.is_dir())
+        else {
+            return Ok(None);
+        };
+        infra_fs::DirLock::acquire(
+            &config_dir.join(CLAUDE_REFRESH_LOCK_NAME),
+            CLAUDE_LOCK_TIMEOUT,
+            None,
+        )
+        .map(Some)
+        .map_err(claude_busy_error)
+    }
+}
+
+/// tokshift's own lock file next to `target`.
+///
+/// Must not be `<target>.lock`: Claude Code creates a folder with that name as its lock.
+fn tokshift_lock_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".tokshift.lock");
+    PathBuf::from(name)
+}
+
+fn acquire_sidecar_lock(target: &Path) -> Result<infra_fs::FileLock, AppError> {
+    remove_old_lock_file(target);
+    infra_fs::FileLock::acquire(&tokshift_lock_path(target))
+}
+
+/// Deletes the empty `<target>.lock` file tokshift 3.4 and older left behind, which makes
+/// Claude Code wait and then fail whenever it saves its settings.
+fn remove_old_lock_file(target: &Path) {
+    let path = infra_fs::sidecar_lock_path(target);
+    let is_leftover =
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+    if is_leftover && let Err(err) = std::fs::remove_file(&path) {
+        tracing::debug!(path = %path.display(), error = %err, "could not remove old lock file");
+    }
+}
+
+/// Holds Claude Code's own lock on `.claude.json` while tokshift rewrites it.
+fn lock_claude_config(claude_json_path: &Path) -> Result<Option<infra_fs::DirLock>, AppError> {
+    if !claude_json_path.exists() {
+        return Ok(None);
+    }
+    infra_fs::DirLock::acquire(
+        &infra_fs::sidecar_lock_path(claude_json_path),
+        CLAUDE_LOCK_TIMEOUT,
+        Some(CLAUDE_CONFIG_LOCK_STALE),
+    )
+    .map(Some)
+    .map_err(claude_busy_error)
+}
+
+fn claude_busy_error(err: AppError) -> AppError {
+    match err {
+        AppError::WriteFile { ref source, .. } if source.kind() == std::io::ErrorKind::TimedOut => {
+            AppError::Transient(
+                "Claude Code is updating this account right now; try again in a moment".to_owned(),
+            )
+        }
+        other => other,
     }
 }
 
@@ -849,7 +926,7 @@ fn envelope_to_oauth_object(envelope: &CredentialEnvelope) -> Map<String, Value>
         if k != ACCESS_TOKEN_KEY
             && k != REFRESH_TOKEN_KEY
             && k != EXPIRES_AT_KEY
-            && k != CLAUDE_OAUTH_ACCOUNT_META_KEY
+            && !k.starts_with("__tokshift_")
             && k != LEGACY_AISW_CLAUDE_OAUTH_ACCOUNT_META_KEY
         {
             out.insert(k.clone(), v.clone());

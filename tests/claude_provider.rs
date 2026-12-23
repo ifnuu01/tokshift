@@ -1132,17 +1132,6 @@ fn write_claude_creds_with_expiry(dir: &Path, expires_at: Option<i64>) -> PathBu
     creds_path
 }
 
-fn set_file_mtime_offset(path: &Path, secs_ago: u64) {
-    let ts = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(secs_ago))
-        .expect("valid system time");
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .expect("open file for set_modified");
-    file.set_modified(ts).expect("set_modified");
-}
-
 #[test]
 fn resolve_orca_pointer_path_prefers_env_over_config_dir() {
     let config_dir = PathBuf::from("/fake/config");
@@ -1297,35 +1286,21 @@ fn resolve_claude_paths_with_orca_pointer_selects_strictly_fresher_orca_profile(
 }
 
 #[test]
-fn resolve_claude_paths_with_orca_pointer_keeps_default_when_older_or_tied() {
+fn resolve_claude_paths_with_orca_pointer_wins_even_when_default_is_fresher() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
     let orca_dir = tmp.path().join("orca-profile");
     let pointer_file = tmp.path().join("selected-host");
-    let expected_default = ResolvedClaudePaths {
-        creds_path: home.join(".claude").join(".credentials.json"),
-        claude_json_path: home.join(".claude.json"),
-        effective_config_dir: None,
-    };
-
     fs::write(&pointer_file, orca_dir.to_string_lossy().as_bytes()).expect("write pointer");
-
-    // Strictly older Orca expiresAt -> keeps ~/.claude.
     write_claude_creds_with_expiry(&home.join(".claude"), Some(2_000_000_000_000));
-    write_claude_creds_with_expiry(&orca_dir, Some(1_000_000_000_000));
-    let older = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
-        .expect("older Orca profile falls back to default");
-    assert_eq!(older, expected_default);
-    assert_eq!(
-        claude_keychain_service(older.effective_config_dir.as_deref().map(Path::as_os_str)),
-        CLAUDE_KEYRING_SERVICE
-    );
 
-    // Tied expiresAt -> keeps ~/.claude.
-    write_claude_creds_with_expiry(&orca_dir, Some(2_000_000_000_000));
-    let tied = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home))
-        .expect("tied Orca profile keeps default");
-    assert_eq!(tied, expected_default);
+    for orca_expiry in [1_000_000_000_000, 2_000_000_000_000] {
+        write_claude_creds_with_expiry(&orca_dir, Some(orca_expiry));
+        let resolved =
+            resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
+                .expect("resolve");
+        assert_eq!(resolved.creds_path, orca_dir.join(".credentials.json"));
+    }
 }
 
 #[test]
@@ -1448,40 +1423,4 @@ fn resolve_claude_paths_with_orca_handles_bom_whitespace_and_invalid_pointer_fil
             "invalid pointer case '{label}' must fall back to ~/.claude"
         );
     }
-}
-
-#[test]
-fn resolve_claude_paths_with_orca_falls_back_to_mtime_when_expires_at_missing() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    let orca_dir = tmp.path().join("orca-profile");
-    let pointer_file = tmp.path().join("selected-host");
-
-    let default_creds = write_claude_creds_with_expiry(&home.join(".claude"), None);
-    let orca_creds = write_claude_creds_with_expiry(&orca_dir, None);
-    fs::write(&pointer_file, orca_dir.to_string_lossy().as_bytes()).expect("write pointer");
-
-    // Orca file strictly newer mtime -> selects Orca dir.
-    set_file_mtime_offset(&default_creds, 120);
-    set_file_mtime_offset(&orca_creds, 10);
-    let newer = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
-        .expect("newer mtime selects Orca");
-    assert_eq!(newer.effective_config_dir, Some(orca_dir.clone()));
-    assert_eq!(newer.creds_path, orca_creds);
-
-    // Orca file strictly older mtime -> keeps ~/.claude.
-    set_file_mtime_offset(&default_creds, 10);
-    set_file_mtime_offset(&orca_creds, 120);
-    let older = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home.clone()))
-        .expect("older mtime keeps default");
-    assert_eq!(older.effective_config_dir, None);
-    assert_eq!(older.creds_path, default_creds);
-
-    // Mixed: one file has expiresAt and the other lacks it -> falls back to mtime.
-    write_claude_creds_with_expiry(&orca_dir, Some(1_700_000_000_000));
-    set_file_mtime_offset(&default_creds, 120);
-    set_file_mtime_offset(&orca_creds, 10);
-    let mixed = resolve_claude_paths_with_orca(None, None, Some(&pointer_file), Some(home))
-        .expect("mixed expiresAt falls back to mtime");
-    assert_eq!(mixed.effective_config_dir, Some(orca_dir));
 }

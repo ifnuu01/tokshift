@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use super::app::{AccountView, App, BannerSeverity, InputMode, OrcaPaneCandidate, PROVIDER_TABS};
+use crate::core::ProviderKind;
 use crate::core::live_switch::{short_terminal_title, workspace_folder_name};
 use crate::core::quota::format_countdown;
 use crate::core::{AccountSource, QuotaBucket, TokenHealth};
@@ -275,7 +276,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
 
     if body_area.width >= WIDE_BREAKPOINT {
         let [list_area, detail_area] =
-            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+            Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
                 .areas(body_area);
         draw_account_list(app, frame, list_area, palette, glyphs);
         draw_inspector(app, frame, detail_area, palette, glyphs);
@@ -328,7 +329,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             draw_orca_reload_modal(frame, area, &data, palette);
         }
         InputMode::ConfirmAdd { provider } => {
-            draw_add_account_modal(frame, area, *provider, palette);
+            let in_orca = *provider == ProviderKind::Claude && app.claude_managed_by_orca;
+            draw_add_account_modal(frame, area, *provider, in_orca, palette);
         }
         InputMode::Normal | InputMode::Filter { .. } | InputMode::ConfirmDelete { .. } => {}
     }
@@ -421,7 +423,7 @@ fn draw_account_list(
         .title(title);
 
     if app.accounts.is_empty() {
-        let empty_text = if app.options.active_provider == crate::core::ProviderKind::Agy {
+        let empty_text = if app.options.active_provider == ProviderKind::Agy {
             "No accounts in vault yet.\nPress [a] to add an account.\nPress [s] to sync from IDE\nor run 'tokshift add'."
                 .to_owned()
         } else {
@@ -449,10 +451,19 @@ fn draw_account_list(
     }
 
     let inner_width = usize::from(area.width.saturating_sub(4));
+    let number_width = app.accounts.len().to_string().len();
     let items: Vec<ListItem<'_>> = indices
         .iter()
-        .filter_map(|&idx| app.accounts.get(idx))
-        .map(|acc| build_account_item(acc, palette, glyphs, inner_width))
+        .filter_map(|&idx| Some((idx + 1, app.accounts.get(idx)?)))
+        .map(|(number, acc)| {
+            build_account_item(
+                format!("{number:>number_width$} "),
+                acc,
+                palette,
+                glyphs,
+                inner_width,
+            )
+        })
         .collect();
 
     let list = List::new(items)
@@ -463,7 +474,9 @@ fn draw_account_list(
     frame.render_stateful_widget(list, area, &mut app.list_state);
 }
 
+/// `number` is the padded account number accepted by `tokshift <number>`.
 fn build_account_item(
+    number: String,
     acc: &AccountView,
     palette: Palette,
     glyphs: Glyphs,
@@ -484,18 +497,30 @@ fn build_account_item(
         || " -- ".to_owned(),
         |s| format!("{:>3.0}%", s.composite_pct),
     );
-    let badge = format_health_badge(&acc.token_health);
+    // Minutes left on a token that renews itself read like a countdown to signing out.
+    let badge = if matches!(acc.token_health, TokenHealth::Healthy { .. }) {
+        "OK".to_owned()
+    } else {
+        format_health_badge(&acc.token_health)
+    };
     let badge_color = palette.health_color(&acc.token_health);
 
     let stale_len = if acc.is_stale { 6 } else { 0 };
     let refreshing_len = if acc.is_refreshing { 4 } else { 0 };
-    // Reserve space for cursor (2) + marker (2) + " [badge] " + score + optional tags.
-    let fixed_len =
-        2 + 2 + badge.chars().count() + 4 + score_text.chars().count() + stale_len + refreshing_len;
+    // Reserve space for cursor (2) + number + marker (2) + " [badge] " + score + optional tags.
+    let fixed_len = 2
+        + number.len()
+        + 2
+        + badge.chars().count()
+        + 4
+        + score_text.chars().count()
+        + stale_len
+        + refreshing_len;
     let max_label = inner_width.saturating_sub(fixed_len).max(10);
     let label = truncate(acc.label(), max_label);
 
     let mut spans = vec![
+        Span::styled(number, palette.muted_style()),
         Span::styled(format!("{marker} "), palette.level_style(marker_color)),
         Span::styled(label, palette.text_style()),
         Span::raw(" "),
@@ -556,6 +581,13 @@ fn draw_inspector(app: &App, frame: &mut Frame, area: Rect, palette: Palette, gl
             palette.level_style(palette.warn),
         ),
     ]));
+
+    if let Some(hint) = health_hint(&acc.token_health) {
+        lines.push(Line::from(Span::styled(
+            hint,
+            palette.level_style(health_color),
+        )));
+    }
 
     if let Some(score) = acc.score {
         lines.push(Line::from(Span::styled(
@@ -732,7 +764,9 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
             if area.width < 120 {
-                " j/k Enter b:best Tab r/R:ref s:sync l:orca a:add d:del /:find ?:help q:quit "
+                " Enter switch  b best  r refresh  a add  Tab provider  ? help  q quit "
+            } else if app.options.active_provider != ProviderKind::Agy {
+                " j/k move  Tab provider  Enter switch  b best  r refresh  R all  l orca  a add  d del  / filter  ? help  q quit "
             } else {
                 " j/k move  Tab provider  Enter switch  b best  r refresh  R all  s sync  l orca  a add  d del  / filter  ? help  q quit "
             }
@@ -750,11 +784,11 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, palette: Palette) {
         Line::from(""),
         Line::from("  j / k or Up / Down   Move selection"),
         Line::from("  Tab / Shift+Tab      Next / previous provider"),
-        Line::from("  Enter                Switch to selected account"),
+        Line::from("  Enter                Switch to account (or sign in again)"),
         Line::from("  b                    Switch to highest-scoring account"),
         Line::from("  r                    Refresh active account quota"),
         Line::from("  R                    Refresh all accounts (opt-in swap)"),
-        Line::from("  s                    Sync accounts from IDE"),
+        Line::from("  s                    Sync accounts from IDE (agy only)"),
         Line::from("  l                    Reload live Orca pane [y/N]"),
         Line::from("  a                    Add account [y/N]"),
         Line::from("  d                    Delete selected account [y/N]"),
@@ -1146,23 +1180,30 @@ fn truncate_left_to_width(text: &str, max_cols: usize) -> String {
 fn draw_add_account_modal(
     frame: &mut Frame,
     area: Rect,
-    provider: crate::core::ProviderKind,
+    provider: ProviderKind,
+    in_orca: bool,
     palette: Palette,
 ) {
     let popup = centered_rect(area, 64, 10);
     frame.render_widget(Clear, popup);
 
-    let (heading, body_line_1, body_line_2) = if provider == crate::core::ProviderKind::Agy {
+    let (heading, body_line_1, body_line_2) = if provider == ProviderKind::Agy {
         (
-            "Add Antigravity (agy) account",
-            "  Backs up your current account, then runs native `agy login`",
-            "  to sign in and save the new account into the vault.",
+            "Sign in to an Antigravity (agy) account",
+            "  Backs up your current account, then runs `agy login`.".to_owned(),
+            "  Your browser opens; pick the account to add or sign in again.",
+        )
+    } else if in_orca {
+        (
+            "Claude accounts are managed by Orca",
+            "  To add one or sign in again, run this in a terminal:".to_owned(),
+            "    orca account add --agent claude",
         )
     } else {
         (
             "Add account from active CLI session",
-            "  Imports the currently logged-in native CLI session",
-            "  into the tokshift encrypted vault.",
+            format!("  First sign in with `{provider}` in another terminal."),
+            "  tokshift then imports that session into its encrypted vault.",
         )
     };
 
@@ -1173,7 +1214,11 @@ fn draw_add_account_modal(
         Line::from(body_line_2),
         Line::from(format!("  Provider: {provider}")),
         Line::from(""),
-        Line::from("  Proceed? [y/N]"),
+        Line::from(if in_orca {
+            "  Already done? Load accounts from Orca now? [y/N]"
+        } else {
+            "  Proceed? [y/N]"
+        }),
     ];
 
     let block = Block::default()
@@ -1198,6 +1243,24 @@ fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
+/// Explains a health state that needs attention or could look alarming.
+fn health_hint(health: &TokenHealth) -> Option<String> {
+    match health {
+        TokenHealth::NeedsReauth { reason } => {
+            Some(format!("{reason} - press [Enter] to sign in again"))
+        }
+        TokenHealth::ExpiredRefreshable => {
+            Some("The token renews by itself when this account is used.".to_owned())
+        }
+        TokenHealth::TransientError { reason } => {
+            Some(format!("{reason} - press [r] to try again"))
+        }
+        TokenHealth::Healthy { .. } | TokenHealth::ExpiringSoon { .. } | TokenHealth::Unknown => {
+            None
+        }
+    }
+}
+
 fn format_health_badge(health: &TokenHealth) -> String {
     match health {
         TokenHealth::Healthy { remaining_secs } => {
@@ -1208,9 +1271,9 @@ fn format_health_badge(health: &TokenHealth) -> String {
             let mins = (*remaining_secs / 60).max(0);
             format!("EXPIRING {mins}m")
         }
-        TokenHealth::ExpiredRefreshable => "EXPIRED".to_owned(),
-        TokenHealth::NeedsReauth { .. } => "NEEDS RE-AUTH".to_owned(),
-        TokenHealth::TransientError { .. } => "TRANSIENT ERR".to_owned(),
+        TokenHealth::ExpiredRefreshable => "AUTO-RENEWS".to_owned(),
+        TokenHealth::NeedsReauth { .. } => "SIGN IN AGAIN".to_owned(),
+        TokenHealth::TransientError { .. } => "TRY AGAIN".to_owned(),
         TokenHealth::Unknown => "UNKNOWN".to_owned(),
     }
 }

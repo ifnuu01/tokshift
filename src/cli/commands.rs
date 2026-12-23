@@ -33,9 +33,9 @@ use crate::core::live_switch::{
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
 use crate::core::session::{
-    CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchSource, TokenRefresher,
-    capture_active_if_fresher, classify_account_health, classify_token_health,
-    has_non_empty_refresh_token,
+    CredentialStore, RefreshError, SessionManager, SwitchOptions, SwitchOutcome, SwitchSource,
+    TokenRefresher, UNSAVED_REFRESH_KEY, capture_active_if_fresher, classify_account_health,
+    classify_token_health, has_non_empty_refresh_token,
 };
 use crate::core::update::{
     UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
@@ -51,7 +51,7 @@ use crate::infra::fs as infra_fs;
 use crate::infra::http::HttpClient;
 use crate::infra::ide_sqlite;
 use crate::infra::notify::{DesktopNotifier, NoopNotifier};
-use crate::infra::orca::CliOrcaClient;
+use crate::infra::orca::{CliOrcaClient, OrcaAccountSelector};
 use crate::providers::agy::{
     AgyKeyringStore, AgyNativeLoginMode, AgyOAuthClient, BrowserOpenMode, OAuthCredentials,
     OAuthEndpoints, ensure_default_auth_method, has_custom_oauth_client_override,
@@ -66,6 +66,9 @@ use crate::providers::codex::{
     api_key_account_id, auth_mode_of as codex_auth_mode_of, envelope_from_api_key,
 };
 use crate::providers::oauth_refresh::OAuthTokenRefresher;
+use crate::providers::orca_claude::{
+    ORCA_CLAUDE_SIGN_IN_HINT, OrcaClaudeAccounts, OrcaClaudeStore,
+};
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
 
@@ -259,6 +262,20 @@ impl CredentialStore for ProviderCredentialStore {
             Self::Codex(store) => store.write_active(provider, account_id, envelope),
         }
     }
+
+    fn owns_tokens(&self) -> bool {
+        match self {
+            Self::Claude(store) => store.owns_tokens(),
+            Self::Codex(store) => store.owns_tokens(),
+        }
+    }
+
+    fn lock_for_refresh(&self) -> Result<Option<infra_fs::DirLock>, AppError> {
+        match self {
+            Self::Claude(store) => store.lock_for_refresh(),
+            Self::Codex(store) => store.lock_for_refresh(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +297,14 @@ impl CredentialStore for DynCredentialStoreRef<'_> {
         envelope: &CredentialEnvelope,
     ) -> Result<(), AppError> {
         self.0.write_active(provider, account_id, envelope)
+    }
+
+    fn owns_tokens(&self) -> bool {
+        self.0.owns_tokens()
+    }
+
+    fn lock_for_refresh(&self) -> Result<Option<infra_fs::DirLock>, AppError> {
+        self.0.lock_for_refresh()
     }
 }
 
@@ -313,6 +338,7 @@ enum RefreshPrep {
     AlreadyFresh(CredentialEnvelope),
     NeedsNetwork {
         lock: infra_fs::FileLock,
+        native_lock: Option<infra_fs::DirLock>,
         base_envelope: CredentialEnvelope,
     },
 }
@@ -324,7 +350,40 @@ fn open_vault_app_err(paths: &RuntimePaths) -> Result<VaultStore<RuntimeKeyProvi
     })
 }
 
-fn open_provider_credential_store(provider: ProviderKind) -> Option<ProviderCredentialStore> {
+/// Orca's Claude accounts when Orca manages Claude sign-ins on this machine.
+pub(super) fn orca_claude_accounts(provider: ProviderKind) -> Option<OrcaClaudeAccounts> {
+    if provider != ProviderKind::Claude || is_isolated_mode() {
+        return None;
+    }
+    OrcaClaudeAccounts::detect()
+}
+
+/// Copies every Orca Claude sign-in into `vault`, returning the accounts found.
+pub(super) fn capture_orca_claude_accounts<K: KeyProvider>(
+    vault: &VaultStore<K>,
+    accounts: &OrcaClaudeAccounts,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<AccountId>, AppError> {
+    accounts
+        .signed_in()
+        .into_iter()
+        .map(|(id, account)| {
+            capture_active_if_fresher(vault, &account.store, ProviderKind::Claude, now)?;
+            Ok(id)
+        })
+        .collect()
+}
+
+/// Opens the store holding `account_id`'s live tokens.
+fn open_provider_credential_store(
+    provider: ProviderKind,
+    account_id: &AccountId,
+) -> Option<ProviderCredentialStore> {
+    if let Some(orca) = orca_claude_accounts(provider) {
+        return orca
+            .find(account_id)
+            .map(|account| ProviderCredentialStore::Claude(account.store.clone()));
+    }
     match provider {
         ProviderKind::Claude => match ClaudeCredentialStore::default_paths() {
             Ok(store) => Some(ProviderCredentialStore::Claude(store)),
@@ -475,6 +534,11 @@ fn prepare_oauth_refresh_with_store<K: KeyProvider, C: CredentialStore>(
     trigger: OAuthRefreshTrigger,
 ) -> Result<RefreshPrep, AppError> {
     let switch_lock = infra_fs::FileLock::acquire(switch_lock_path)?;
+    // Taken before re-reading the tokens, so a refresh the native CLI just finished is seen.
+    let native_lock = store
+        .map(CredentialStore::lock_for_refresh)
+        .transpose()?
+        .flatten();
 
     if let Some(active_store) = store
         && let Err(err) = capture_active_if_fresher(vault, active_store, provider, now)
@@ -507,6 +571,7 @@ fn prepare_oauth_refresh_with_store<K: KeyProvider, C: CredentialStore>(
 
     Ok(RefreshPrep::NeedsNetwork {
         lock: switch_lock,
+        native_lock,
         base_envelope: current_env,
     })
 }
@@ -524,7 +589,7 @@ fn prepare_oauth_refresh_blocking(
             let lock_path = paths.provider_switch_lock_path(provider);
             let vault = open_vault_app_err(paths)?;
             let store = (!isolated)
-                .then(|| open_provider_credential_store(provider))
+                .then(|| open_provider_credential_store(provider, account_id))
                 .flatten();
             prepare_oauth_refresh_with_store(
                 provider,
@@ -569,6 +634,12 @@ fn persist_refreshed_oauth_with_store<K: KeyProvider, C: CredentialStore>(
     let merged = vault.mutate_if(|data| {
         if let Some(existing) = data.find_mut(provider, account_id) {
             merge_refreshed_oauth_envelope(&mut existing.envelope, refreshed);
+            if store.is_some_and(CredentialStore::owns_tokens) {
+                existing
+                    .envelope
+                    .extra
+                    .insert(UNSAVED_REFRESH_KEY.to_owned(), true.into());
+            }
             existing.last_updated = now;
             Ok((true, existing.envelope.clone()))
         } else {
@@ -598,6 +669,12 @@ fn persist_refreshed_oauth_with_store<K: KeyProvider, C: CredentialStore>(
                         error = %err,
                         "failed to write rotated OAuth credential back to active OS store; vault holds the rotated token"
                     );
+                } else if active_store.owns_tokens() {
+                    vault.mutate_if_changed(|data| {
+                        Ok(data.find_mut(provider, account_id).is_some_and(|rec| {
+                            rec.envelope.extra.remove(UNSAVED_REFRESH_KEY).is_some()
+                        }))
+                    })?;
                 }
             }
             Ok(_) => {}
@@ -626,7 +703,7 @@ fn persist_refreshed_oauth_blocking(
         OAuthRefreshStorage::Runtime { paths, isolated } => {
             let vault = open_vault_app_err(paths)?;
             let store = (!isolated)
-                .then(|| open_provider_credential_store(provider))
+                .then(|| open_provider_credential_store(provider, account_id))
                 .flatten();
             persist_refreshed_oauth_with_store(
                 provider,
@@ -675,18 +752,19 @@ async fn try_refresh_oauth_account(
     .await
     .map_err(|err| AppError::Transient(format!("OAuth refresh prep task failed: {err}")))??;
 
-    let (switch_lock, base_envelope) = match prep {
+    let (locks, base_envelope) = match prep {
         RefreshPrep::AlreadyFresh(fresh_env) => return Ok(fresh_env),
         RefreshPrep::NeedsNetwork {
             lock,
+            native_lock,
             base_envelope,
-        } => (lock, base_envelope),
+        } => ((native_lock, lock), base_envelope),
     };
 
     let refreshed = match ctx.refresher.refresh_async(&base_envelope, now).await {
         Ok(env) => env,
         Err(err) => {
-            drop(switch_lock);
+            drop(locks);
             return Err(map_oauth_refresh_error(provider, &rec.id, err));
         }
     };
@@ -694,7 +772,7 @@ async fn try_refresh_oauth_account(
     let persist_storage = ctx.storage.clone();
     let persist_account_id = rec.id.clone();
     spawn_blocking(move || {
-        let _lock = switch_lock;
+        let _locks = locks;
         persist_refreshed_oauth_blocking(
             provider,
             &persist_storage,
@@ -1005,6 +1083,12 @@ pub(super) fn auto_capture_active_if_missing(
         return;
     }
     let now = Utc::now();
+    if let Some(orca) = orca_claude_accounts(provider) {
+        if let Err(err) = capture_orca_claude_accounts(vault, &orca, now) {
+            tracing::debug!(error = %err, "auto-capture of Orca Claude accounts skipped");
+        }
+        return;
+    }
     let result = match provider {
         ProviderKind::Agy => {
             let store = AgyKeyringStore::default();
@@ -1073,10 +1157,42 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
         })
 }
 
-fn map_switch_error(err: AppError) -> anyhow::Error {
+/// Tells the user how to sign in to a `provider` account again.
+fn sign_in_hint(provider: ProviderKind) -> String {
+    if orca_claude_accounts(provider).is_some() {
+        return ORCA_CLAUDE_SIGN_IN_HINT.to_owned();
+    }
+    match provider {
+        ProviderKind::Agy => "run `tokshift add` to re-login".to_owned(),
+        ProviderKind::Claude | ProviderKind::Codex => {
+            format!("sign in with `{provider}`, then run `tokshift --provider {provider} add`")
+        }
+    }
+}
+
+/// Refuses to remove an account that would reappear because Orca still has it.
+pub(super) fn ensure_removable(provider: ProviderKind, id: &AccountId) -> Result<(), AppError> {
+    let Some(orca) = orca_claude_accounts(provider) else {
+        return Ok(());
+    };
+    let Some(account) = orca.find(id) else {
+        return Ok(());
+    };
+    let how = if account.is_system() {
+        "sign out of it with `/logout` in Claude".to_owned()
+    } else {
+        format!("remove it with `orca account rm --agent claude --account {id}`")
+    };
+    Err(AppError::Unsupported(format!(
+        "{id} is still signed in and would come back; {how}"
+    )))
+}
+
+fn map_switch_error(provider: ProviderKind, err: AppError) -> anyhow::Error {
     match err {
         AppError::AuthRequired(reason) => AppError::AuthRequired(format!(
-            "{reason}; run `tokshift add` to re-login, or pass `--force`"
+            "{reason}; {}, or pass `--force`",
+            sign_in_hint(provider)
         ))
         .into(),
         other => other.into(),
@@ -1108,13 +1224,38 @@ fn acquire_switch_lock(
     })
 }
 
+/// Switches Claude by selecting the account in Orca, leaving every token where it is.
+fn switch_orca_claude_account<K: KeyProvider, S: OrcaAccountSelector>(
+    vault: &VaultStore<K>,
+    orca: &OrcaClaudeAccounts,
+    selector: &S,
+    event_path: PathBuf,
+    target_id: &AccountId,
+    now: chrono::DateTime<Utc>,
+    opts: SwitchOptions,
+) -> Result<SwitchOutcome, AppError> {
+    capture_orca_claude_accounts(vault, orca, now)?;
+    let store = OrcaClaudeStore::new(orca, selector);
+    let mut outcome = SessionManager::new(vault, &store, &NoopClaudeRefresher, event_path)
+        .switch_to(ProviderKind::Claude, target_id, now, opts)?;
+    if !outcome.forced {
+        // Only says tokshift did not refresh the token; Claude Code does that when it starts.
+        outcome.warnings.clear();
+    }
+    outcome.note = Some(
+        "Open a new Orca terminal to use this account; Claude sessions already open keep theirs."
+            .to_owned(),
+    );
+    Ok(outcome)
+}
+
 pub(super) fn switch_provider_account(
     provider: ProviderKind,
     paths: &RuntimePaths,
     target_id: &AccountId,
     force: bool,
     source: SwitchSource,
-) -> Result<crate::core::session::SwitchOutcome> {
+) -> Result<SwitchOutcome> {
     let _switch_lock = acquire_switch_lock(provider, paths)?;
     let vault = open_vault(paths)?;
     let opts = SwitchOptions {
@@ -1132,10 +1273,22 @@ pub(super) fn switch_provider_account(
             session.switch_to(provider, target_id, now, opts)
         }
         ProviderKind::Claude => {
-            let store = ClaudeCredentialStore::default_paths()?;
             let refresher = NoopClaudeRefresher;
-            let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
-            session.switch_to(provider, target_id, now, opts)
+            if let Some(orca) = orca_claude_accounts(provider) {
+                switch_orca_claude_account(
+                    &vault,
+                    &orca,
+                    &CliOrcaClient::default(),
+                    paths.event.clone(),
+                    target_id,
+                    now,
+                    opts,
+                )
+            } else {
+                let store = ClaudeCredentialStore::default_paths()?;
+                let session = SessionManager::new(&vault, &store, &refresher, paths.event.clone());
+                session.switch_to(provider, target_id, now, opts)
+            }
         }
         ProviderKind::Codex => {
             let store = CodexCredentialStore::default_paths()?;
@@ -1144,7 +1297,7 @@ pub(super) fn switch_provider_account(
             session.switch_to(provider, target_id, now, opts)
         }
     }
-    .map_err(map_switch_error)?;
+    .map_err(|err| map_switch_error(provider, err))?;
 
     if provider == ProviderKind::Agy {
         let coord = InspectSwapCoordinator::new(paths.inspect_swap_path());
@@ -2082,6 +2235,46 @@ pub(super) async fn add_agy_account_with_native_login(
     Ok(added)
 }
 
+/// Signs in to a new Claude account through Orca, then lists what is available.
+///
+/// Without a terminal it only picks up the accounts Orca already has.
+fn cmd_add_orca_claude<K: KeyProvider>(
+    cli: &Cli,
+    vault: &VaultStore<K>,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let is_json = cli.effective_format() == OutputFormat::Json;
+    let interactive = !is_json && io::stdin().is_terminal();
+    if interactive {
+        let mut cmd = std::process::Command::new(infra_fs::resolve_binary_in_path("orca")?);
+        cmd.args(["account", "add", "--agent", "claude"]);
+        infra_fs::scrub_sensitive_env(&mut cmd);
+        if !cmd.status()?.success() {
+            return Err(AppError::Transient(
+                "Orca did not finish signing in; check that Orca is open and try again".to_owned(),
+            )
+            .into());
+        }
+    }
+    let ids = OrcaClaudeAccounts::detect()
+        .map(|orca| capture_orca_claude_accounts(vault, &orca, now))
+        .transpose()?
+        .unwrap_or_default();
+    if is_json {
+        return output::write_json(&serde_json::json!({
+            "status": "ok",
+            "provider": ProviderKind::Claude,
+            "accounts": ids.iter().map(AccountId::as_str).collect::<Vec<_>>(),
+            "source": "orca"
+        }));
+    }
+    output::write_stdout_line(&format!("{} Claude account(s) ready from Orca.", ids.len()))?;
+    if !interactive {
+        output::write_stdout_line(&format!("To add another one, {ORCA_CLAUDE_SIGN_IN_HINT}."))?;
+    }
+    Ok(())
+}
+
 async fn cmd_add(
     cli: &Cli,
     provider: ProviderKind,
@@ -2135,6 +2328,9 @@ async fn cmd_add(
                     "manual token import for provider 'claude' is not supported; sign in via the native 'claude' CLI and run `tokshift --provider claude add`".to_owned(),
                 )
                 .into());
+            }
+            if orca_claude_accounts(provider).is_some() {
+                return cmd_add_orca_claude(cli, &vault, now);
             }
             let store = ClaudeCredentialStore::default_paths()?;
             let id = import_active_session(&vault, &store, provider, now)?;
@@ -2253,6 +2449,7 @@ fn cmd_remove(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths, target: &
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let record = resolve_target(&accounts, target)?;
     let removed_id = record.id.clone();
+    ensure_removable(provider, &removed_id)?;
     let config = load_config_or_default(paths).unwrap_or_default();
     let cache = open_cache(paths, &config);
     remove_account_and_cache(&vault, &cache, provider, &removed_id)?;
@@ -4905,6 +5102,131 @@ mod tests {
             "sk-ant-new-rotated-rt"
         );
         assert_eq!(disk_raw["mcpOAuth"]["srv"]["token"], "keep-me");
+    }
+
+    async fn refresh_orca_profile(
+        home: &Path,
+        vault: &Arc<VaultStore<InMemoryKeyProvider>>,
+        rec: &AccountRecord,
+    ) -> (Result<Option<QuotaReport>, AppError>, usize) {
+        let (token_url, hits) = spawn_mock_http(
+            200,
+            r#"{"access_token":"new-at","refresh_token":"new-rt","expires_in":28800,"refresh_token_expires_in":2592000}"#,
+        )
+        .await;
+        let (usage_url, _) = spawn_auth_aware_usage_mock(
+            "new-at",
+            r#"{"five_hour":{"utilization":20.0,"resets_at":null}}"#,
+        )
+        .await;
+        let client = OAuthQuotaClient::with_refresh(
+            ProviderKind::Claude,
+            &usage_url,
+            &token_url,
+            "client",
+            Arc::clone(vault),
+            Some(Arc::new(ClaudeCredentialStore::for_orca_home(home))),
+            home.join("switch-claude.lock"),
+        )
+        .expect("client");
+        let cache = Arc::new(QuotaCache::new(
+            home.join("quota_cache.json"),
+            std::time::Duration::from_secs(300),
+        ));
+        let result = client.refresh_and_cache(&cache, rec, Utc::now()).await;
+        (result, hits.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn refreshing_an_orca_claude_account_uses_and_updates_its_own_profile() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let expired = Utc::now() - Duration::hours(1);
+        let creds_path = dir.path().join(".credentials.json");
+        seed_claude_disk_fixture(
+            &creds_path,
+            &dir.path().join(".claude.json"),
+            "claude@example.com",
+            "profile-at",
+            "profile-rt",
+            expired,
+        );
+        let rec = make_record(
+            ProviderKind::Claude,
+            "claude@example.com",
+            Some("vault-at"),
+            Some("vault-rt"),
+            Some(expired),
+        );
+        vault.upsert(rec.clone()).expect("seed vault");
+
+        // Claude Code is refreshing the same sign-in: leave the single-use token alone.
+        let native_lock = dir.path().join(".oauth_refresh.lock");
+        std::fs::create_dir(&native_lock).expect("native lock");
+        let (busy, hits) = refresh_orca_profile(dir.path(), &vault, &rec).await;
+        assert!(matches!(busy, Err(AppError::Transient(_))), "{busy:?}");
+        assert_eq!(hits, 0);
+        assert!(native_lock.is_dir());
+        std::fs::remove_dir(&native_lock).expect("release native lock");
+
+        let (report, hits) = refresh_orca_profile(dir.path(), &vault, &rec).await;
+        assert!(report.expect("refresh").is_some());
+        assert_eq!(hits, 1);
+        assert!(!native_lock.exists());
+
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&creds_path).expect("read")).expect("json");
+        let oauth = &disk["claudeAiOauth"];
+        assert_eq!(oauth["refreshToken"], "new-rt");
+        assert!(oauth["refreshTokenExpiresAt"].as_i64() > Some(Utc::now().timestamp_millis()));
+        assert_eq!(oauth.get(UNSAVED_REFRESH_KEY), None);
+        let saved = vault
+            .find(ProviderKind::Claude, &rec.id)
+            .expect("find")
+            .expect("record");
+        assert_secret_eq(saved.envelope.refresh_token.as_ref(), "new-rt");
+        assert_eq!(saved.envelope.extra.get(UNSAVED_REFRESH_KEY), None);
+    }
+
+    #[test]
+    fn a_refreshed_token_the_profile_could_not_save_is_not_thrown_away() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        );
+        let now = Utc::now();
+        seed_claude_disk_fixture(
+            &dir.path().join(".credentials.json"),
+            &dir.path().join(".claude.json"),
+            "claude@example.com",
+            "used-at",
+            "used-rt",
+            now - Duration::hours(1),
+        );
+        let mut rec = make_record(
+            ProviderKind::Claude,
+            "claude@example.com",
+            Some("new-at"),
+            Some("new-rt"),
+            Some(now + Duration::hours(8)),
+        );
+        rec.envelope
+            .extra
+            .insert(UNSAVED_REFRESH_KEY.to_owned(), true.into());
+        vault.upsert(rec.clone()).expect("seed vault");
+
+        let store = ClaudeCredentialStore::for_orca_home(dir.path());
+        capture_active_if_fresher(&vault, &store, ProviderKind::Claude, now).expect("capture");
+
+        let kept = vault
+            .find(ProviderKind::Claude, &rec.id)
+            .expect("find")
+            .expect("record");
+        assert_secret_eq(kept.envelope.refresh_token.as_ref(), "new-rt");
     }
 
     #[tokio::test]

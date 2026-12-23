@@ -14,7 +14,7 @@ use tokshift::core::{
 use tokshift::tui::App;
 use tokshift::tui::app::{
     AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode,
-    OrcaPaneCandidate, TuiOptions,
+    OrcaPaneCandidate, PROBLEM_BANNER_DURATION, TuiOptions,
 };
 use tokshift::tui::events::map_key_event;
 use tokshift::tui::ui::{render_buffer_snapshot, status_bar_height};
@@ -398,7 +398,7 @@ fn windows_key_release_events_are_strictly_ignored() {
 }
 
 #[test]
-fn switching_to_needs_reauth_account_shows_actionable_banner() {
+fn switching_to_needs_reauth_account_offers_sign_in() {
     let accounts = vec![make_account(
         "expired@example.com",
         false,
@@ -415,18 +415,27 @@ fn switching_to_needs_reauth_account_shows_actionable_banner() {
         fixed_now(),
     );
 
+    let detail = buffer_to_text(&render_buffer_snapshot(&mut app, 120, 24));
+    assert!(detail.contains("SIGN IN AGAIN"));
+    assert!(detail.contains("press [Enter] to sign in again"));
+
     assert_eq!(app.handle_action(Action::Select), None);
     let banner = app.banner.as_ref().expect("banner should be set");
-    assert_eq!(banner.severity, BannerSeverity::Error);
-    assert!(
-        banner
-            .message
-            .contains("re-login required: run 'tokshift add'")
+    assert_eq!(banner.severity, BannerSeverity::Warning);
+    assert!(banner.message.contains("needs to sign in again"));
+    assert_eq!(
+        app.mode,
+        InputMode::ConfirmAdd {
+            provider: ProviderKind::Agy
+        }
     );
 
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
-    assert!(text.contains("NEEDS RE-AUTH"));
-    assert!(text.contains("re-login required"));
+    assert!(text.contains("agy login"));
+    assert_eq!(
+        app.handle_action(Action::ConfirmYes),
+        Some(BgCommand::AddAccount)
+    );
 }
 
 #[test]
@@ -1187,27 +1196,16 @@ fn force_option_and_provider_aware_reauth_hint() {
         )
     };
 
-    let mut claude = make_expired(ProviderKind::Claude, false);
-    assert_eq!(claude.handle_action(Action::Select), None);
-    assert!(
-        claude
-            .banner
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("tokshift --provider claude add")
-    );
-
-    let mut codex = make_expired(ProviderKind::Codex, false);
-    assert_eq!(codex.handle_action(Action::Select), None);
-    assert!(
-        codex
-            .banner
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("tokshift --provider codex add")
-    );
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let mut app = make_expired(provider, false);
+        assert_eq!(app.handle_action(Action::Select), None);
+        assert_eq!(app.mode, InputMode::ConfirmAdd { provider });
+        let modal = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
+        assert!(
+            modal.contains(&format!("sign in with `{provider}`")),
+            "{modal}"
+        );
+    }
 
     let mut forced = make_expired(ProviderKind::Claude, true);
     assert_eq!(
@@ -1341,7 +1339,7 @@ fn add_account_modal_flow_and_rendering_for_all_providers() {
         assert_eq!(app.handle_action(yes), Some(BgCommand::AddAccount));
         assert_eq!(app.mode, InputMode::Normal);
         let expected_banner = if provider == ProviderKind::Agy {
-            "Running native agy login to add account...".to_owned()
+            "Finish signing in to agy in your browser...".to_owned()
         } else {
             format!("Importing active {provider} session...")
         };
@@ -1594,15 +1592,15 @@ fn narrow_normal_footer_fits_within_80_columns_without_clipping() {
         .map(|x| buffer[(x, last_row)].symbol())
         .collect();
 
-    for expected in ["Tab", "l:orca", "a:add", "?:help", "q:quit"] {
+    for expected in ["Enter switch", "a add", "Tab", "? help", "q quit"] {
         assert!(
             footer_row.contains(expected),
             "expected narrow 80-col footer to contain {expected:?} without clipping, got: {footer_row:?}"
         );
     }
     assert!(
-        footer_row.trim_end().ends_with("q:quit"),
-        "expected narrow 80-col footer to end cleanly with q:quit, got: {footer_row:?}"
+        footer_row.trim_end().ends_with("q quit"),
+        "expected narrow 80-col footer to end cleanly with q quit, got: {footer_row:?}"
     );
 
     // Wide 120-col footer also fits completely without clipping.
@@ -1888,4 +1886,101 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
         scrolled.contains("Proj-13") && scrolled.contains("14/14"),
         "expected scrolled window to display last pane:\n{scrolled}"
     );
+}
+
+fn two_healthy_accounts() -> Vec<AccountView> {
+    ["first@example.com", "second@example.com"]
+        .map(|id| {
+            make_account(
+                id,
+                id.starts_with("first"),
+                TokenHealth::Healthy {
+                    remaining_secs: 3000,
+                },
+                two_group_sample(),
+                false,
+            )
+        })
+        .into()
+}
+
+#[test]
+fn switching_shows_progress_until_the_result_arrives() {
+    let mut app = App::new(
+        two_healthy_accounts(),
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    app.handle_action(Action::Down);
+    assert!(matches!(
+        app.handle_action(Action::Select),
+        Some(BgCommand::SwitchAccount(_))
+    ));
+
+    app.tick(Instant::now() + BANNER_DURATION * 3);
+    let progress = app.banner.as_ref().expect("progress stays visible");
+    assert_eq!(progress.message, "Switching to second@example.com...");
+
+    app.apply_event(BgEvent::StateReloaded {
+        accounts: two_healthy_accounts(),
+        running_pids: Vec::new(),
+        message: None,
+    });
+    assert_eq!(app.banner, None);
+}
+
+#[test]
+fn problems_stay_on_screen_longer_than_successes() {
+    let mut app = App::new(
+        Vec::new(),
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    let start = Instant::now();
+    app.set_banner_at(BannerSeverity::Error, "Switch failed", start);
+    app.tick(start + BANNER_DURATION);
+    assert!(app.banner.is_some());
+    app.tick(start + PROBLEM_BANNER_DURATION);
+    assert!(app.banner.is_none());
+}
+
+#[test]
+fn account_list_shows_the_numbers_used_on_the_command_line() {
+    let options = TuiOptions {
+        ascii: true,
+        ..TuiOptions::default()
+    };
+    let mut app = App::new(
+        two_healthy_accounts(),
+        options,
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    app.mode = InputMode::Filter {
+        query: "second".to_owned(),
+    };
+
+    let text = buffer_to_text(&render_buffer_snapshot(&mut app, 120, 24));
+    assert!(text.contains("2 o second@example.com"), "{text}");
+}
+
+#[test]
+fn claude_in_orca_explains_where_to_sign_in_and_skips_ide_sync() {
+    let mut app = App::new(
+        Vec::new(),
+        TuiOptions {
+            active_provider: ProviderKind::Claude,
+            ..TuiOptions::default()
+        },
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    app.claude_managed_by_orca = true;
+
+    assert_eq!(app.handle_action(Action::SyncIde), None);
+    app.handle_action(Action::RequestAdd);
+    let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
+    assert!(text.contains("orca account add --agent claude"), "{text}");
 }

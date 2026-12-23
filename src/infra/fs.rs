@@ -384,6 +384,78 @@ impl Drop for FileLock {
     }
 }
 
+/// Lock directory shared with a native CLI that locks by creating `<name>.lock` as a folder.
+///
+/// Removed on drop. A regular file left at the same path would block that CLI for good.
+#[derive(Debug)]
+pub struct DirLock {
+    path: PathBuf,
+}
+
+impl DirLock {
+    /// Creates `path`, waiting up to `timeout` while another process holds it.
+    ///
+    /// A lock untouched for longer than `stale_after` is taken over; `None` never takes over.
+    pub fn acquire(
+        path: &Path,
+        timeout: Duration,
+        stale_after: Option<Duration>,
+    ) -> Result<Self, AppError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match fs::create_dir(path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                    });
+                }
+                // Windows reports PermissionDenied while a removed folder is still closing.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    let is_stale = stale_after.is_some_and(|limit| {
+                        fs::metadata(path)
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .and_then(|modified| modified.elapsed().ok())
+                            .is_some_and(|age| age > limit)
+                    });
+                    if is_stale && fs::remove_dir(path).is_ok() {
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(AppError::WriteFile {
+                            path: path.to_path_buf(),
+                            source: io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "lock is held by another program",
+                            ),
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(LOCK_RETRY_MAX_MS));
+                }
+                Err(source) => {
+                    return Err(AppError::WriteFile {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir(&self.path) {
+            tracing::warn!(path = %self.path.display(), error = %err, "failed to remove lock folder");
+        }
+    }
+}
+
 /// Returns the canonical sidecar lock path (`<target>.lock`) for a given file path.
 pub fn sidecar_lock_path(target: &Path) -> PathBuf {
     let mut name = target.as_os_str().to_os_string();

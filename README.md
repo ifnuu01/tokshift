@@ -74,11 +74,11 @@ Run `tokshift` with no subcommand to open the Ratatui interface:
 | :--- | :--- |
 | `↑` / `↓` / `j` / `k` | Move selection |
 | `Tab` / `Shift+Tab` | Switch provider (`agy` / `claude` / `codex`) |
-| `Enter` | Switch to selected account |
+| `Enter` | Switch to selected account, or sign in again if it needs it |
 | `b` | Switch to best healthy account |
 | `r` | Refresh active account quota |
 | `R` | Refresh all accounts (opt-in swap lock) |
-| `s` | Sync accounts from Antigravity IDE |
+| `s` | Sync accounts from Antigravity IDE (`agy` only) |
 | `l` | Opt-in reload of an interactive Orca pane (with confirmation) |
 | `a` | Add account |
 | `d` | Remove account (with confirmation) |
@@ -122,6 +122,10 @@ Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|te
 Already logged into a provider CLI? `tokshift` **auto-captures** your active session into the vault on `tokshift status` or TUI launch — no manual `add` is needed for your first account.
 
 Set `TOKSHIFT_PROVIDER=claude` or `TOKSHIFT_PROVIDER=codex` to switch the default provider for the current shell, or pass `--provider <name>` per command.
+
+#### `claude` inside Orca
+
+When Orca manages your Claude accounts, tokshift shows all of them automatically and switches with `orca account select`. Tokens stay in each account's own Orca profile and are refreshed there. Open a new Orca terminal to use the new account; Claude sessions that are already open keep theirs. Add an account with `tokshift --provider claude add` or `orca account add --agent claude`, and remove one with `orca account rm`. On macOS tokshift still uses the regular Claude sign-in.
 
 #### `agy` (Google Antigravity)
 

@@ -13,9 +13,10 @@ use zeroize::Zeroizing;
 
 use crate::core::{AppError, CredentialEnvelope, ProviderKind, RefreshError};
 use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
+use crate::providers::claude::CLAUDE_REFRESH_EXPIRES_AT_KEY;
 
 /// Production Anthropic Claude OAuth token endpoint.
-pub const CLAUDE_OAUTH_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
+pub const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 /// Production Anthropic Claude Code public OAuth client identifier.
 pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// Production `OpenAI` Codex OAuth token endpoint.
@@ -257,6 +258,15 @@ impl OAuthTokenRefresher {
             updated.id_token = Some(rotated_id);
         }
         updated.expiry = Some(now + ChronoDuration::seconds(expires_in));
+        if self.provider == ProviderKind::Claude
+            && let Some(secs) = token.refresh_token_expires_in
+        {
+            let expires_at = now + ChronoDuration::seconds(secs.clamp(0, MAX_EXPIRES_IN_SECS));
+            updated.extra.insert(
+                CLAUDE_REFRESH_EXPIRES_AT_KEY.to_owned(),
+                expires_at.timestamp_millis().into(),
+            );
+        }
         Ok(updated)
     }
 }
@@ -278,6 +288,8 @@ struct OAuthTokenResponse {
     id_token: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+    #[serde(default)]
+    refresh_token_expires_in: Option<i64>,
 }
 
 fn non_empty_secret(raw: Option<String>) -> Option<SecretString> {
@@ -321,6 +333,13 @@ pub fn classify_oauth_refresh_error(status: u16, body: &str) -> RefreshError {
     if status == 401 || status == 403 {
         return RefreshError::NeedsReauth {
             reason: format!("oauth authentication failed (HTTP {status})"),
+        };
+    }
+
+    if status == 429 {
+        return RefreshError::Transient {
+            reason: "the sign-in server is rate limiting requests; try again in a few minutes"
+                .to_owned(),
         };
     }
 
@@ -751,7 +770,7 @@ mod tests {
         assert!(
             OAuthTokenRefresher::new(
                 ProviderKind::Claude,
-                "https://console.anthropic.com/v1/oauth/token",
+                "https://platform.claude.com/v1/oauth/token",
                 "   "
             )
             .is_err()
@@ -759,7 +778,7 @@ mod tests {
         assert!(
             OAuthTokenRefresher::new(
                 ProviderKind::Agy,
-                "https://console.anthropic.com/v1/oauth/token",
+                "https://platform.claude.com/v1/oauth/token",
                 "cid"
             )
             .is_err()
