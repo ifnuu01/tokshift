@@ -64,6 +64,7 @@ use crate::providers::codex::{
 
 const MAX_STDIN_TOKEN_BYTES: u64 = 64 * 1024;
 const ENV_OAUTH_CLIENT_ID: &str = "TOKSHIFT_OAUTH_CLIENT_ID";
+const ENV_OAUTH_CLIENT_SECRET: &str = "TOKSHIFT_OAUTH_CLIENT_SECRET";
 const LEGACY_NON_UNIFIED_AGY_WARNING: &str = "legacy non-unified agy credential; if agy CLI asks to sign in again, re-add this account via 'tokshift add' (or press [a] in TUI)";
 
 /// No-op token refresher for Codex so `SessionManager` still performs
@@ -1290,21 +1291,24 @@ fn read_hidden_prompt(prompt: &str) -> Result<SecretString, AppError> {
 
 fn has_custom_oauth_client_override_values(
     tokshift_client_id: Option<&str>,
+    tokshift_client_secret: Option<&str>,
     agy_client_id: Option<&str>,
     agy_client_secret: Option<&str>,
 ) -> bool {
-    let has_tokshift = tokshift_client_id.is_some_and(|v| !v.trim().is_empty());
-    let has_agy = agy_client_id.is_some_and(|v| !v.trim().is_empty())
-        && agy_client_secret.is_some_and(|v| !v.trim().is_empty());
-    has_tokshift || has_agy
+    let non_empty = |val: Option<&str>| val.is_some_and(|v| !v.trim().is_empty());
+    let has_id = non_empty(agy_client_id) || non_empty(tokshift_client_id);
+    let has_secret = non_empty(agy_client_secret) || non_empty(tokshift_client_secret);
+    has_id && has_secret
 }
 
 pub(super) fn has_custom_oauth_client_override() -> bool {
     let tokshift_id = std::env::var(ENV_OAUTH_CLIENT_ID).ok();
+    let tokshift_secret = std::env::var(ENV_OAUTH_CLIENT_SECRET).ok();
     let agy_id = std::env::var("AGY_CLIENT_ID").ok();
     let agy_secret = std::env::var("AGY_CLIENT_SECRET").ok();
     has_custom_oauth_client_override_values(
         tokshift_id.as_deref(),
+        tokshift_secret.as_deref(),
         agy_id.as_deref(),
         agy_secret.as_deref(),
     )
@@ -3836,39 +3840,104 @@ mod tests {
 
     #[test]
     fn custom_oauth_client_override_detection() {
-        assert!(!has_custom_oauth_client_override_values(None, None, None));
+        // All None -> false
+        assert!(!has_custom_oauth_client_override_values(
+            None, None, None, None
+        ));
+        // Whitespace-only values -> false
         assert!(!has_custom_oauth_client_override_values(
             Some("   "),
+            Some("\t"),
+            Some(""),
+            Some(" \n ")
+        ));
+        assert!(!has_custom_oauth_client_override_values(
+            Some("   "),
+            None,
             Some(""),
             Some("secret")
         ));
-        assert!(has_custom_oauth_client_override_values(
+        // TOKSHIFT_OAUTH_CLIENT_ID only (no secret) -> false (regression guard)
+        assert!(!has_custom_oauth_client_override_values(
             Some("custom-id"),
+            None,
             None,
             None
         ));
-        assert!(has_custom_oauth_client_override_values(
-            None,
-            Some("agy-id"),
-            Some("agy-secret")
-        ));
+        // TOKSHIFT_OAUTH_CLIENT_SECRET only (no ID) -> false
         assert!(!has_custom_oauth_client_override_values(
+            None,
+            Some("custom-secret"),
+            None,
+            None
+        ));
+        // AGY_CLIENT_ID only (no secret) -> false
+        assert!(!has_custom_oauth_client_override_values(
+            None,
             None,
             Some("agy-id-only"),
             None
         ));
+        // AGY_CLIENT_SECRET only (no ID) -> false
         assert!(!has_custom_oauth_client_override_values(
+            None,
             None,
             None,
             Some("agy-secret-only")
         ));
+        // AGY_CLIENT_ID + whitespace secret -> false
         assert!(!has_custom_oauth_client_override_values(
+            None,
             None,
             Some("agy-id"),
             Some("   ")
         ));
+        // TOKSHIFT_OAUTH_CLIENT_ID + whitespace secret -> false
+        assert!(!has_custom_oauth_client_override_values(
+            Some("tokshift-id"),
+            Some("   "),
+            None,
+            None
+        ));
+        // AGY_CLIENT_ID + AGY_CLIENT_SECRET -> true
+        assert!(has_custom_oauth_client_override_values(
+            None,
+            None,
+            Some("agy-id"),
+            Some("agy-secret")
+        ));
+        // TOKSHIFT_OAUTH_CLIENT_ID + TOKSHIFT_OAUTH_CLIENT_SECRET -> true
         assert!(has_custom_oauth_client_override_values(
             Some("tokshift-id"),
+            Some("tokshift-secret"),
+            None,
+            None
+        ));
+        // Mixed pair: TOKSHIFT_OAUTH_CLIENT_ID + AGY_CLIENT_SECRET -> true
+        assert!(has_custom_oauth_client_override_values(
+            Some("tokshift-id"),
+            None,
+            None,
+            Some("agy-secret")
+        ));
+        // Mixed pair: AGY_CLIENT_ID + TOKSHIFT_OAUTH_CLIENT_SECRET -> true
+        assert!(has_custom_oauth_client_override_values(
+            None,
+            Some("tokshift-secret"),
+            Some("agy-id"),
+            None
+        ));
+        // Blank AGY_* falls through to valid TOKSHIFT_OAUTH_* pair -> true
+        assert!(has_custom_oauth_client_override_values(
+            Some("tokshift-id"),
+            Some("tokshift-secret"),
+            Some("   "),
+            Some("")
+        ));
+        // Both pairs populated -> true
+        assert!(has_custom_oauth_client_override_values(
+            Some("tokshift-id"),
+            Some("tokshift-secret"),
             Some("agy-id"),
             Some("agy-secret")
         ));

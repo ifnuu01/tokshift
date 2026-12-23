@@ -1567,3 +1567,51 @@ fn long_warning_banner_wraps_cleanly_at_80x24_and_caps_on_tiny_heights() {
         let _ = render_buffer_snapshot(&mut app, width, height);
     }
 }
+
+#[test]
+fn narrow_normal_footer_fits_within_80_columns_without_clipping() {
+    let accounts = vec![make_account(
+        "footer-fit@example.com",
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        vec![],
+        false,
+    )];
+    let mut app = App::new(
+        accounts,
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    assert_eq!(app.mode, InputMode::Normal);
+
+    let buffer = render_buffer_snapshot(&mut app, 80, 24);
+    let last_row = buffer.area.height - 1;
+    let footer_row: String = (0..buffer.area.width)
+        .map(|x| buffer[(x, last_row)].symbol())
+        .collect();
+
+    for expected in ["Tab", "l:orca", "a:add", "?:help", "q:quit"] {
+        assert!(
+            footer_row.contains(expected),
+            "expected narrow 80-col footer to contain {expected:?} without clipping, got: {footer_row:?}"
+        );
+    }
+    assert!(
+        footer_row.trim_end().ends_with("q:quit"),
+        "expected narrow 80-col footer to end cleanly with q:quit, got: {footer_row:?}"
+    );
+
+    // Wide 120-col footer also fits completely without clipping.
+    let wide_buffer = render_buffer_snapshot(&mut app, 120, 24);
+    let wide_last_row = wide_buffer.area.height - 1;
+    let wide_footer: String = (0..wide_buffer.area.width)
+        .map(|x| wide_buffer[(x, wide_last_row)].symbol())
+        .collect();
+    assert!(
+        wide_footer.contains("Tab provider") && wide_footer.trim_end().ends_with("q quit"),
+        "expected wide 120-col footer to fit completely, got: {wide_footer:?}"
+    );
+}

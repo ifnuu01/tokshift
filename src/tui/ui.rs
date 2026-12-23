@@ -713,7 +713,7 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         InputMode::Help => " ?/Esc/q close help ",
         InputMode::Normal => {
             if area.width < 120 {
-                " j/k Enter b:best Tab:prov r/R:ref s:sync l:orca a:add d:del /:find ?:help q:quit "
+                " j/k Enter b:best Tab r/R:ref s:sync l:orca a:add d:del /:find ?:help q:quit "
             } else {
                 " j/k move  Tab provider  Enter switch  b best  r refresh  R all  s sync  l orca  a add  d del  / filter  ? help  q quit "
             }
