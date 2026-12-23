@@ -558,14 +558,12 @@ fn legacy_v1_migration_does_not_create_temp_plaintext_files() {
 }
 
 #[test]
-fn update_check_rejects_invalid_npm_url_override() {
+fn update_check_rejects_invalid_url_override() {
     let dir = TempDir::new().unwrap();
 
     cli_cmd(dir.path())
-        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
-        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
         .env(
-            "TOKSHIFT_UPDATE_NPM_URL",
+            "TOKSHIFT_UPDATE_GITHUB_URL",
             "http://registry.example.com/tokshift/latest",
         )
         .args(["update", "--check"])
@@ -577,10 +575,8 @@ fn update_check_rejects_invalid_npm_url_override() {
         ));
 
     let json_out = cli_cmd(dir.path())
-        .env_remove("TOKSHIFT_UPDATE_NPM_URL")
-        .env_remove("TOKSHIFT_UPDATE_GITHUB_URL")
         .env(
-            "TOKSHIFT_UPDATE_NPM_URL",
+            "TOKSHIFT_UPDATE_GITHUB_URL",
             "http://registry.example.com/tokshift/latest",
         )
         .args(["update", "--check", "--json"])

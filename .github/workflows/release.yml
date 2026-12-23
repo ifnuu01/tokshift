@@ -6,8 +6,8 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      skip_npm_publish:
-        description: "Skip publishing packages to npm (GitHub Release / dry-run only)"
+      publish_npm:
+        description: "Also publish the packages to npm (needs the NPM_TOKEN secret)"
         type: boolean
         default: false
 
@@ -176,7 +176,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: release
-    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.skip_npm_publish))
+    # Not published yet: runs only when started by hand on a tag with publish_npm ticked.
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'workflow_dispatch' && inputs.publish_npm
     permissions:
       contents: read
       id-token: write
@@ -247,14 +248,9 @@ jobs:
       - name: Publish platform and root packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          SKIP_NPM_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_npm_publish || false }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${SKIP_NPM_PUBLISH}" = "true" ]; then
-            echo "skip_npm_publish input is true; skipping npm publish."
-            exit 0
-          fi
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
             echo "::error::NPM_TOKEN secret is not configured; cannot publish packages to npm."
             exit 1

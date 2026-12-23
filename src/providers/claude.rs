@@ -59,6 +59,8 @@ const CLAUDE_REFRESH_LOCK_NAME: &str = ".oauth_refresh.lock";
 const CLAUDE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Claude Code keeps touching its config lock, so an older one was left by a crash.
 const CLAUDE_CONFIG_LOCK_STALE: Duration = Duration::from_secs(15);
+/// Well past any refresh, so only a lock left by a killed process is taken over.
+const CLAUDE_REFRESH_LOCK_STALE: Duration = Duration::from_secs(60);
 
 const MAX_ORCA_POINTER_BYTES: u64 = 16 * 1024;
 
@@ -718,7 +720,7 @@ impl CredentialStore for ClaudeCredentialStore {
         infra_fs::DirLock::acquire(
             &config_dir.join(CLAUDE_REFRESH_LOCK_NAME),
             CLAUDE_LOCK_TIMEOUT,
-            None,
+            Some(CLAUDE_REFRESH_LOCK_STALE),
         )
         .map(Some)
         .map_err(claude_busy_error)

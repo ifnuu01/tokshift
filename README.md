@@ -2,7 +2,7 @@
 
 Cross-platform multi-account switcher for **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)**.
 
-Built in **Rust** (`edition = "2024"`, MSRV `1.89`) and distributed via `npm` using prebuilt platform binaries (`optionalDependencies`, zero `postinstall` scripts, zero runtime dependencies).
+Built in **Rust** (`edition = "2024"`, MSRV `1.89`) and distributed as standalone binaries with zero runtime dependencies.
 
 > **Migrating from `aisw` or `agy-switch`?** `tokshift` (`v3.2.0+`) is a clean rename (no `aisw` or `agy-switch` bin aliases). On first run, `tokshift` automatically migrates existing vaults in order without deleting source files: `aisw` (`%LOCALAPPDATA%\aisw\vault.v3.enc`), `agy-switch` v3 (`%LOCALAPPDATA%\agy-switch\vault.v3.enc`), and legacy v2.1 (`~/.gemini/antigravity-cli/accounts.json`) into `tokshift/vault.v3.enc`. Legacy `aisw` and v2.1 `quota_cache.json` files are read transparently as fallbacks.
 
@@ -10,27 +10,17 @@ Built in **Rust** (`edition = "2024"`, MSRV `1.89`) and distributed via `npm` us
 
 ## Install
 
-```bash
-# Global install
-npm install -g tokshift
+Download the binary for your platform from [GitHub Releases](https://github.com/ifnuu01/tokshift/releases/latest), check it against `SHA256SUMS.txt`, rename it to `tokshift` (`tokshift.exe` on Windows) and put it in a folder on your `PATH`.
 
-# Or run directly with npx
-npx tokshift --help
-```
-
-Prebuilt standalone binaries are also published on [GitHub Releases](https://github.com/ifnuu01/tokshift/releases).
-
-### Supported Platforms
-
-| OS | Architecture | npm Package |
+| OS | Architecture | File |
 | :--- | :--- | :--- |
-| Windows | x64 | `tokshift-win32-x64` |
+| Windows | x64 | `tokshift-win32-x64.exe` |
 | macOS | arm64 (Apple Silicon) | `tokshift-darwin-arm64` |
 | macOS | x64 (Intel) | `tokshift-darwin-x64` |
 | Linux (glibc) | x64 | `tokshift-linux-x64-gnu` |
 | Linux (glibc) | arm64 | `tokshift-linux-arm64-gnu` |
 
-If you install with `--no-optional` or `--omit=optional`, the native binary will not be downloaded. Reinstall without those flags.
+> `tokshift` is **not on npm yet**. Do not install a package with that name from npm: it is not this project.
 
 ---
 
@@ -103,7 +93,7 @@ Run `tokshift` with no subcommand to open the Ratatui interface:
 | `tokshift watch [--interval 5m] [--threshold <pct>] [--dry-run] [--once]` | Run periodic background quota guard checks |
 | `tokshift vault check` | Verify encrypted vault decryption and backup integrity |
 | `tokshift config show \| path` | Show effective configuration or resolved file paths |
-| `tokshift update [--check]` | Check for newer releases via npm or GitHub Releases (24h passive hint; disable with `TOKSHIFT_NO_UPDATE_CHECK=1`) |
+| `tokshift update [--check]` | Check for newer releases on GitHub (24h passive hint; disable with `TOKSHIFT_NO_UPDATE_CHECK=1`) |
 
 Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|text`, `--silent`, `--verbose`, `--force`, `--ascii`, `--no-color`.
 

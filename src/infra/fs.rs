@@ -448,6 +448,33 @@ impl DirLock {
     }
 }
 
+impl DirLock {
+    /// Marks the lock as still in use, so other programs do not take it for abandoned.
+    pub fn keep_alive(&self) {
+        if let Err(err) = open_dir_attributes(&self.path)
+            .and_then(|dir| dir.set_modified(std::time::SystemTime::now()))
+        {
+            tracing::debug!(path = %self.path.display(), error = %err, "failed to renew lock folder");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_dir_attributes(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_dir_attributes(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
 impl Drop for DirLock {
     fn drop(&mut self) {
         if let Err(err) = fs::remove_dir(&self.path) {

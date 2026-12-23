@@ -39,8 +39,9 @@ pub const DEFAULT_ORCA_RELOAD_DELAY: Duration = Duration::from_millis(2000);
 /// Poll interval while waiting for an Orca pane's `agent_identity` to clear after `/exit`.
 const ORCA_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Maximum time to poll for `agent_identity` clearing after sending `/exit`.
-const ORCA_EXIT_MAX_WAIT: Duration = Duration::from_secs(8);
+/// How many reload delays an agent gets to exit after `/exit` (30 s by default); a busy one
+/// may first have to stop its own commands.
+const ORCA_EXIT_WAIT_DELAYS: u32 = 15;
 
 /// Elapsed time after `/exit` before retrying one carriage return if still running.
 const ORCA_EXIT_ENTER_RETRY_AFTER: Duration = Duration::from_millis(1500);
@@ -966,7 +967,7 @@ fn wait_for_orca_exit_ready<O: OrcaClient>(
     }
 
     let started = Instant::now();
-    let max_wait = ORCA_EXIT_MAX_WAIT.max(fallback_delay);
+    let max_wait = fallback_delay * ORCA_EXIT_WAIT_DELAYS;
     let mut retried_enter = false;
     let mut cleared = false;
 

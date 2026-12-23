@@ -197,6 +197,12 @@ pub fn write_stdout_line(line: &str) -> Result<()> {
     Ok(())
 }
 
+/// Writes one line to stderr, leaving stdout clean for scripts.
+pub fn write_stderr_line(line: &str) -> Result<()> {
+    writeln!(io::stderr().lock(), "{line}")?;
+    Ok(())
+}
+
 /// Renders `status` in either JSON or text mode.
 pub fn render_status(cli: &Cli, payload: &StatusPayload) -> Result<()> {
     if cli.effective_format() == OutputFormat::Json {

@@ -73,8 +73,7 @@ function resolveBinaryPath(
     return {
       error:
         `tokshift: missing optional platform package "${entry.pkg}" for ${platform}-${arch}.\n` +
-        'If you installed with --no-optional or --omit=optional, reinstall without those flags:\n' +
-        '  npm install -g tokshift',
+        'If you installed with --no-optional or --omit=optional, reinstall without those flags.',
     };
   }
 }

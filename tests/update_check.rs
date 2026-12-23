@@ -12,9 +12,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokshift::core::update::{
-    DEFAULT_GITHUB_RELEASES_PAGE, InstallMethod, NPM_UPGRADE_COMMAND, SemVer,
-    UPDATE_CACHE_TTL_SECS, UpdateCache, UpdateCheckResult, UpdateEndpoints, UpdateSource,
-    check_for_update, detect_install_method, is_update_check_disabled, upgrade_hint,
+    DEFAULT_GITHUB_RELEASES_PAGE, InstallMethod, SemVer, UPDATE_CACHE_TTL_SECS, UpdateCache,
+    UpdateCheckResult, UpdateEndpoints, UpdateSource, check_for_update, detect_install_method,
+    is_update_check_disabled, upgrade_hint,
 };
 use tokshift::infra::http::HttpClient;
 
@@ -114,9 +114,9 @@ fn install_method_detection_and_hints() {
         InstallMethod::Standalone
     );
 
-    assert_eq!(upgrade_hint(InstallMethod::Npm, None), NPM_UPGRADE_COMMAND);
+    assert!(upgrade_hint(None).contains(DEFAULT_GITHUB_RELEASES_PAGE));
     let url = "https://github.com/ifnuu01/tokshift/releases/tag/v3.2.0";
-    assert!(upgrade_hint(InstallMethod::Standalone, Some(url)).contains(url));
+    assert!(upgrade_hint(Some(url)).contains(url));
 
     assert!(is_update_check_disabled(Some("1")));
     assert!(is_update_check_disabled(Some("true")));
@@ -146,10 +146,10 @@ fn update_cache_respects_24h_ttl_and_recovers_from_corruption() {
         current_version: "3.0.0".to_owned(),
         latest_version: "3.1.0".to_owned(),
         update_available: true,
-        source: UpdateSource::Npm,
+        source: UpdateSource::Github,
         release_url: None,
         install_method: InstallMethod::Npm,
-        upgrade_hint: NPM_UPGRADE_COMMAND.to_owned(),
+        upgrade_hint: upgrade_hint(None),
         checked_at: now,
     };
     cache.write(&result).unwrap();
@@ -164,13 +164,13 @@ fn update_cache_respects_24h_ttl_and_recovers_from_corruption() {
 }
 
 #[tokio::test]
-async fn check_for_update_prefers_npm_when_available() {
-    let npm_url = spawn_mock_http("200 OK", r#"{"version":"3.10.0"}"#).await;
-    let github_url = spawn_mock_http("500 Internal Server Error", "{}").await;
-
+async fn check_for_update_reads_github_and_never_suggests_npm() {
     let endpoints = UpdateEndpoints {
-        npm_latest_url: npm_url,
-        github_latest_url: github_url,
+        github_latest_url: spawn_mock_http(
+            "200 OK",
+            r#"{"tag_name":"v3.10.0","html_url":"https://github.com/ifnuu01/tokshift/releases/tag/v3.10.0"}"#,
+        )
+        .await,
     };
     let now = Utc::now();
     let res = check_for_update(
@@ -186,59 +186,19 @@ async fn check_for_update_prefers_npm_when_available() {
     assert_eq!(res.current_version, "3.2.0");
     assert_eq!(res.latest_version, "3.10.0");
     assert!(res.update_available);
-    assert_eq!(res.source, UpdateSource::Npm);
-    assert_eq!(res.release_url, None);
-    assert_eq!(res.install_method, InstallMethod::Npm);
-    assert_eq!(res.upgrade_hint, NPM_UPGRADE_COMMAND);
+    assert_eq!(res.source, UpdateSource::Github);
     assert_eq!(res.checked_at, now);
+    // Even a copy found in node_modules must not point at the unclaimed npm name.
+    assert_eq!(
+        res.upgrade_hint,
+        "Download the latest release from https://github.com/ifnuu01/tokshift/releases/tag/v3.10.0"
+    );
 }
 
 #[tokio::test]
-async fn check_for_update_falls_back_to_github_on_npm_404_and_503() {
-    for status in ["404 Not Found", "503 Service Unavailable"] {
-        let npm_url = spawn_mock_http(status, r#"{"error":"unavailable"}"#).await;
-        let github_url = spawn_mock_http(
-            "200 OK",
-            r#"{"tag_name":"v3.4.0","html_url":"https://github.com/ifnuu01/tokshift/releases/tag/v3.4.0"}"#,
-        )
-        .await;
-
-        let endpoints = UpdateEndpoints {
-            npm_latest_url: npm_url,
-            github_latest_url: github_url,
-        };
-        let res = check_for_update(
-            &fast_http_client(),
-            &endpoints,
-            "3.0.0",
-            InstallMethod::Standalone,
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(res.source, UpdateSource::Github);
-        assert_eq!(res.latest_version, "3.4.0");
-        assert!(res.update_available);
-        assert_eq!(
-            res.release_url.as_deref(),
-            Some("https://github.com/ifnuu01/tokshift/releases/tag/v3.4.0")
-        );
-        assert!(
-            res.upgrade_hint
-                .contains("https://github.com/ifnuu01/tokshift/releases/tag/v3.4.0")
-        );
-    }
-}
-
-#[tokio::test]
-async fn check_for_update_returns_error_when_both_endpoints_fail() {
-    let npm_url = spawn_mock_http("503 Service Unavailable", "{}").await;
-    let github_url = spawn_mock_http("404 Not Found", "{}").await;
-
+async fn check_for_update_reports_a_failing_github() {
     let endpoints = UpdateEndpoints {
-        npm_latest_url: npm_url,
-        github_latest_url: github_url,
+        github_latest_url: spawn_mock_http("404 Not Found", "{}").await,
     };
     let err = check_for_update(
         &fast_http_client(),
@@ -249,22 +209,17 @@ async fn check_for_update_returns_error_when_both_endpoints_fail() {
     )
     .await
     .unwrap_err();
-
-    let msg = err.to_string();
-    assert!(msg.contains("npm"));
-    assert!(msg.contains("github"));
+    assert!(err.to_string().contains("GitHub"), "{err}");
 }
 
 #[tokio::test]
 async fn cli_update_check_json_writes_cache_and_matches_contract() {
     let dir = TempDir::new().unwrap();
-    let npm_url = spawn_mock_http("200 OK", r#"{"version":"9.9.9"}"#).await;
-    let github_url = spawn_mock_http("500 Internal Server Error", "{}").await;
+    let github_url = spawn_mock_http("200 OK", r#"{"tag_name":"v9.9.9"}"#).await;
 
     let dir_path = dir.path().to_path_buf();
     let output = tokio::task::spawn_blocking(move || {
         cli_cmd(&dir_path)
-            .env("TOKSHIFT_UPDATE_NPM_URL", npm_url)
             .env("TOKSHIFT_UPDATE_GITHUB_URL", github_url)
             .env("TOKSHIFT_INSTALL_METHOD", "npm")
             .args(["update", "--check", "--json"])
@@ -281,9 +236,9 @@ async fn cli_update_check_json_writes_cache_and_matches_contract() {
     assert_eq!(parsed["current_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(parsed["latest_version"], "9.9.9");
     assert_eq!(parsed["update_available"], true);
-    assert_eq!(parsed["source"], "npm");
+    assert_eq!(parsed["source"], "github");
     assert_eq!(parsed["install_method"], "npm");
-    assert_eq!(parsed["upgrade_hint"], NPM_UPGRADE_COMMAND);
+    assert_eq!(parsed["upgrade_hint"], upgrade_hint(None));
 
     assert!(dir.path().join("update_check.json").exists());
 }
@@ -297,10 +252,10 @@ fn passive_hint_respects_silent_json_and_env_disable() {
             current_version: "3.0.0".to_owned(),
             latest_version: "3.9.0".to_owned(),
             update_available: true,
-            source: UpdateSource::Npm,
+            source: UpdateSource::Github,
             release_url: None,
             install_method: InstallMethod::Npm,
-            upgrade_hint: NPM_UPGRADE_COMMAND.to_owned(),
+            upgrade_hint: upgrade_hint(None),
             checked_at: Utc::now(),
         })
         .unwrap();
@@ -377,11 +332,9 @@ async fn github_release_url_validation_rejects_non_https_and_control_chars() {
     ];
 
     for body in invalid_bodies {
-        let npm_url = spawn_mock_http("503 Service Unavailable", "{}").await;
         let github_url = spawn_mock_http("200 OK", body).await;
 
         let endpoints = UpdateEndpoints {
-            npm_latest_url: npm_url,
             github_latest_url: github_url,
         };
         let res = check_for_update(
@@ -409,10 +362,10 @@ fn is_update_available_for_compares_against_running_version() {
         current_version: "3.0.0".to_owned(),
         latest_version: "3.4.0".to_owned(),
         update_available: true,
-        source: UpdateSource::Npm,
+        source: UpdateSource::Github,
         release_url: None,
         install_method: InstallMethod::Npm,
-        upgrade_hint: NPM_UPGRADE_COMMAND.to_owned(),
+        upgrade_hint: upgrade_hint(None),
         checked_at: Utc::now(),
     };
 
@@ -432,10 +385,10 @@ fn passive_hint_suppressed_when_cached_latest_matches_running_version() {
             current_version: "2.0.0".to_owned(),
             latest_version: env!("CARGO_PKG_VERSION").to_owned(),
             update_available: true,
-            source: UpdateSource::Npm,
+            source: UpdateSource::Github,
             release_url: None,
             install_method: InstallMethod::Npm,
-            upgrade_hint: NPM_UPGRADE_COMMAND.to_owned(),
+            upgrade_hint: upgrade_hint(None),
             checked_at: Utc::now(),
         })
         .unwrap();
@@ -459,11 +412,9 @@ async fn github_release_url_validation_rejects_userinfo_spaces_and_empty_host() 
     ];
 
     for body in invalid_bodies {
-        let npm_url = spawn_mock_http("503 Service Unavailable", "{}").await;
         let github_url = spawn_mock_http("200 OK", body).await;
 
         let endpoints = UpdateEndpoints {
-            npm_latest_url: npm_url,
             github_latest_url: github_url,
         };
         let res = check_for_update(
@@ -488,7 +439,6 @@ async fn github_release_url_validation_rejects_userinfo_spaces_and_empty_host() 
 #[tokio::test]
 async fn check_for_update_rejects_non_loopback_http_endpoints() {
     let endpoints = UpdateEndpoints {
-        npm_latest_url: "http://evil.example.com/latest".to_owned(),
         github_latest_url: "http://evil.example.com/releases/latest".to_owned(),
     };
     let err = check_for_update(

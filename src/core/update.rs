@@ -1,5 +1,8 @@
-//! Pure update-check domain logic: strict `SemVer` comparison, npm/GitHub
-//! release lookup with fallback, 24-hour atomic cache, and install-method hints.
+//! Pure update-check domain logic: strict `SemVer` comparison, GitHub release
+//! lookup, 24-hour atomic cache, and upgrade hints.
+//!
+//! npm is deliberately not consulted: `tokshift` is not published there, so whoever
+//! registers that name could otherwise steer users to their own package.
 
 use std::fmt;
 use std::fs;
@@ -19,28 +22,19 @@ use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
 /// Default cache lifetime for release update checks (24 hours).
 pub const UPDATE_CACHE_TTL_SECS: u64 = 86_400;
 
-/// Primary npm registry endpoint for the latest published version.
-pub const DEFAULT_NPM_LATEST_URL: &str = "https://registry.npmjs.org/tokshift/latest";
-
-/// Fallback GitHub Releases endpoint for the latest release metadata.
+/// GitHub Releases endpoint for the latest release metadata.
 pub const DEFAULT_GITHUB_LATEST_URL: &str =
     "https://api.github.com/repos/ifnuu01/tokshift/releases/latest";
 
-/// Default GitHub Releases web page shown for standalone upgrades.
+/// Default GitHub Releases web page shown for upgrades.
 pub const DEFAULT_GITHUB_RELEASES_PAGE: &str =
     "https://github.com/ifnuu01/tokshift/releases/latest";
 
 /// Environment variable overriding detected installation method (`npm` or `standalone`).
 pub const ENV_INSTALL_METHOD: &str = "TOKSHIFT_INSTALL_METHOD";
 
-/// Optional environment variable overriding the npm latest endpoint URL.
-pub const ENV_UPDATE_NPM_URL: &str = "TOKSHIFT_UPDATE_NPM_URL";
-
 /// Optional environment variable overriding the GitHub Releases latest endpoint URL.
 pub const ENV_UPDATE_GITHUB_URL: &str = "TOKSHIFT_UPDATE_GITHUB_URL";
-
-/// Upgrade command shown to users installed via npm.
-pub const NPM_UPGRADE_COMMAND: &str = "npm install -g tokshift@latest";
 
 /// Strict numeric `major.minor.patch` semantic version (no pre-release drift).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -98,7 +92,6 @@ impl FromStr for SemVer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateSource {
-    Npm,
     Github,
 }
 
@@ -106,7 +99,6 @@ impl UpdateSource {
     /// Stable lowercase identifier for text and JSON output.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Npm => "npm",
             Self::Github => "github",
         }
     }
@@ -145,14 +137,12 @@ impl fmt::Display for InstallMethod {
 /// Configurable endpoints for update checks (overridable in local mock tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateEndpoints {
-    pub npm_latest_url: String,
     pub github_latest_url: String,
 }
 
 impl Default for UpdateEndpoints {
     fn default() -> Self {
         Self {
-            npm_latest_url: DEFAULT_NPM_LATEST_URL.to_owned(),
             github_latest_url: DEFAULT_GITHUB_LATEST_URL.to_owned(),
         }
     }
@@ -163,48 +153,26 @@ impl UpdateEndpoints {
     /// override with [`validate_https_or_loopback_url`] and falling back to the
     /// safe HTTPS default (with a warning) if an override is invalid.
     pub fn from_env_or_default() -> Self {
-        Self::from_overrides(
-            env_non_empty(ENV_UPDATE_NPM_URL).as_deref(),
-            env_non_empty(ENV_UPDATE_GITHUB_URL).as_deref(),
-        )
+        Self::from_overrides(env_non_empty(ENV_UPDATE_GITHUB_URL).as_deref())
     }
 
     /// Builds endpoints using optional environment overrides, returning an error
     /// if any non-empty override fails [`validate_https_or_loopback_url`].
     pub fn try_from_env_or_default() -> Result<Self, AppError> {
-        Self::try_from_overrides(
-            env_non_empty(ENV_UPDATE_NPM_URL).as_deref(),
-            env_non_empty(ENV_UPDATE_GITHUB_URL).as_deref(),
-        )
+        Self::try_from_overrides(env_non_empty(ENV_UPDATE_GITHUB_URL).as_deref())
     }
 
     /// Validates explicit optional endpoint overrides strictly.
-    pub fn try_from_overrides(
-        npm_override: Option<&str>,
-        github_override: Option<&str>,
-    ) -> Result<Self, AppError> {
+    pub fn try_from_overrides(github_override: Option<&str>) -> Result<Self, AppError> {
         let mut endpoints = Self::default();
-        if let Some(raw) = npm_override.map(str::trim).filter(|s| !s.is_empty()) {
-            endpoints.npm_latest_url = validate_https_or_loopback_url(raw)?.into();
-        }
         if let Some(raw) = github_override.map(str::trim).filter(|s| !s.is_empty()) {
             endpoints.github_latest_url = validate_https_or_loopback_url(raw)?.into();
         }
         Ok(endpoints)
     }
 
-    fn from_overrides(npm_override: Option<&str>, github_override: Option<&str>) -> Self {
+    fn from_overrides(github_override: Option<&str>) -> Self {
         let mut endpoints = Self::default();
-        if let Some(raw) = npm_override.map(str::trim).filter(|s| !s.is_empty()) {
-            match validate_https_or_loopback_url(raw) {
-                Ok(url) => endpoints.npm_latest_url = url.into(),
-                Err(err) => tracing::warn!(
-                    env = ENV_UPDATE_NPM_URL,
-                    error = %err,
-                    "ignoring invalid update endpoint override; using default"
-                ),
-            }
-        }
         if let Some(raw) = github_override.map(str::trim).filter(|s| !s.is_empty()) {
             match validate_https_or_loopback_url(raw) {
                 Ok(url) => endpoints.github_latest_url = url.into(),
@@ -364,16 +332,11 @@ pub fn detect_current_install_method() -> InstallMethod {
     detect_install_method(exe_path.as_deref(), env_override.as_deref())
 }
 
-/// Builds a human-friendly upgrade instruction matching `method`.
-pub fn upgrade_hint(method: InstallMethod, release_url: Option<&str>) -> String {
-    match method {
-        InstallMethod::Npm => NPM_UPGRADE_COMMAND.to_owned(),
-        InstallMethod::Standalone => {
-            let safe_url = release_url.and_then(sanitize_release_url);
-            let url = safe_url.as_deref().unwrap_or(DEFAULT_GITHUB_RELEASES_PAGE);
-            format!("Download the latest release from {url}")
-        }
-    }
+/// Builds a human-friendly upgrade instruction.
+pub fn upgrade_hint(release_url: Option<&str>) -> String {
+    let safe_url = release_url.and_then(sanitize_release_url);
+    let url = safe_url.as_deref().unwrap_or(DEFAULT_GITHUB_RELEASES_PAGE);
+    format!("Download the latest release from {url}")
 }
 
 fn sanitize_release_url(raw: &str) -> Option<String> {
@@ -397,9 +360,7 @@ pub fn is_update_check_disabled(env_value: Option<&str>) -> bool {
     env_value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
-/// Checks npm first and falls back to GitHub Releases if npm fails.
-///
-/// Returns an explicit [`AppError::Transient`] if both endpoints fail.
+/// Checks GitHub Releases for a newer version.
 pub async fn check_for_update(
     http: &HttpClient,
     endpoints: &UpdateEndpoints,
@@ -409,58 +370,20 @@ pub async fn check_for_update(
 ) -> Result<UpdateCheckResult, AppError> {
     let current = SemVer::from_str(current_version)?;
 
-    let (latest, source, release_url) =
-        match fetch_npm_latest(http, &endpoints.npm_latest_url).await {
-            Ok(version) => (version, UpdateSource::Npm, None),
-            Err(npm_err) => {
-                tracing::warn!(
-                    error = %npm_err,
-                    "npm update check failed; falling back to GitHub Releases"
-                );
-                match fetch_github_latest(http, &endpoints.github_latest_url).await {
-                    Ok((version, url)) => (version, UpdateSource::Github, url),
-                    Err(github_err) => {
-                        return Err(AppError::Transient(format!(
-                            "failed to check for updates: npm ({npm_err}); github ({github_err})"
-                        )));
-                    }
-                }
-            }
-        };
-
+    let (latest, release_url) = fetch_github_latest(http, &endpoints.github_latest_url).await?;
     let update_available = latest > current;
-    let hint = upgrade_hint(install_method, release_url.as_deref());
+    let hint = upgrade_hint(release_url.as_deref());
 
     Ok(UpdateCheckResult {
         current_version: current.to_string(),
         latest_version: latest.to_string(),
         update_available,
-        source,
+        source: UpdateSource::Github,
         release_url,
         install_method,
         upgrade_hint: hint,
         checked_at: now,
     })
-}
-
-async fn fetch_npm_latest(http: &HttpClient, url: &str) -> Result<SemVer, AppError> {
-    let validated = validate_https_or_loopback_url(url)?;
-    let resp = http.get(validated.as_str()).await?;
-    if !resp.is_success() {
-        return Err(AppError::Transient(format!(
-            "npm registry returned HTTP {}",
-            resp.status
-        )));
-    }
-
-    let payload: serde_json::Value = serde_json::from_str(&resp.body)?;
-    let raw_version = payload
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            AppError::Transient("npm response missing string \"version\" field".to_owned())
-        })?;
-    SemVer::from_str(raw_version)
 }
 
 async fn fetch_github_latest(
@@ -505,12 +428,8 @@ mod tests {
 
     #[test]
     fn update_endpoints_validates_overrides_strictly() {
-        let ok = UpdateEndpoints::try_from_overrides(
-            Some("https://registry.example.com/latest"),
-            Some("http://127.0.0.1:9999/releases/latest"),
-        )
-        .expect("valid overrides");
-        assert_eq!(ok.npm_latest_url, "https://registry.example.com/latest");
+        let ok = UpdateEndpoints::try_from_overrides(Some("http://127.0.0.1:9999/releases/latest"))
+            .expect("valid overrides");
         assert_eq!(
             ok.github_latest_url,
             "http://127.0.0.1:9999/releases/latest"
@@ -523,14 +442,10 @@ mod tests {
             "https://registry.example.com/bad path",
         ] {
             assert!(
-                UpdateEndpoints::try_from_overrides(Some(bad), None).is_err(),
-                "expected error for npm override {bad:?}"
-            );
-            assert!(
-                UpdateEndpoints::try_from_overrides(None, Some(bad)).is_err(),
+                UpdateEndpoints::try_from_overrides(Some(bad)).is_err(),
                 "expected error for github override {bad:?}"
             );
-            let fallback = UpdateEndpoints::from_overrides(Some(bad), Some(bad));
+            let fallback = UpdateEndpoints::from_overrides(Some(bad));
             assert_eq!(fallback, UpdateEndpoints::default());
         }
     }

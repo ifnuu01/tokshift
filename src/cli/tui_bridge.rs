@@ -201,6 +201,7 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
         worker_handle.abort();
         let _ = worker_handle.await;
     }
+    super::commands::finish_token_refreshes().await;
     recover_inspect_swap_on_exit(paths);
     Ok(tui_result?)
 }

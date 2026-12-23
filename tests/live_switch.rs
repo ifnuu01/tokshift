@@ -906,7 +906,7 @@ fn mode3_reload_orca_pane_aborts_without_sending_resume_when_agent_never_exits()
             explicit_handle: Some("term_stuck"),
             caller_handle: None,
             current_workspace: None,
-            delay: Duration::from_millis(100),
+            delay: Duration::from_millis(200),
             via_tokshift: false,
         },
     )

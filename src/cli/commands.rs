@@ -328,6 +328,18 @@ struct OAuthRefreshContext {
     storage: OAuthRefreshStorage,
 }
 
+/// Read-locked by every token refresh from sending the old token until the new one is saved.
+static REFRESH_IN_FLIGHT: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Longer than the HTTP timeout plus saving.
+const REFRESH_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often the lock shared with Claude Code is renewed during a refresh.
+const LOCK_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Conventional exit code after Ctrl+C.
+const EXIT_CODE_INTERRUPTED: i32 = 130;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OAuthRefreshTrigger {
     Expired,
@@ -768,28 +780,72 @@ async fn try_refresh_oauth_account(
         } => ((native_lock, lock), base_envelope),
     };
 
-    let refreshed = match ctx.refresher.refresh_async(&base_envelope, now).await {
-        Ok(env) => env,
-        Err(err) => {
-            drop(locks);
-            return Err(map_oauth_refresh_error(provider, &rec.id, err));
+    // The refresh token is single-use: once sent, the replacement must be saved even when
+    // the caller is cancelled. A separate task finishes that, and exiting waits for it.
+    let refresher = ctx.refresher.clone();
+    let persist_storage = ctx.storage.clone();
+    let account_id = rec.id.clone();
+    let mut refresh = tokio::spawn(async move {
+        let _in_flight = REFRESH_IN_FLIGHT.read().await;
+        let (native_lock, _) = &locks;
+        let new_envelope = keep_lock_alive(
+            native_lock.as_ref(),
+            refresher.refresh_async(&base_envelope, now),
+        )
+        .await
+        .map_err(|err| map_oauth_refresh_error(provider, &account_id, err))?;
+
+        spawn_blocking(move || {
+            let _locks = locks;
+            persist_refreshed_oauth_blocking(
+                provider,
+                &persist_storage,
+                &account_id,
+                &new_envelope,
+                now,
+            )
+        })
+        .await
+        .map_err(|err| AppError::Transient(format!("OAuth refresh persist task failed: {err}")))?
+    });
+    let joined = tokio::select! {
+        joined = &mut refresh => joined,
+        Ok(()) = tokio::signal::ctrl_c() => {
+            let _ = refresh.await;
+            std::process::exit(EXIT_CODE_INTERRUPTED);
         }
     };
+    joined.map_err(|err| AppError::Transient(format!("OAuth refresh task failed: {err}")))?
+}
 
-    let persist_storage = ctx.storage.clone();
-    let persist_account_id = rec.id.clone();
-    spawn_blocking(move || {
-        let _locks = locks;
-        persist_refreshed_oauth_blocking(
-            provider,
-            &persist_storage,
-            &persist_account_id,
-            &refreshed,
-            now,
-        )
-    })
-    .await
-    .map_err(|err| AppError::Transient(format!("OAuth refresh persist task failed: {err}")))?
+/// Renews `lock` while `work` runs.
+async fn keep_lock_alive<T>(lock: Option<&infra_fs::DirLock>, work: impl Future<Output = T>) -> T {
+    let mut renew = tokio::time::interval(LOCK_RENEW_INTERVAL);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            _ = renew.tick() => {
+                if let Some(lock) = lock {
+                    lock.keep_alive();
+                }
+            }
+        }
+    }
+}
+
+/// Waits until refreshed tokens are saved. Call before the process exits.
+pub(super) async fn finish_token_refreshes() {
+    if REFRESH_IN_FLIGHT.try_write().is_ok() {
+        return;
+    }
+    let _ = output::write_stderr_line("Saving a refreshed sign-in before closing...");
+    if tokio::time::timeout(REFRESH_FINISH_TIMEOUT, REFRESH_IN_FLIGHT.write())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a token refresh did not finish before exit");
+    }
 }
 
 /// Reusable OAuth quota client pooling the underlying `reqwest::Client` across accounts.
@@ -5116,6 +5172,39 @@ mod tests {
         assert_eq!(disk_raw["mcpOAuth"]["srv"]["token"], "keep-me");
     }
 
+    fn age_dir(path: &Path, secs: u64) {
+        #[cfg(windows)]
+        let dir = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .access_mode(0x100)
+                .custom_flags(0x0200_0000)
+                .open(path)
+        };
+        #[cfg(not(windows))]
+        let dir = std::fs::File::open(path);
+        let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        dir.and_then(|dir| dir.set_modified(modified))
+            .expect("age lock folder");
+    }
+
+    #[tokio::test]
+    async fn the_shared_lock_is_renewed_while_a_refresh_runs() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join(".oauth_refresh.lock");
+        let lock =
+            infra_fs::DirLock::acquire(&path, std::time::Duration::ZERO, None).expect("lock");
+        age_dir(&path, 120);
+        keep_lock_alive(
+            Some(&lock),
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await;
+        let modified = std::fs::metadata(&path).and_then(|meta| meta.modified());
+        let age = modified.expect("mtime").elapsed().unwrap_or_default();
+        assert!(age < std::time::Duration::from_secs(60), "{age:?}");
+    }
+
     async fn refresh_orca_profile(
         home: &Path,
         vault: &Arc<VaultStore<InMemoryKeyProvider>>,
@@ -5182,8 +5271,9 @@ mod tests {
         assert!(matches!(busy, Err(AppError::Transient(_))), "{busy:?}");
         assert_eq!(hits, 0);
         assert!(native_lock.is_dir());
-        std::fs::remove_dir(&native_lock).expect("release native lock");
 
+        // Left behind by a killed process: nobody renews it, so it is taken over.
+        age_dir(&native_lock, 120);
         let (report, hits) = refresh_orca_profile(dir.path(), &vault, &rec).await;
         assert!(report.expect("refresh").is_some());
         assert_eq!(hits, 1);
@@ -5201,6 +5291,95 @@ mod tests {
             .expect("record");
         assert_secret_eq(saved.envelope.refresh_token.as_ref(), "new-rt");
         assert_eq!(saved.envelope.extra.get(UNSAVED_REFRESH_KEY), None);
+    }
+
+    #[tokio::test]
+    async fn quitting_during_a_refresh_still_saves_the_new_token() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(VaultStore::new(
+            dir.path().join("vault.v3.enc"),
+            InMemoryKeyProvider::new(MasterKey::generate()),
+        ));
+        let expired = Utc::now() - Duration::hours(1);
+        let creds_path = dir.path().join(".credentials.json");
+        seed_claude_disk_fixture(
+            &creds_path,
+            &dir.path().join(".claude.json"),
+            "claude@example.com",
+            "old-at",
+            "old-rt",
+            expired,
+        );
+        let rec = make_record(
+            ProviderKind::Claude,
+            "claude@example.com",
+            Some("old-at"),
+            Some("old-rt"),
+            Some(expired),
+        );
+        vault.upsert(rec.clone()).expect("seed vault");
+
+        // The server has used up the old token but has not answered yet.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let token_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = received_tx.send(());
+            let _ = answer_rx.await;
+            let body = r#"{"access_token":"new-at","refresh_token":"new-rt","expires_in":28800}"#;
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+
+        let ctx = OAuthRefreshContext {
+            refresher: OAuthTokenRefresher::new(ProviderKind::Claude, &token_url, "client")
+                .expect("refresher"),
+            storage: OAuthRefreshStorage::Custom {
+                vault: Arc::clone(&vault),
+                store: Some(Arc::new(ClaudeCredentialStore::for_orca_home(dir.path()))),
+                switch_lock_path: dir.path().join("switch-claude.lock"),
+            },
+        };
+        let refreshing = rec.clone();
+        let caller = tokio::spawn(async move {
+            try_refresh_oauth_account(
+                ProviderKind::Claude,
+                &ctx,
+                &refreshing,
+                Utc::now(),
+                OAuthRefreshTrigger::Expired,
+            )
+            .await
+        });
+        received_rx.await.expect("request sent");
+        caller.abort();
+        let _ = caller.await;
+        let _ = answer_tx.send(());
+        finish_token_refreshes().await;
+
+        let saved = vault
+            .find(ProviderKind::Claude, &rec.id)
+            .expect("find")
+            .expect("record");
+        assert_secret_eq(saved.envelope.refresh_token.as_ref(), "new-rt");
+        let disk = std::fs::read_to_string(&creds_path).expect("read");
+        assert!(disk.contains("new-rt"));
+        assert!(!dir.path().join(".oauth_refresh.lock").exists());
     }
 
     #[test]
