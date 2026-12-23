@@ -517,6 +517,89 @@ pub fn is_safe_interactive_target(terminal: &OrcaTerminal, caller_handle: Option
     true
 }
 
+/// Lists all safe, interactive Orca terminal panes actively running `provider`.
+///
+/// Applies the exact same safety and strict provider filters as
+/// [`select_orca_target_for_provider`] (plain shells, other agents, caller,
+/// worker, orchestrator, and ticket panes are never included). Candidates
+/// matching `current_workspace` are ordered first while preserving original
+/// relative order within each group.
+pub fn list_orca_candidates_for_provider<'a>(
+    terminals: &'a [OrcaTerminal],
+    provider: ProviderKind,
+    caller_handle: Option<&str>,
+    current_workspace: Option<&Path>,
+) -> Vec<&'a OrcaTerminal> {
+    let eligible: Vec<&'a OrcaTerminal> = terminals
+        .iter()
+        .filter(|term| {
+            is_safe_interactive_target(term, caller_handle)
+                && terminal_matches_provider(term, provider)
+        })
+        .collect();
+
+    let Some(workspace) = current_workspace else {
+        return eligible;
+    };
+
+    let (mut matching, others): (Vec<&'a OrcaTerminal>, Vec<&'a OrcaTerminal>) =
+        eligible.into_iter().partition(|term| {
+            term.workspace_path
+                .as_deref()
+                .is_some_and(|path| workspace_matches(path, workspace))
+        });
+    matching.extend(others);
+    matching
+}
+
+/// Extracts a concise display title from a raw Orca terminal title.
+///
+/// Shortens Windows or POSIX executable paths (such as
+/// `C:\Program Files\WindowsApps\...\pwsh.exe` or `/usr/bin/zsh`) to their
+/// basename while leaving descriptive conversation titles untouched.
+pub fn short_terminal_title(title: &str) -> &str {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let bytes = trimmed.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let looks_like_exe_path = trimmed.contains('\\')
+        || trimmed.starts_with('/')
+        || is_windows_drive
+        || (trimmed.contains('/') && trimmed.to_ascii_lowercase().ends_with(".exe"));
+    if !looks_like_exe_path {
+        return trimmed;
+    }
+    trimmed
+        .rsplit(['\\', '/'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// Extracts the final folder name from a workspace path, if non-empty.
+pub fn workspace_folder_name(workspace_path: Option<&str>) -> Option<&str> {
+    let raw = workspace_path?.trim().trim_end_matches(['\\', '/']);
+    if raw.is_empty() {
+        return None;
+    }
+    raw.rsplit(['\\', '/']).find(|seg| !seg.is_empty())
+}
+
+fn format_orca_candidate_label(term: &OrcaTerminal) -> String {
+    let folder = workspace_folder_name(term.workspace_path.as_deref());
+    let short_title = short_terminal_title(&term.title);
+    match (folder, short_title.is_empty()) {
+        (Some(dir), true) => format!("{} ({dir})", term.handle),
+        (Some(dir), false) if short_title.eq_ignore_ascii_case(dir) => {
+            format!("{} ({dir})", term.handle)
+        }
+        (Some(dir), false) => format!("{} ({dir}: {short_title})", term.handle),
+        (None, false) => format!("{} ({short_title})", term.handle),
+        (None, true) => term.handle.clone(),
+    }
+}
+
 /// Selects a single unambiguous interactive Orca pane, preferring panes matching
 /// `current_workspace`.
 ///
@@ -592,14 +675,7 @@ pub fn select_orca_target_for_provider<'a>(
 
     let listing: Vec<String> = preferred
         .iter()
-        .map(|term| {
-            let title = term.title.trim();
-            if title.is_empty() {
-                term.handle.clone()
-            } else {
-                format!("{} ({title})", term.handle)
-            }
-        })
+        .map(|term| format_orca_candidate_label(term))
         .collect();
 
     Err(AppError::InvalidInput(format!(

@@ -41,6 +41,7 @@ pub fn map_key_event(key: KeyEvent, mode: &InputMode) -> Option<Action> {
     match mode {
         InputMode::Normal => map_normal_key(key.code),
         InputMode::Filter { .. } => map_filter_key(key.code),
+        InputMode::SelectOrcaPane { .. } => map_select_orca_pane_key(key.code),
         InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::ConfirmOrcaReload { .. }
@@ -78,6 +79,16 @@ fn map_filter_key(code: KeyCode) -> Option<Action> {
         KeyCode::Up => Some(Action::Up),
         KeyCode::Down => Some(Action::Down),
         KeyCode::Char(ch) => Some(Action::FilterChar(ch)),
+        _ => None,
+    }
+}
+
+fn map_select_orca_pane_key(code: KeyCode) -> Option<Action> {
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
+        KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
+        KeyCode::Enter => Some(Action::Select),
+        KeyCode::Esc | KeyCode::Char('q') => Some(Action::ConfirmNo),
         _ => None,
     }
 }

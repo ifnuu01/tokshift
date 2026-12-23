@@ -18,8 +18,8 @@ use crate::core::guard::{
 };
 use crate::core::live_switch::{
     AgyServerReloader, DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions,
-    ServerReloadOutcome, format_provider_resume_shell_command, reload_orca_pane,
-    resolve_provider_binary, run_server_reload, select_orca_target_for_provider,
+    ServerReloadOutcome, format_provider_resume_shell_command, list_orca_candidates_for_provider,
+    reload_orca_pane, resolve_provider_binary, run_server_reload,
 };
 use crate::core::quota::{AgyCliQuotaFetcher, QuotaFetcher};
 use crate::core::scoring::{AccountCandidate, find_best_account, score_report};
@@ -36,7 +36,9 @@ use crate::infra::process::find_running_processes_by_name;
 use crate::providers::agy::{AgyKeyringStore, AgyNativeLoginMode, BrowserOpenMode};
 use crate::providers::claude::ClaudeCredentialStore;
 use crate::providers::codex::CodexCredentialStore;
-use crate::tui::{AccountView, App, BannerSeverity, BgCommand, BgEvent, TuiOptions};
+use crate::tui::{
+    AccountView, App, BannerSeverity, BgCommand, BgEvent, OrcaPaneCandidate, TuiOptions,
+};
 
 /// Graceful shutdown window before aborting the background worker on TUI exit.
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1709,50 +1711,87 @@ async fn handle_add_cli_account(
     }
 }
 
-struct OrcaReloadProbe {
-    handle: String,
-    title: String,
-    workspace_path: Option<String>,
-    agent_identity: Option<String>,
-    resume_command: String,
+fn probe_orca_reload_with_client<O: OrcaClient>(
+    client: &O,
+    provider: ProviderKind,
+    caller_handle: Option<&str>,
+    current_workspace: Option<&Path>,
+) -> BgEvent {
+    let terminals = match client.list_terminals() {
+        Ok(list) => list,
+        Err(err) => {
+            return BgEvent::StatusMessage {
+                severity: BannerSeverity::Warning,
+                message: format!("Orca reload unavailable: {err}"),
+            };
+        }
+    };
+    let resume_command = match format_provider_resume_shell_command(provider, None) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return BgEvent::StatusMessage {
+                severity: BannerSeverity::Warning,
+                message: format!("Orca reload unavailable: {err}"),
+            };
+        }
+    };
+    let mut candidates: Vec<OrcaPaneCandidate> =
+        list_orca_candidates_for_provider(&terminals, provider, caller_handle, current_workspace)
+            .into_iter()
+            .map(|term| OrcaPaneCandidate {
+                handle: term.handle.clone(),
+                title: term.title.clone(),
+                workspace_path: term.workspace_path.clone(),
+                branch: term.branch.clone(),
+                agent_identity: term.agent_identity.clone(),
+            })
+            .collect();
+
+    match candidates.len() {
+        0 => BgEvent::StatusMessage {
+            severity: BannerSeverity::Warning,
+            message: format!("No live {provider} agent pane found in Orca."),
+        },
+        1 => {
+            if let Some(single) = candidates.pop() {
+                BgEvent::OrcaReloadCandidate {
+                    handle: single.handle,
+                    title: single.title,
+                    workspace_path: single.workspace_path,
+                    agent_identity: single.agent_identity,
+                    resume_command,
+                }
+            } else {
+                BgEvent::StatusMessage {
+                    severity: BannerSeverity::Warning,
+                    message: format!("No live {provider} agent pane found in Orca."),
+                }
+            }
+        }
+        _ => BgEvent::OrcaReloadCandidates {
+            candidates,
+            resume_command,
+        },
+    }
 }
 
 async fn handle_probe_orca_reload(provider: ProviderKind) -> BgEvent {
     let caller_handle = std::env::var("ORCA_TERMINAL_HANDLE").ok();
     let current_workspace = std::env::current_dir().ok();
 
-    let res = spawn_blocking(move || -> Result<OrcaReloadProbe> {
+    let res = spawn_blocking(move || {
         let client = CliOrcaClient::default();
-        let terminals = client.list_terminals()?;
-        let target = select_orca_target_for_provider(
-            &terminals,
-            Some(provider),
+        probe_orca_reload_with_client(
+            &client,
+            provider,
             caller_handle.as_deref(),
             current_workspace.as_deref(),
-        )?;
-        let resume_command = format_provider_resume_shell_command(provider, None)?;
-        Ok(OrcaReloadProbe {
-            handle: target.handle.clone(),
-            title: target.title.clone(),
-            workspace_path: target.workspace_path.clone(),
-            agent_identity: target.agent_identity.clone(),
-            resume_command,
-        })
+        )
     })
     .await;
 
     match res {
-        Ok(Ok(probe)) => BgEvent::OrcaReloadCandidate {
-            handle: probe.handle,
-            title: probe.title,
-            workspace_path: probe.workspace_path,
-            agent_identity: probe.agent_identity,
-            resume_command: probe.resume_command,
-        },
-        Ok(Err(err)) => BgEvent::StatusMessage {
-            severity: BannerSeverity::Warning,
-            message: format!("Orca reload unavailable: {err:#}"),
-        },
+        Ok(event) => event,
         Err(join_err) => BgEvent::StatusMessage {
             severity: BannerSeverity::Error,
             message: format!("Orca probe task failed: {join_err}"),
@@ -2214,6 +2253,112 @@ mod tests {
                 assert!(msg.contains("Add account failed: login exited with 1"));
             }
             other => panic!("expected StateReloaded(Error), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_orca_reload_with_client_maps_zero_one_and_many_candidates() {
+        use crate::core::AppError;
+        use crate::infra::orca::OrcaTerminal;
+
+        struct StubOrca(Vec<OrcaTerminal>);
+        impl OrcaClient for StubOrca {
+            fn list_terminals(&self) -> std::result::Result<Vec<OrcaTerminal>, AppError> {
+                Ok(self.0.clone())
+            }
+            fn send_command(
+                &self,
+                _handle: &str,
+                _text: &str,
+            ) -> std::result::Result<(), AppError> {
+                Ok(())
+            }
+        }
+
+        let make_term =
+            |handle: &str, title: &str, ws: &str, identity: Option<&str>| OrcaTerminal {
+                handle: handle.to_owned(),
+                title: title.to_owned(),
+                role: None,
+                workspace_path: Some(ws.to_owned()),
+                branch: Some("refs/heads/main".to_owned()),
+                agent_identity: identity.map(str::to_owned),
+                verdict: Some("live".to_owned()),
+                connected: Some(true),
+                writable: Some(true),
+                orphaned: false,
+                preview: None,
+                metadata: None,
+            };
+
+        // 0 eligible panes -> clean TUI warning (no --orca-terminal CLI hint).
+        let plain = make_term("term_plain", "pwsh.exe", "C:/work/Script", None);
+        let ev_zero = probe_orca_reload_with_client(
+            &StubOrca(vec![plain.clone()]),
+            ProviderKind::Agy,
+            None,
+            Some(Path::new("C:/work/Script")),
+        );
+        match ev_zero {
+            BgEvent::StatusMessage {
+                severity: BannerSeverity::Warning,
+                message,
+            } => {
+                assert_eq!(message, "No live agy agent pane found in Orca.");
+                assert!(!message.contains("--orca-terminal"));
+            }
+            other => panic!("expected Warning StatusMessage, got {other:?}"),
+        }
+
+        // 1 eligible pane -> OrcaReloadCandidate directly.
+        let script = make_term(
+            "term_script",
+            r"C:\Program Files\WindowsApps\pwsh.exe",
+            "C:/work/Script",
+            Some("antigravity"),
+        );
+        let ev_one = probe_orca_reload_with_client(
+            &StubOrca(vec![plain.clone(), script.clone()]),
+            ProviderKind::Agy,
+            None,
+            Some(Path::new("C:/work/Script")),
+        );
+        match ev_one {
+            BgEvent::OrcaReloadCandidate {
+                handle,
+                resume_command,
+                ..
+            } => {
+                assert_eq!(handle, "term_script");
+                assert_eq!(resume_command, "agy -c");
+            }
+            other => panic!("expected OrcaReloadCandidate, got {other:?}"),
+        }
+
+        // 2+ eligible panes -> OrcaReloadCandidates ordered with current workspace first.
+        let groople = make_term(
+            "term_groople",
+            "Groople Project Context Introduction",
+            "C:/work/Groople-Brain",
+            Some("antigravity"),
+        );
+        let ev_many = probe_orca_reload_with_client(
+            &StubOrca(vec![plain, groople, script]),
+            ProviderKind::Agy,
+            None,
+            Some(Path::new("C:/work/Script")),
+        );
+        match ev_many {
+            BgEvent::OrcaReloadCandidates {
+                candidates,
+                resume_command,
+            } => {
+                assert_eq!(resume_command, "agy -c");
+                let handles: Vec<&str> = candidates.iter().map(|c| c.handle.as_str()).collect();
+                assert_eq!(handles, vec!["term_script", "term_groople"]);
+                assert_eq!(candidates[0].branch.as_deref(), Some("refs/heads/main"));
+            }
+            other => panic!("expected OrcaReloadCandidates, got {other:?}"),
         }
     }
 }

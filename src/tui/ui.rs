@@ -12,7 +12,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use super::app::{AccountView, App, BannerSeverity, InputMode, PROVIDER_TABS};
+use super::app::{AccountView, App, BannerSeverity, InputMode, OrcaPaneCandidate, PROVIDER_TABS};
+use crate::core::live_switch::{short_terminal_title, workspace_folder_name};
 use crate::core::quota::format_countdown;
 use crate::core::{AccountSource, QuotaBucket, TokenHealth};
 
@@ -75,6 +76,7 @@ pub fn status_bar_height(app: &App, width: u16, total_height: u16) -> u16 {
         InputMode::Filter { .. } | InputMode::ConfirmDelete { .. } => 1,
         InputMode::Normal
         | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::SelectOrcaPane { .. }
         | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. }
         | InputMode::Help => {
@@ -295,6 +297,20 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         InputMode::ConfirmGlobalRefresh { running_pids } => {
             draw_global_refresh_modal(frame, area, running_pids, palette);
         }
+        InputMode::SelectOrcaPane {
+            candidates,
+            selected,
+            ..
+        } => {
+            draw_orca_pane_picker_modal(
+                frame,
+                area,
+                candidates,
+                *selected,
+                app.options.ascii,
+                palette,
+            );
+        }
         InputMode::ConfirmOrcaReload {
             handle,
             title,
@@ -393,6 +409,7 @@ fn draw_account_list(
         | InputMode::Filter { .. }
         | InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::SelectOrcaPane { .. }
         | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. }
         | InputMode::Help => " Accounts ".to_owned(),
@@ -680,6 +697,7 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
         ]),
         InputMode::Normal
         | InputMode::ConfirmGlobalRefresh { .. }
+        | InputMode::SelectOrcaPane { .. }
         | InputMode::ConfirmOrcaReload { .. }
         | InputMode::ConfirmAdd { .. }
         | InputMode::Help => {
@@ -706,6 +724,7 @@ fn draw_status_bar(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
 fn draw_footer(app: &App, frame: &mut Frame, area: Rect, palette: Palette) {
     let hints = match &app.mode {
         InputMode::Filter { .. } => " Type to filter  Up/Down move  Enter/Esc done ",
+        InputMode::SelectOrcaPane { .. } => " j/k move  Enter select  Esc cancel ",
         InputMode::ConfirmDelete { .. }
         | InputMode::ConfirmGlobalRefresh { .. }
         | InputMode::ConfirmOrcaReload { .. }
@@ -799,6 +818,210 @@ fn draw_global_refresh_modal(
     );
 }
 
+const MAX_ORCA_PICKER_ROWS: usize = 10;
+
+fn draw_orca_pane_picker_modal(
+    frame: &mut Frame,
+    area: Rect,
+    candidates: &[OrcaPaneCandidate],
+    selected: usize,
+    ascii: bool,
+    palette: Palette,
+) {
+    let desired_rows = candidates.len().clamp(1, MAX_ORCA_PICKER_ROWS);
+    let desired_height = u16::try_from(desired_rows.saturating_add(6)).unwrap_or(16);
+    let popup = centered_rect(area, 74, desired_height);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border_active))
+        .title(" Select Orca Pane to Reload ");
+
+    let inner_width = usize::from(popup.width.saturating_sub(2));
+    let inner_height = usize::from(popup.height.saturating_sub(2));
+    if inner_width == 0 || inner_height == 0 {
+        frame.render_widget(block, popup);
+        return;
+    }
+
+    let (show_subtitle, show_blanks, show_hint, visible_rows) = if inner_height >= 6 {
+        (true, true, true, inner_height - 4)
+    } else if inner_height >= 3 {
+        (true, false, false, inner_height - 1)
+    } else {
+        (false, false, false, inner_height)
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_height);
+    if show_subtitle {
+        let subtitle = truncate_to_width(
+            "Choose 1 live pane ONLY (other panes will NOT be touched):",
+            inner_width,
+        );
+        lines.push(Line::from(Span::styled(subtitle, palette.accent_style())));
+    }
+    if show_blanks {
+        lines.push(Line::from(""));
+    }
+
+    let total = candidates.len();
+    let clamped_selected = selected.min(total.saturating_sub(1));
+    if total == 0 {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("  No live Orca panes available.", inner_width),
+            palette.muted_style(),
+        )));
+    } else {
+        let start = if clamped_selected + 1 > visible_rows {
+            (clamped_selected + 1 - visible_rows).min(total.saturating_sub(visible_rows))
+        } else {
+            0
+        };
+        let end = (start + visible_rows).min(total);
+        for (idx, candidate) in candidates.iter().enumerate().take(end).skip(start) {
+            lines.push(render_orca_picker_row(
+                candidate,
+                idx == clamped_selected,
+                ascii,
+                inner_width,
+                palette,
+            ));
+        }
+    }
+
+    if show_blanks {
+        lines.push(Line::from(""));
+    }
+    if show_hint {
+        let hint = if total > visible_rows {
+            format!(
+                "  {}/{total}  j/k move  Enter select  Esc cancel",
+                clamped_selected + 1
+            )
+        } else {
+            "  j/k move  Enter select  Esc cancel".to_owned()
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&hint, inner_width),
+            palette.muted_style(),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(palette.text_style())
+            .block(block),
+        popup,
+    );
+}
+
+fn format_short_branch(branch: Option<&str>) -> Option<String> {
+    let raw = branch?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let stripped = raw.strip_prefix("refs/heads/").unwrap_or(raw).trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+fn is_generic_shell_title(title: &str) -> bool {
+    matches!(
+        title.to_ascii_lowercase().as_str(),
+        "pwsh.exe"
+            | "pwsh"
+            | "powershell.exe"
+            | "powershell"
+            | "cmd.exe"
+            | "bash"
+            | "bash.exe"
+            | "zsh"
+            | "sh"
+            | "fish"
+            | "(untitled)"
+    )
+}
+
+fn render_orca_picker_row(
+    candidate: &OrcaPaneCandidate,
+    is_selected: bool,
+    ascii: bool,
+    inner_width: usize,
+    palette: Palette,
+) -> Line<'static> {
+    let marker = if is_selected {
+        if ascii { " > " } else { " ▶ " }
+    } else {
+        "   "
+    };
+    let marker_w = Span::raw(marker).width();
+
+    let handle_tag = if inner_width >= 24 {
+        let max_handle = (inner_width / 4).clamp(8, 14);
+        let short_handle = truncate_to_width(&candidate.handle, max_handle);
+        format!("  ({short_handle})")
+    } else {
+        String::new()
+    };
+    let handle_w = Span::raw(handle_tag.as_str()).width();
+    let left_budget = inner_width.saturating_sub(marker_w + handle_w);
+
+    let folder_opt = workspace_folder_name(candidate.workspace_path.as_deref());
+    let has_folder = folder_opt.is_some();
+    let folder = folder_opt.unwrap_or("(unknown)");
+
+    let short_title = short_pane_title(&candidate.title);
+    let include_title = if has_folder {
+        !is_generic_shell_title(short_title) && !short_title.eq_ignore_ascii_case(folder)
+    } else {
+        short_title != "(untitled)"
+    };
+
+    let branch_text = format_short_branch(candidate.branch.as_deref())
+        .map(|b| format!(" [{}]", truncate_to_width(&b, 16)));
+
+    let mut left_parts = truncate_to_width(folder, left_budget);
+    let mut used = Span::raw(left_parts.as_str()).width();
+
+    if let Some(branch_tag) = branch_text {
+        let bw = Span::raw(branch_tag.as_str()).width();
+        if used + bw <= left_budget {
+            left_parts.push_str(&branch_tag);
+            used += bw;
+        }
+    }
+
+    if include_title {
+        let remaining = left_budget.saturating_sub(used);
+        if remaining >= 6 {
+            let clipped_title = truncate_to_width(short_title, remaining - 3);
+            left_parts.push_str(" - ");
+            left_parts.push_str(&clipped_title);
+        }
+    }
+
+    let full_text = truncate_to_width(&format!("{marker}{left_parts}{handle_tag}"), inner_width);
+    if is_selected {
+        let pad = inner_width.saturating_sub(Span::raw(full_text.as_str()).width());
+        let padded = format!("{full_text}{}", " ".repeat(pad));
+        return Line::from(Span::styled(padded, palette.selection_style()));
+    }
+
+    let left_w = marker_w + Span::raw(left_parts.as_str()).width();
+    if left_w + handle_w <= inner_width {
+        Line::from(vec![
+            Span::raw(marker),
+            Span::styled(left_parts, palette.text_style()),
+            Span::styled(handle_tag, palette.muted_style()),
+        ])
+    } else {
+        Line::from(Span::styled(full_text, palette.text_style()))
+    }
+}
+
 struct OrcaReloadModalData<'a> {
     handle: &'a str,
     title: &'a str,
@@ -872,23 +1095,12 @@ fn draw_orca_reload_modal(
 }
 
 fn short_pane_title(title: &str) -> &str {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return "(untitled)";
+    let short = short_terminal_title(title);
+    if short.is_empty() {
+        "(untitled)"
+    } else {
+        short
     }
-    let bytes = trimmed.as_bytes();
-    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let looks_like_exe_path = trimmed.contains('\\')
-        || trimmed.starts_with('/')
-        || is_windows_drive
-        || (trimmed.contains('/') && trimmed.to_ascii_lowercase().ends_with(".exe"));
-    if !looks_like_exe_path {
-        return trimmed;
-    }
-    trimmed
-        .rsplit(['\\', '/'])
-        .find(|seg| !seg.is_empty())
-        .unwrap_or(trimmed)
 }
 
 fn format_pane_summary(handle: &str, title: &str, max_cols: usize) -> String {

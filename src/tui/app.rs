@@ -72,6 +72,16 @@ impl AccountView {
     }
 }
 
+/// Live Orca terminal pane eligible for interactive reload selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaPaneCandidate {
+    pub handle: String,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub branch: Option<String>,
+    pub agent_identity: Option<String>,
+}
+
 /// Active keyboard interaction mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputMode {
@@ -84,6 +94,11 @@ pub enum InputMode {
     },
     ConfirmGlobalRefresh {
         running_pids: Vec<u32>,
+    },
+    SelectOrcaPane {
+        candidates: Vec<OrcaPaneCandidate>,
+        selected: usize,
+        resume_command: String,
     },
     ConfirmOrcaReload {
         handle: String,
@@ -169,6 +184,10 @@ pub enum BgEvent {
         title: String,
         workspace_path: Option<String>,
         agent_identity: Option<String>,
+        resume_command: String,
+    },
+    OrcaReloadCandidates {
+        candidates: Vec<OrcaPaneCandidate>,
         resume_command: String,
     },
     ProviderSwitched {
@@ -265,6 +284,7 @@ impl App {
             InputMode::Normal
             | InputMode::ConfirmDelete { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::SelectOrcaPane { .. }
             | InputMode::ConfirmOrcaReload { .. }
             | InputMode::ConfirmAdd { .. }
             | InputMode::Help => return (0..self.accounts.len()).collect(),
@@ -334,6 +354,10 @@ impl App {
             }
             InputMode::ConfirmDelete { .. } => self.handle_confirm_delete_action(action),
             InputMode::ConfirmGlobalRefresh { .. } => self.handle_confirm_refresh_action(action),
+            InputMode::SelectOrcaPane { .. } => {
+                self.handle_select_orca_pane_action(action);
+                None
+            }
             InputMode::ConfirmOrcaReload { .. } => self.handle_confirm_orca_reload_action(action),
             InputMode::ConfirmAdd { .. } => self.handle_confirm_add_action(action),
             InputMode::Help => {
@@ -490,6 +514,7 @@ impl App {
             InputMode::Normal
             | InputMode::Filter { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::SelectOrcaPane { .. }
             | InputMode::ConfirmOrcaReload { .. }
             | InputMode::ConfirmAdd { .. }
             | InputMode::Help => return None,
@@ -561,6 +586,116 @@ impl App {
         }
     }
 
+    fn move_orca_pane_selection(&mut self, delta: isize) {
+        let is_empty = match &mut self.mode {
+            InputMode::SelectOrcaPane {
+                candidates,
+                selected,
+                ..
+            } => {
+                if candidates.is_empty() {
+                    true
+                } else {
+                    let current = (*selected).min(candidates.len() - 1);
+                    *selected = if delta < 0 {
+                        current.saturating_sub(delta.unsigned_abs())
+                    } else {
+                        current
+                            .saturating_add(delta.unsigned_abs())
+                            .min(candidates.len() - 1)
+                    };
+                    false
+                }
+            }
+            InputMode::Normal
+            | InputMode::Filter { .. }
+            | InputMode::ConfirmDelete { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::ConfirmAdd { .. }
+            | InputMode::Help => return,
+        };
+        if is_empty {
+            self.mode = InputMode::Normal;
+            self.set_banner(
+                BannerSeverity::Warning,
+                format!(
+                    "No live {} agent pane found in Orca.",
+                    self.options.active_provider
+                ),
+            );
+        }
+    }
+
+    fn select_current_orca_pane(&mut self) {
+        let chosen = match &self.mode {
+            InputMode::SelectOrcaPane {
+                candidates,
+                selected,
+                resume_command,
+            } => {
+                let idx = (*selected).min(candidates.len().saturating_sub(1));
+                candidates
+                    .get(idx)
+                    .cloned()
+                    .map(|candidate| (candidate, resume_command.clone()))
+            }
+            InputMode::Normal
+            | InputMode::Filter { .. }
+            | InputMode::ConfirmDelete { .. }
+            | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::ConfirmOrcaReload { .. }
+            | InputMode::ConfirmAdd { .. }
+            | InputMode::Help => return,
+        };
+        if let Some((candidate, resume_command)) = chosen {
+            self.banner = None;
+            self.mode = InputMode::ConfirmOrcaReload {
+                handle: candidate.handle,
+                title: candidate.title,
+                workspace_path: candidate.workspace_path,
+                agent_identity: candidate.agent_identity,
+                resume_command,
+            };
+        } else {
+            self.mode = InputMode::Normal;
+            self.set_banner(
+                BannerSeverity::Warning,
+                format!(
+                    "No live {} agent pane found in Orca.",
+                    self.options.active_provider
+                ),
+            );
+        }
+    }
+
+    fn handle_select_orca_pane_action(&mut self, action: Action) {
+        match action {
+            Action::Up => self.move_orca_pane_selection(-1),
+            Action::Down => self.move_orca_pane_selection(1),
+            Action::Select => self.select_current_orca_pane(),
+            Action::ConfirmNo | Action::Quit => {
+                self.mode = InputMode::Normal;
+                self.set_banner(BannerSeverity::Info, "Orca pane reload cancelled.");
+            }
+            Action::SwitchBest
+            | Action::RefreshActive
+            | Action::RefreshAll
+            | Action::SyncIde
+            | Action::RequestOrcaReload
+            | Action::RequestAdd
+            | Action::RequestDelete
+            | Action::OpenFilter
+            | Action::ToggleHelp
+            | Action::NextProvider
+            | Action::PrevProvider
+            | Action::ConfirmYes
+            | Action::FilterChar(_)
+            | Action::FilterBackspace
+            | Action::FilterSubmit => {}
+        }
+    }
+
     fn handle_confirm_orca_reload_action(&mut self, action: Action) -> Option<BgCommand> {
         let handle = match &self.mode {
             InputMode::ConfirmOrcaReload { handle, .. } => handle.clone(),
@@ -568,6 +703,7 @@ impl App {
             | InputMode::Filter { .. }
             | InputMode::ConfirmDelete { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::SelectOrcaPane { .. }
             | InputMode::ConfirmAdd { .. }
             | InputMode::Help => return None,
         };
@@ -610,6 +746,7 @@ impl App {
             | InputMode::Filter { .. }
             | InputMode::ConfirmDelete { .. }
             | InputMode::ConfirmGlobalRefresh { .. }
+            | InputMode::SelectOrcaPane { .. }
             | InputMode::ConfirmOrcaReload { .. }
             | InputMode::Help => return None,
         };
@@ -856,6 +993,10 @@ impl App {
                     };
                 }
             }
+            BgEvent::OrcaReloadCandidates {
+                candidates,
+                resume_command,
+            } => self.apply_orca_reload_candidates(candidates, resume_command),
             BgEvent::ProviderSwitched { .. } | BgEvent::ProviderSwitchFailed { .. } => {}
             BgEvent::StatusMessage { severity, message } => {
                 if matches!(severity, BannerSeverity::Warning | BannerSeverity::Error) {
@@ -865,6 +1006,47 @@ impl App {
                     self.last_error = Some(message.clone());
                 }
                 self.set_banner(severity, message);
+            }
+        }
+    }
+
+    fn apply_orca_reload_candidates(
+        &mut self,
+        mut candidates: Vec<OrcaPaneCandidate>,
+        resume_command: String,
+    ) {
+        if self.mode != InputMode::Normal {
+            return;
+        }
+        match candidates.len() {
+            0 => {
+                self.set_banner(
+                    BannerSeverity::Warning,
+                    format!(
+                        "No live {} agent pane found in Orca.",
+                        self.options.active_provider
+                    ),
+                );
+            }
+            1 => {
+                if let Some(single) = candidates.pop() {
+                    self.banner = None;
+                    self.mode = InputMode::ConfirmOrcaReload {
+                        handle: single.handle,
+                        title: single.title,
+                        workspace_path: single.workspace_path,
+                        agent_identity: single.agent_identity,
+                        resume_command,
+                    };
+                }
+            }
+            _ => {
+                self.banner = None;
+                self.mode = InputMode::SelectOrcaPane {
+                    candidates,
+                    selected: 0,
+                    resume_command,
+                };
             }
         }
     }

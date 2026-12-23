@@ -15,8 +15,8 @@ use tokshift::core::live_switch::{
     DEFAULT_ORCA_RELOAD_DELAY, LiveSwitchOptions, OrcaReloadOptions, OrcaReloadOutcome,
     ServerReloadOutcome, ServerReloader, ServerRestartMode, ServerStatus, build_resume_command,
     coordinate_live_switch, format_provider_resume_shell_command, is_safe_interactive_target,
-    parse_server_status, reload_orca_pane, select_orca_target, select_orca_target_for_provider,
-    validate_conversation_id,
+    list_orca_candidates_for_provider, parse_server_status, reload_orca_pane, select_orca_target,
+    select_orca_target_for_provider, validate_conversation_id,
 };
 use tokshift::core::{AppError, ProviderKind, ScoringConfig};
 use tokshift::infra::orca::{OrcaClient, OrcaTerminal, parse_terminal_list_json};
@@ -923,5 +923,120 @@ fn mode3_default_orca_reload_delay_is_2000ms_and_polls_agent_identity() {
             ("term_poll".to_owned(), "/exit".to_owned()),
             ("term_poll".to_owned(), "agy -c".to_owned()),
         ]
+    );
+}
+
+#[test]
+fn mode3_list_orca_candidates_for_provider_filters_strictly_and_orders_current_workspace_first() {
+    let mut plain_shell = interactive_terminal("term_plain", "pwsh.exe", "C:/work/Script");
+    plain_shell.agent_identity = None;
+
+    let caller = interactive_terminal("term_caller", "Caller Agy", "C:/work/Script");
+    let worker = interactive_terminal("term_worker", "Worker Agy", "C:/work/Script");
+    let ticket_ws = interactive_terminal(
+        "term_ticket",
+        "Ticket Agy",
+        "C:/Users/dev/orca/workspaces/Script/ticket-66-tui-orca-pane-picker",
+    );
+
+    let mut claude_pane = interactive_terminal("term_claude", "Claude CLI", "C:/work/Script");
+    claude_pane.agent_identity = Some("claude-code".to_owned());
+
+    let other_ws_1 = interactive_terminal(
+        "term_groople",
+        "Groople Project Context Introduction",
+        "C:/work/Groople-Brain",
+    );
+    let current_ws_1 = interactive_terminal(
+        "term_script_1",
+        r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.5.2.0_x64__8wekyb3d8bbwe\pwsh.exe",
+        "C:/work/Script",
+    );
+    let other_ws_2 = interactive_terminal("term_other_2", "Other Project", "C:/work/Other");
+    let current_ws_2 = interactive_terminal("term_script_2", "Script Followup", "C:/work/Script");
+
+    let terminals = vec![
+        plain_shell,
+        caller,
+        worker,
+        ticket_ws,
+        claude_pane,
+        other_ws_1,
+        current_ws_1,
+        other_ws_2,
+        current_ws_2,
+    ];
+
+    let candidates = list_orca_candidates_for_provider(
+        &terminals,
+        ProviderKind::Agy,
+        Some("term_caller"),
+        Some(Path::new("C:/work/Script")),
+    );
+    let handles: Vec<&str> = candidates.iter().map(|t| t.handle.as_str()).collect();
+    assert_eq!(
+        handles,
+        vec![
+            "term_script_1",
+            "term_script_2",
+            "term_groople",
+            "term_other_2"
+        ]
+    );
+
+    // Provider filtering is strict: Claude returns only the Claude pane.
+    let claude_candidates = list_orca_candidates_for_provider(
+        &terminals,
+        ProviderKind::Claude,
+        Some("term_caller"),
+        Some(Path::new("C:/work/Script")),
+    );
+    let claude_handles: Vec<&str> = claude_candidates
+        .iter()
+        .map(|t| t.handle.as_str())
+        .collect();
+    assert_eq!(claude_handles, vec!["term_claude"]);
+
+    // Codex has no matching live panes -> empty list.
+    let codex_candidates = list_orca_candidates_for_provider(
+        &terminals,
+        ProviderKind::Codex,
+        Some("term_caller"),
+        Some(Path::new("C:/work/Script")),
+    );
+    assert_eq!(codex_candidates, [] as [&OrcaTerminal; 0]);
+}
+
+#[test]
+fn mode3_select_orca_target_multi_candidate_error_shortens_raw_windows_exe_paths() {
+    let pane_a = interactive_terminal(
+        "term_0708aaaa",
+        r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.5.2.0_x64__8wekyb3d8bbwe\pwsh.exe",
+        r"C:\Users\dev\orca\workspaces\Script",
+    );
+    let pane_b = interactive_terminal(
+        "term_7007bbbb",
+        "Groople Project Context Introduction",
+        r"C:\Users\dev\projects\Groople-Brain",
+    );
+    let err = select_orca_target_for_provider(
+        &[pane_a, pane_b],
+        Some(ProviderKind::Agy),
+        None,
+        Some(Path::new(r"C:\Users\dev\other")),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, AppError::InvalidInput(_)));
+    assert!(msg.contains("term_0708aaaa"), "{msg}");
+    assert!(msg.contains("Script: pwsh.exe"), "{msg}");
+    assert!(msg.contains("term_7007bbbb"), "{msg}");
+    assert!(
+        msg.contains("Groople-Brain: Groople Project Context Introduction"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains(r"C:\Program Files\WindowsApps"),
+        "raw Windows executable path must be shortened: {msg}"
     );
 }

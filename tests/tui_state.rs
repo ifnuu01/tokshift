@@ -13,7 +13,8 @@ use tokshift::core::{
 };
 use tokshift::tui::App;
 use tokshift::tui::app::{
-    AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode, TuiOptions,
+    AccountView, Action, BANNER_DURATION, BannerSeverity, BgCommand, BgEvent, InputMode,
+    OrcaPaneCandidate, TuiOptions,
 };
 use tokshift::tui::events::map_key_event;
 use tokshift::tui::ui::{render_buffer_snapshot, status_bar_height};
@@ -1613,5 +1614,278 @@ fn narrow_normal_footer_fits_within_80_columns_without_clipping() {
     assert!(
         wide_footer.contains("Tab provider") && wide_footer.trim_end().ends_with("q quit"),
         "expected wide 120-col footer to fit completely, got: {wide_footer:?}"
+    );
+}
+
+fn sample_orca_candidates() -> Vec<OrcaPaneCandidate> {
+    vec![
+        OrcaPaneCandidate {
+            handle: "term_07081234-aaaa-4bbb-8ccc-111111111111".to_owned(),
+            title: r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.5.2.0_x64__8wekyb3d8bbwe\pwsh.exe"
+                .to_owned(),
+            workspace_path: Some(r"C:\Users\dev\orca\workspaces\Script".to_owned()),
+            branch: Some("refs/heads/main".to_owned()),
+            agent_identity: Some("antigravity".to_owned()),
+        },
+        OrcaPaneCandidate {
+            handle: "term_7007abcd-dddd-4eee-8fff-222222222222".to_owned(),
+            title: "Groople Project Context Introduction".to_owned(),
+            workspace_path: Some(r"C:\Users\dev\projects\Groople-Brain".to_owned()),
+            branch: Some("refs/heads/main".to_owned()),
+            agent_identity: Some("antigravity".to_owned()),
+        },
+    ]
+}
+
+#[test]
+fn orca_reload_candidates_empty_warns_and_single_opens_confirm_directly() {
+    let mut app = App::new(
+        vec![],
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+
+    // 0 candidates -> warning banner, stays in Normal.
+    app.apply_event(BgEvent::OrcaReloadCandidates {
+        candidates: vec![],
+        resume_command: "agy -c".to_owned(),
+    });
+    assert_eq!(app.mode, InputMode::Normal);
+    let banner = app.banner.as_ref().expect("warning banner");
+    assert_eq!(banner.severity, BannerSeverity::Warning);
+    assert_eq!(banner.message, "No live agy agent pane found in Orca.");
+
+    // 1 candidate -> goes straight to ConfirmOrcaReload (fast 1-key confirmation).
+    let single = sample_orca_candidates().remove(0);
+    let expected_handle = single.handle.clone();
+    app.apply_event(BgEvent::OrcaReloadCandidates {
+        candidates: vec![single],
+        resume_command: "agy -c".to_owned(),
+    });
+    assert!(app.banner.is_none());
+    match &app.mode {
+        InputMode::ConfirmOrcaReload {
+            handle,
+            resume_command,
+            ..
+        } => {
+            assert_eq!(handle, &expected_handle);
+            assert_eq!(resume_command, "agy -c");
+        }
+        other => panic!("expected ConfirmOrcaReload for single candidate, got {other:?}"),
+    }
+}
+
+#[test]
+fn orca_pane_picker_navigation_selection_confirm_and_cancel_flow() {
+    let mut app = App::new(
+        vec![],
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    let candidates = sample_orca_candidates();
+    let groople_handle = candidates[1].handle.clone();
+
+    app.apply_event(BgEvent::OrcaReloadCandidates {
+        candidates: candidates.clone(),
+        resume_command: "agy -c".to_owned(),
+    });
+    assert!(matches!(
+        app.mode,
+        InputMode::SelectOrcaPane { selected: 0, .. }
+    ));
+
+    // Up at top clamps to 0.
+    let up = map_key_event(
+        key_event(KeyCode::Char('k'), KeyEventKind::Press),
+        &app.mode,
+    )
+    .expect("k maps to Up");
+    assert_eq!(up, Action::Up);
+    assert_eq!(app.handle_action(up), None);
+    assert!(matches!(
+        app.mode,
+        InputMode::SelectOrcaPane { selected: 0, .. }
+    ));
+
+    // Down moves to index 1 (Groople-Brain) and clamps on extra Down.
+    let down = map_key_event(
+        key_event(KeyCode::Char('j'), KeyEventKind::Press),
+        &app.mode,
+    )
+    .expect("j maps to Down");
+    assert_eq!(down, Action::Down);
+    assert_eq!(app.handle_action(down), None);
+    assert!(matches!(
+        app.mode,
+        InputMode::SelectOrcaPane { selected: 1, .. }
+    ));
+    let arrow_down = map_key_event(key_event(KeyCode::Down, KeyEventKind::Press), &app.mode)
+        .expect("Down arrow");
+    assert_eq!(app.handle_action(arrow_down), None);
+    assert!(matches!(
+        app.mode,
+        InputMode::SelectOrcaPane { selected: 1, .. }
+    ));
+
+    // Enter transitions to ConfirmOrcaReload for Groople-Brain.
+    let enter = map_key_event(key_event(KeyCode::Enter, KeyEventKind::Press), &app.mode)
+        .expect("Enter maps to Select");
+    assert_eq!(enter, Action::Select);
+    assert_eq!(app.handle_action(enter), None);
+    match &app.mode {
+        InputMode::ConfirmOrcaReload {
+            handle,
+            title,
+            workspace_path,
+            resume_command,
+            ..
+        } => {
+            assert_eq!(handle, &groople_handle);
+            assert_eq!(title, "Groople Project Context Introduction");
+            assert_eq!(
+                workspace_path.as_deref(),
+                Some(r"C:\Users\dev\projects\Groople-Brain")
+            );
+            assert_eq!(resume_command, "agy -c");
+        }
+        other => panic!("expected ConfirmOrcaReload, got {other:?}"),
+    }
+
+    // Pressing y emits ConfirmOrcaReload with that exact handle.
+    let yes = map_key_event(
+        key_event(KeyCode::Char('y'), KeyEventKind::Press),
+        &app.mode,
+    )
+    .expect("y maps to ConfirmYes");
+    assert_eq!(
+        app.handle_action(yes),
+        Some(BgCommand::ConfirmOrcaReload {
+            handle: groople_handle,
+        })
+    );
+    assert_eq!(app.mode, InputMode::Normal);
+
+    // Re-open picker and cancel with Esc and q.
+    for cancel_key in [KeyCode::Esc, KeyCode::Char('q')] {
+        app.apply_event(BgEvent::OrcaReloadCandidates {
+            candidates: candidates.clone(),
+            resume_command: "agy -c".to_owned(),
+        });
+        assert!(matches!(app.mode, InputMode::SelectOrcaPane { .. }));
+        let cancel_action =
+            map_key_event(key_event(cancel_key, KeyEventKind::Press), &app.mode).expect("cancel");
+        assert_eq!(cancel_action, Action::ConfirmNo);
+        assert_eq!(app.handle_action(cancel_action), None);
+        assert_eq!(app.mode, InputMode::Normal);
+        let banner = app.banner.as_ref().expect("cancel banner");
+        assert_eq!(banner.severity, BannerSeverity::Info);
+        assert_eq!(banner.message, "Orca pane reload cancelled.");
+    }
+}
+
+#[test]
+fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
+    let mut app = App::new(
+        vec![],
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    app.apply_event(BgEvent::OrcaReloadCandidates {
+        candidates: sample_orca_candidates(),
+        resume_command: "agy -c".to_owned(),
+    });
+
+    for (width, height) in [(80_u16, 24_u16), (120, 24)] {
+        let buffer = render_buffer_snapshot(&mut app, width, height);
+        let rendered = buffer_to_text(&buffer);
+        assert!(
+            rendered.contains("Select Orca Pane to Reload"),
+            "missing modal title at {width}x{height}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Choose 1 live pane ONLY"),
+            "missing subtitle at {width}x{height}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("▶") && rendered.contains("Script") && rendered.contains("[main]"),
+            "missing Script row at {width}x{height}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Groople-Brain"),
+            "missing Groople-Brain row at {width}x{height}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Groople Project"),
+            "missing descriptive title for Groople-Brain at {width}x{height}:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains(r"C:\Program Files\WindowsApps"),
+            "must never leak raw WindowsApps exe path at {width}x{height}:\n{rendered}"
+        );
+        let last_row = buffer.area.height - 1;
+        let footer_row: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, last_row)].symbol())
+            .collect();
+        assert!(
+            footer_row.contains("j/k move  Enter select  Esc cancel"),
+            "unexpected footer at {width}x{height}: {footer_row:?}"
+        );
+    }
+
+    // ASCII mode uses '>' selection marker instead of '▶'.
+    app.options.ascii = true;
+    let ascii_rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
+    assert!(ascii_rendered.contains("> Script"), "{ascii_rendered}");
+    assert!(!ascii_rendered.contains('▶'), "{ascii_rendered}");
+    app.options.ascii = false;
+
+    // Tiny 40x12 viewport renders cleanly without panic or leaking raw paths.
+    let tiny_rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 40, 12));
+    assert!(tiny_rendered.contains("Script"), "{tiny_rendered}");
+    assert!(tiny_rendered.contains("Groople-Brain"), "{tiny_rendered}");
+    assert!(
+        !tiny_rendered.contains(r"C:\Program Files\WindowsApps"),
+        "{tiny_rendered}"
+    );
+    let tiny_buf = render_buffer_snapshot(&mut app, 40, 12);
+    let tiny_footer: String = (0..tiny_buf.area.width)
+        .map(|x| tiny_buf[(x, tiny_buf.area.height - 1)].symbol())
+        .collect();
+    assert!(
+        tiny_footer.contains("j/k move  Enter select  Esc cancel"),
+        "unexpected tiny footer: {tiny_footer:?}"
+    );
+
+    // Extreme tiny viewports never panic.
+    for (w, h) in [(20_u16, 8_u16), (10, 4), (0, 0)] {
+        let _ = render_buffer_snapshot(&mut app, w, h);
+    }
+
+    // Many candidates (>10) scroll cleanly when navigating to the bottom.
+    let many: Vec<OrcaPaneCandidate> = (0..14)
+        .map(|i| OrcaPaneCandidate {
+            handle: format!("term_pane_{i:02}"),
+            title: format!("Session {i:02}"),
+            workspace_path: Some(format!(r"C:\work\Proj-{i:02}")),
+            branch: Some("refs/heads/dev".to_owned()),
+            agent_identity: Some("antigravity".to_owned()),
+        })
+        .collect();
+    app.mode = InputMode::Normal;
+    app.apply_event(BgEvent::OrcaReloadCandidates {
+        candidates: many,
+        resume_command: "agy -c".to_owned(),
+    });
+    for _ in 0..13 {
+        app.handle_action(Action::Down);
+    }
+    let scrolled = buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24));
+    assert!(
+        scrolled.contains("Proj-13") && scrolled.contains("14/14"),
+        "expected scrolled window to display last pane:\n{scrolled}"
     );
 }
