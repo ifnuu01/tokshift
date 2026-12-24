@@ -250,11 +250,16 @@ fn push_cell(svg: &mut String, cell: &Cell, x: u16, y: u16) {
 }
 
 fn rect(svg: &mut String, (x, y): (u16, u16), (width, height): (u16, u16), fill: &str) {
+    // Blocks must touch when the image is scaled down; thin lines would vanish that way.
+    let edges = if width > 1 && height > 1 {
+        " shape-rendering=\"crispEdges\""
+    } else {
+        ""
+    };
     // Writing to a `String` cannot fail.
     let _ = writeln!(
         svg,
-        "<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" fill=\"{fill}\" \
-         shape-rendering=\"crispEdges\"/>"
+        "<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" fill=\"{fill}\"{edges}/>"
     );
 }
 
