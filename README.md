@@ -99,7 +99,7 @@ Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|te
 
 ---
 
-## Multi-Provider Support (Current: v3.6.1)
+## Multi-Provider Support (Current: v3.6.2)
 
 | Provider | Since | Notes |
 | :--- | :--- | :--- |
