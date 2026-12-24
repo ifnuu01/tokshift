@@ -1,12 +1,22 @@
 # tokshift
 
-Cross-platform multi-account switcher for **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)**.
+**Switch between several Antigravity, Claude Code and Codex accounts from one terminal, without signing in again each time.**
 
-Built in **Rust** (`edition = "2024"`, MSRV `1.89`) and distributed as standalone binaries with zero runtime dependencies.
+[Install](#install) · [Quick start](#quick-start) · [Keys](#keys) · [Commands](#commands) · [Providers](#providers) · [Troubleshooting](#troubleshooting)
 
-> **Migrating from `aisw` or `agy-switch`?** `tokshift` (`v3.2.0+`) is a clean rename (no `aisw` or `agy-switch` bin aliases). On first run, `tokshift` automatically migrates existing vaults in order without deleting source files: `aisw` (`%LOCALAPPDATA%\aisw\vault.v3.enc`), `agy-switch` v3 (`%LOCALAPPDATA%\agy-switch\vault.v3.enc`), and legacy v2.1 (`~/.gemini/antigravity-cli/accounts.json`) into `tokshift/vault.v3.enc`. Legacy `aisw` and v2.1 `quota_cache.json` files are read transparently as fallbacks.
+![tokshift showing four sample accounts and the quota left on the selected one](docs/screenshots/accounts.svg)
 
----
+<sub>All accounts shown on this page are made up.</sub>
+
+## What it does
+
+- **Shows every account and its remaining quota** in one list, read live from the provider.
+- **Switches in one key press**, or picks the account with the most quota left for you.
+- **Keeps you signed in.** Tokens that changed since the last switch are saved before another account takes over.
+- **Continues your work.** Agents open in [Orca](#reload-agents-open-in-orca) can be reloaded together, each in its own conversation.
+- **Encrypts credentials** with AES-256-GCM, with the key kept in your operating system's keychain.
+
+It is a single program written in Rust for Windows, macOS and Linux, with nothing else to install.
 
 ## Install
 
@@ -22,43 +32,43 @@ Download the binary for your platform from [GitHub Releases](https://github.com/
 
 > `tokshift` is **not on npm yet**. Do not install a package with that name from npm: it is not this project.
 
----
+Check that it works:
 
-## Core Design
+```bash
+tokshift --version
+```
 
-### Dynamic Quota (Zero Hardcoded Models)
+## Quick start
 
-`tokshift` parses, caches, scores, and displays whatever `groups[] -> buckets[]` payload the provider returns live (`agy` prefers native `agy usage --json` with fallback to `agy -p "/quota" --output-format json`; `claude` and `codex` ChatGPT OAuth fetch live OAuth usage endpoints, while Codex API key mode reports `N/A`). When upstream providers add, rename, or remove models, scoring weights rebalance automatically without needing a binary update.
+1. **Sign in** to `agy`, `claude` or `codex` as you normally do.
+2. **Run `tokshift`.** The account you are signed in to is saved automatically. Press `Tab` to change provider.
+3. **Add another account** with `a`, then press `Enter` on the one you want to use.
 
-- Real `0.0%` readings are preserved as exhausted (never treated as missing).
-- Optional overrides live in `config.toml` under `[guard]` and `[scoring.group_weights]`.
-- Quota caches are namespaced per provider so identical emails across `agy`, `claude`, and `codex` never collide.
+The same from the command line:
 
-### Anti-Logout Session Preservation
+```bash
+tokshift status                  # list accounts and quota
+tokshift add                     # add another account
+tokshift switch 2                # use account 2
+tokshift best                    # use the account with the most quota left
+tokshift --provider claude best  # the same for Claude Code
+```
 
-Every account switch follows a three-step protocol designed to eliminate unexpected logouts and `invalid_grant` loops:
+Set `TOKSHIFT_PROVIDER=claude` or `TOKSHIFT_PROVIDER=codex` to change the default provider, which is `agy`.
 
-1. **Capture-Before-Switch:** Before overwriting the active OS credential store, any newer expiry, rotated refresh token, or updated envelope field from the currently active account is saved back into the encrypted vault.
-2. **Verify-Before-Activate:** Target tokens are classified (`Healthy`, `ExpiringSoon`, `ExpiredRefreshable`, `NeedsReauth`, `TransientError`) and refreshed when supported. Dead tokens never silently overwrite a working session unless `--force` is passed.
-3. **Lossless Envelope:** Unknown JSON fields introduced by newer CLI versions are preserved verbatim across every round-trip via `#[serde(flatten)]` (including `agy`'s nested `token` structure and Claude's `oauthAccount` metadata).
+## Screenshots
 
-Credentials are encrypted at rest with **AES-256-GCM** (with AAD binding) using a 32-byte random master key stored in the OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service). Legacy v2.1 vaults migrate automatically on first run with encrypted backups.
+### Claude Code accounts
 
-### Live Conversation Switching
+![The Claude tab with two sample accounts and their 5-hour and weekly quota](docs/screenshots/claude.svg)
 
-Keep your terminal workflow moving without manually typing `/exit` and `agy -c`:
+### Reload agents open in Orca
 
-1. **Shared `agy server` Auto-Reload:** When `agy server` is running, switching accounts automatically runs `agy server restart --wait` (`--force` with global `--force`, or skip via `--no-reload-server`) so conversations stay alive while credentials reload.
-2. **Seamless Auto-Resume (`--resume`):** Pass `--resume` (optionally `--conversation <ID>`) to `switch`, `best`, or `next` to launch the provider's native resume command in-place (`agy -c`, `claude --continue`, `codex resume --last`). Use `tokshift run -- <args...>` to run the active provider CLI with scrubbed environment variables.
-3. **Opt-In Orca Pane Reload (`--reload-orca` / TUI `l`):** Stop the agent in an Orca pane, even mid-task, and reopen it in the same conversation. In the TUI, `l` lists every pane running the current provider and reloads all checked ones at once; `--reload-orca` handles one pane (optionally `--orca-terminal <HANDLE>`). Permission, sandbox and model options the agent was started with are kept. Caller panes and worker/orchestrator agent panes are strictly excluded.
+Press `l` after switching to restart the agents in the panes you check. Each one stops, even mid-task, and continues its own conversation with the new account.
 
----
+![Picker listing three sample Orca panes, all checked for reload](docs/screenshots/reload.svg)
 
-## Usage
-
-### Interactive TUI
-
-Run `tokshift` with no subcommand to open the Ratatui interface:
+## Keys
 
 | Key | Action |
 | :--- | :--- |
@@ -76,7 +86,7 @@ Run `tokshift` with no subcommand to open the Ratatui interface:
 | `?` | Toggle help |
 | `q` | Quit |
 
-### CLI Reference
+## Commands
 
 | Command | Description |
 | :--- | :--- |
@@ -97,9 +107,7 @@ Run `tokshift` with no subcommand to open the Ratatui interface:
 
 Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|text`, `--silent`, `--verbose`, `--force`, `--ascii`, `--no-color`.
 
----
-
-## Multi-Provider Support (Current: v3.6.2)
+## Providers
 
 | Provider | Since | Notes |
 | :--- | :--- | :--- |
@@ -107,27 +115,17 @@ Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|te
 | `claude` (Claude Code) | **Since v3.2.0** | Capture-Before-Switch for rotating OAuth tokens, lossless `oauthAccount` merge with sidecar file locking, native session enrollment, live OAuth quota `usage` & `guard` |
 | `codex` (OpenAI Codex) | **Since v3.2.0** | ChatGPT OAuth (with live OAuth quota `usage` & `guard`) and multi-profile API key switching (`usage`/`guard` report `N/A` in API key mode) with unique IDs and isolated namespaces |
 
-### Provider Guides (`agy`, `claude`, `codex`)
-
-Already logged into a provider CLI? `tokshift` **auto-captures** your active session into the vault on `tokshift status` or TUI launch — no manual `add` is needed for your first account.
-
-Set `TOKSHIFT_PROVIDER=claude` or `TOKSHIFT_PROVIDER=codex` to switch the default provider for the current shell, or pass `--provider <name>` per command.
-
-#### `claude` inside Orca
-
-When Orca manages your Claude accounts, tokshift shows all of them automatically and switches with `orca account select`. Tokens stay in each account's own Orca profile and are refreshed there. Open a new Orca terminal to use the new account; Claude sessions that are already open keep theirs. Add an account with `tokshift --provider claude add` or `orca account add --agent claude`, and remove one with `orca account rm`. On macOS tokshift still uses the regular Claude sign-in.
-
-#### `agy` (Google Antigravity)
+### Antigravity (`agy`)
 
 ```bash
 tokshift status
 tokshift usage --all
-tokshift 2 --resume
+tokshift switch 2 --resume
 ```
 
 Accounts shown as needing re-authentication with "old agy sign-in format" were saved by an older sign-in that current `agy` builds reject. Run `tokshift add` once for each of them. Until then `switch`, `best`, `next`, `guard`, and refresh-all leave them alone so your working session is not signed out (`--force` still switches to one, for older `agy` versions). Accounts imported with `tokshift sync` use the old format too.
 
-#### `claude` (Claude Code)
+### Claude Code (`claude`)
 
 1. Run `tokshift --provider claude status` (or launch the TUI) to auto-capture your first already logged-in account.
 2. To add a second account, sign in with `claude /login`, then run `tokshift --provider claude add`.
@@ -139,7 +137,11 @@ tokshift --provider claude switch 2 --resume
 
 `tokshift` preserves the full `oauthAccount` snapshot in `~/.claude.json` under a sidecar file lock so switching accounts never clobbers organization or role metadata. Live OAuth quota `usage` and `guard` checks are supported for Claude Code OAuth sessions (`tokshift --provider claude usage` / `guard`).
 
-#### `codex` (OpenAI Codex)
+#### Claude accounts managed by Orca
+
+When Orca manages your Claude accounts, tokshift shows all of them automatically and switches with `orca account select`. Tokens stay in each account's own Orca profile and are refreshed there. Open a new Orca terminal to use the new account; Claude sessions that are already open keep theirs. Add an account with `tokshift --provider claude add` or `orca account add --agent claude`, and remove one with `orca account rm`. On macOS tokshift still uses the regular Claude sign-in.
+
+### OpenAI Codex (`codex`)
 
 - **ChatGPT OAuth:** Automatically captured from `~/.codex/auth.json` (with OS keyring fallback) when running `tokshift --provider codex status` or launching the TUI. Supports live OAuth quota `usage` and `guard` checks (`tokshift --provider codex usage` / `guard`).
 - **API key profile:** Import a key safely over stdin (note: live quota `usage` and `guard` report `N/A` for API key profiles):
@@ -154,22 +156,55 @@ echo "$OPENAI_API_KEY" | tokshift --provider codex add --token-stdin
 tokshift --provider codex switch 2 --resume
 ```
 
----
+## Troubleshooting
 
-## Repository Layout
+| What you see | What to do |
+| :--- | :--- |
+| `SIGN IN AGAIN` | The saved sign-in no longer works. Select the account and press `Enter`, or run `tokshift add`. |
+| `AUTO-RENEWS` | Nothing. The token renews when the account is used. |
+| `TRY AGAIN` | A temporary problem, often the network. Press `r` to retry. |
+| An open agent still uses the old account | Agents read the account when they start. Restart it, or press `l` if it runs in Orca. |
+| The vault may be damaged | Run `tokshift vault check`. It checks the vault and its backup. |
 
-```text
-src/                Rust v3 CLI, TUI, core engine, infra, and provider modules
-tests/              Rust integration tests and npm launcher tests
-npm/                Root npm launcher and 5 platform optionalDependency packages
-scripts/            npm staging and version-sync verification scripts
-agy-ide-switch/     Companion VS Code / Antigravity IDE extension
-.github/workflows/  SHA-pinned CI and release workflows
-```
+## How it works
 
----
+### Quota
 
-## Building from Source
+`tokshift` parses, caches, scores, and displays whatever `groups[] -> buckets[]` payload the provider returns live (`agy` prefers native `agy usage --json` with fallback to `agy -p "/quota" --output-format json`; `claude` and `codex` ChatGPT OAuth fetch live OAuth usage endpoints, while Codex API key mode reports `N/A`). When upstream providers add, rename, or remove models, scoring weights rebalance automatically without needing a binary update.
+
+- Real `0.0%` readings are preserved as exhausted (never treated as missing).
+- Optional overrides live in `config.toml` under `[guard]` and `[scoring.group_weights]`.
+- Quota caches are namespaced per provider so identical emails across `agy`, `claude`, and `codex` never collide.
+
+### Staying signed in
+
+Every account switch follows a three-step protocol designed to eliminate unexpected logouts and `invalid_grant` loops:
+
+1. **Capture-Before-Switch:** Before overwriting the active OS credential store, any newer expiry, rotated refresh token, or updated envelope field from the currently active account is saved back into the encrypted vault.
+2. **Verify-Before-Activate:** Target tokens are classified (`Healthy`, `ExpiringSoon`, `ExpiredRefreshable`, `NeedsReauth`, `TransientError`) and refreshed when supported. Dead tokens never silently overwrite a working session unless `--force` is passed.
+3. **Lossless Envelope:** Unknown JSON fields introduced by newer CLI versions are preserved verbatim across every round-trip via `#[serde(flatten)]` (including `agy`'s nested `token` structure and Claude's `oauthAccount` metadata).
+
+Credentials are encrypted at rest with **AES-256-GCM** (with AAD binding) using a 32-byte random master key stored in the OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service). Legacy v2.1 vaults migrate automatically on first run with encrypted backups.
+
+### Continuing a conversation after a switch
+
+1. **Shared `agy server` Auto-Reload:** When `agy server` is running, switching accounts automatically runs `agy server restart --wait` (`--force` with global `--force`, or skip via `--no-reload-server`) so conversations stay alive while credentials reload.
+2. **Seamless Auto-Resume (`--resume`):** Pass `--resume` (optionally `--conversation <ID>`) to `switch`, `best`, or `next` to launch the provider's native resume command in-place (`agy -c`, `claude --continue`, `codex resume --last`). Use `tokshift run -- <args...>` to run the active provider CLI with scrubbed environment variables.
+3. **Opt-In Orca Pane Reload (`--reload-orca` / TUI `l`):** Stop the agent in an Orca pane, even mid-task, and reopen it in the same conversation. In the TUI, `l` lists every pane running the current provider and reloads all checked ones at once; `--reload-orca` handles one pane (optionally `--orca-terminal <HANDLE>`). Permission, sandbox and model options the agent was started with are kept. Caller panes and worker/orchestrator agent panes are strictly excluded.
+
+### Security
+
+- PATH-safe binary resolution (ignores CWD on Windows) and environment variable scrubbing before spawning child processes.
+- Bounded streaming HTTP responses and disabled automatic redirects.
+- Memory zeroization for master keys and DPAPI buffers via `zeroize` and `secrecy`, plus RAII `LocalFree` cleanup on Windows.
+- Hardened loopback OAuth callback server with per-connection read timeouts, `GET`/`/callback`/`Host` validation, CSRF `state`, PKCE S256, HTML escaping, and strict CSP/headers.
+- SHA-pinned GitHub Actions, clean-room release builds, and zero npm lifecycle scripts.
+
+## Migrating from `aisw` or `agy-switch`
+
+On first run, `tokshift` imports existing accounts automatically and leaves the old files in place. It looks for `aisw` (`%LOCALAPPDATA%\aisw\vault.v3.enc`), then `agy-switch` v3 (`%LOCALAPPDATA%\agy-switch\vault.v3.enc`), then v2.1 (`~/.gemini/antigravity-cli/accounts.json`). The old command names are not kept as aliases.
+
+## Building from source
 
 Prerequisites: [Rust](https://rustup.rs/) 1.89+ (edition 2024) and Node.js 18+.
 
@@ -194,15 +229,23 @@ node scripts/package-npm.mjs --stage x86_64-pc-windows-msvc --bin target/release
 node npm/tokshift/bin/cli.js --version
 ```
 
----
+To redraw the screenshots after changing the TUI (sample accounts only, your own are never read):
 
-## Security Highlights
+```bash
+cargo run --example screenshots
+```
 
-- PATH-safe binary resolution (ignores CWD on Windows) and environment variable scrubbing before spawning child processes.
-- Bounded streaming HTTP responses and disabled automatic redirects.
-- Memory zeroization for master keys and DPAPI buffers via `zeroize` and `secrecy`, plus RAII `LocalFree` cleanup on Windows.
-- Hardened loopback OAuth callback server with per-connection read timeouts, `GET`/`/callback`/`Host` validation, CSRF `state`, PKCE S256, HTML escaping, and strict CSP/headers.
-- SHA-pinned GitHub Actions, clean-room release builds, and zero npm lifecycle scripts.
+### Repository layout
+
+```text
+src/                Rust v3 CLI, TUI, core engine, infra, and provider modules
+examples/           Generator for the screenshots in this README
+tests/              Rust integration tests and npm launcher tests
+npm/                Root npm launcher and 5 platform optionalDependency packages
+scripts/            npm staging and version-sync verification scripts
+agy-ide-switch/     Companion VS Code / Antigravity IDE extension
+.github/workflows/  SHA-pinned CI and release workflows
+```
 
 ## License
 
