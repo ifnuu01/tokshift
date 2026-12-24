@@ -190,10 +190,17 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
         }
     });
 
-    let tui_result = crate::tui::run_tui(app, cmd_tx, event_rx).await;
+    let (tui_result, shutdown_timeout) = tokio::select! {
+        result = crate::tui::run_tui(app, cmd_tx, event_rx) => (result, WORKER_SHUTDOWN_TIMEOUT),
+        // There are only seconds left, so nothing but the tokens below is waited for.
+        () = super::commands::terminal_closed() => {
+            ratatui::restore();
+            (Ok(()), Duration::ZERO)
+        }
+    };
     let _ = shutdown_tx.send(true);
     let mut worker_handle = worker;
-    if tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, &mut worker_handle)
+    if tokio::time::timeout(shutdown_timeout, &mut worker_handle)
         .await
         .is_err()
     {

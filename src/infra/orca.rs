@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::core::AppError;
 use crate::core::quota::sanitize_stderr;
 use crate::infra::fs::{resolve_binary_in_path, scrub_sensitive_env};
+use crate::infra::process::args_of_process_with_env;
 
 /// Default timeout applied to `orca` CLI subprocess invocations.
 pub const DEFAULT_ORCA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -204,6 +205,11 @@ pub trait OrcaClient: Send + Sync {
         Ok(())
     }
 
+    /// Arguments the `agent` running in the pane was started with; empty when unknown.
+    fn agent_args(&self, _agent: &str, _handle: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Marks the current end of the pane's output, or `None` when it cannot be read.
     fn output_cursor(&self, _handle: &str) -> Result<Option<String>, AppError> {
         Ok(None)
@@ -355,6 +361,11 @@ impl OrcaAccountSelector for CliOrcaClient {
 }
 
 impl OrcaClient for CliOrcaClient {
+    fn agent_args(&self, agent: &str, handle: &str) -> Vec<String> {
+        // Orca gives everything started in a pane that pane's handle.
+        args_of_process_with_env(agent, "ORCA_TERMINAL_HANDLE", handle).unwrap_or_default()
+    }
+
     fn list_terminals(&self) -> Result<Vec<OrcaTerminal>, AppError> {
         let binary = resolve_binary_in_path("orca")?;
         let mut cmd = Command::new(binary);

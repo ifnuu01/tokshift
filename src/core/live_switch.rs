@@ -804,6 +804,11 @@ pub fn reload_orca_pane<O: OrcaClient>(
     } else {
         None
     };
+    // The process, and with it how it was started, is gone after `/exit`.
+    let options = launch_options(
+        opts.provider,
+        &client.agent_args(opts.provider.as_str(), &target_handle),
+    );
     client.send_exit(&target_handle)?;
     if !opts.delay.is_zero() {
         let wait_mode = if had_agent_identity {
@@ -824,6 +829,7 @@ pub fn reload_orca_pane<O: OrcaClient>(
         Some(None) => opts.provider.as_str().to_owned(),
         None => requested,
     };
+    let command = with_launch_options(&command, &options);
     let resume_command = if opts.via_tokshift {
         run_through_tokshift(opts.provider, &command)
     } else {
@@ -890,6 +896,97 @@ pub fn reload_orca_panes<O: OrcaClient>(
         });
     }
     Ok(results)
+}
+
+/// Options a reloaded agent is started with again, as `(name, takes a value)`.
+///
+/// Losing these would change what the agent may do on its own, or which model answers.
+fn kept_options(provider: ProviderKind) -> &'static [(&'static str, bool)] {
+    match provider {
+        ProviderKind::Agy => &[
+            ("--dangerously-skip-permissions", false),
+            ("--sandbox", false),
+            ("--mode", true),
+            ("--model", true),
+        ],
+        ProviderKind::Claude => &[
+            ("--dangerously-skip-permissions", false),
+            ("--allow-dangerously-skip-permissions", false),
+            ("--permission-mode", true),
+            ("--model", true),
+            ("--effort", true),
+        ],
+        ProviderKind::Codex => &[
+            ("--dangerously-bypass-approvals-and-sandbox", false),
+            ("--yolo", false),
+            ("--full-auto", false),
+            ("--sandbox", true),
+            ("-s", true),
+            ("--ask-for-approval", true),
+            ("-a", true),
+            ("--model", true),
+            ("-m", true),
+            ("--profile", true),
+            ("-p", true),
+        ],
+    }
+}
+
+/// Picks the [`kept_options`] out of the arguments an agent was started with.
+fn launch_options(provider: ProviderKind, args: &[String]) -> Vec<String> {
+    let mut options = Vec::new();
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        let Some((_, takes_value)) = kept_options(provider)
+            .iter()
+            .find(|(kept, _)| *kept == name)
+        else {
+            continue;
+        };
+        if !takes_value {
+            if inline_value.is_none_or(|value| value == "true") {
+                options.push(name.to_owned());
+            }
+            continue;
+        }
+        let value = inline_value.or_else(|| args.next().map(String::as_str));
+        if let Some(value) = value.and_then(shell_safe_value) {
+            options.push(name.to_owned());
+            options.push(value);
+        }
+    }
+    options
+}
+
+/// Quotes `value` for PowerShell, cmd and POSIX shells alike, refusing what they could expand.
+fn shell_safe_value(value: &str) -> Option<String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-');
+    if value.is_empty() || value.starts_with('-') {
+        None
+    } else if value.bytes().all(plain) {
+        Some(value.to_owned())
+    } else if value
+        .bytes()
+        .all(|b| plain(b) || matches!(b, b' ' | b'(' | b')' | b'[' | b']'))
+    {
+        Some(format!("\"{value}\""))
+    } else {
+        None
+    }
+}
+
+/// Turns `agy --conversation=<id>` into `agy <options> --conversation=<id>`.
+fn with_launch_options(command: &str, options: &[String]) -> String {
+    let (binary, rest) = command.split_once(' ').unwrap_or((command, ""));
+    std::iter::once(binary)
+        .chain(options.iter().map(String::as_str))
+        .chain((!rest.is_empty()).then_some(rest))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Turns `claude --resume <id>` into `tokshift --provider claude run -- --resume <id>`.
@@ -1177,6 +1274,70 @@ mod tests {
     fn exit_code(code: i32) -> ExitStatus {
         use std::os::unix::process::ExitStatusExt;
         ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn a_reloaded_agent_keeps_its_permission_sandbox_and_model_options() {
+        let reopened = |provider, args: &[&str], command| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            with_launch_options(command, &launch_options(provider, &args))
+        };
+
+        assert_eq!(
+            reopened(
+                ProviderKind::Agy,
+                &[
+                    "--dangerously-skip-permissions",
+                    "--sandbox=true",
+                    "--conversation=old",
+                    "--model",
+                    "Gemini 4 (High)",
+                    "--mode=plan",
+                ],
+                "agy --conversation new",
+            ),
+            "agy --dangerously-skip-permissions --sandbox --model \"Gemini 4 (High)\" --mode plan --conversation new"
+        );
+        assert_eq!(
+            reopened(
+                ProviderKind::Claude,
+                &[
+                    "--resume",
+                    "old",
+                    "--permission-mode",
+                    "plan",
+                    "--plugin-dir",
+                    "x"
+                ],
+                "claude --resume new",
+            ),
+            "claude --permission-mode plan --resume new"
+        );
+        assert_eq!(
+            reopened(
+                ProviderKind::Codex,
+                &["-s", "read-only", "resume", "old"],
+                "codex"
+            ),
+            "codex -s read-only"
+        );
+        // Switched off, part of the prompt, or something a shell would act on.
+        assert_eq!(
+            reopened(
+                ProviderKind::Agy,
+                &[
+                    "--sandbox=false",
+                    "--model",
+                    "x\"; calc; $(id)",
+                    "--mode",
+                    "%PATH%",
+                    "--",
+                    "--dangerously-skip-permissions",
+                ],
+                "agy",
+            ),
+            "agy"
+        );
     }
 
     #[test]

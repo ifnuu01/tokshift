@@ -607,6 +607,21 @@ impl OrcaClient for TalkingOrcaClient {
         Ok(())
     }
 
+    fn agent_args(&self, agent: &str, handle: &str) -> Vec<String> {
+        let gone = self
+            .exited
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|done| done == handle);
+        assert!(!gone, "the options must be read before the agent exits");
+        if (agent, handle) == ("agy", "term_b") {
+            vec!["--dangerously-skip-permissions".to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn output_cursor(&self, handle: &str) -> Result<Option<String>, AppError> {
         assert!(
             !self
@@ -677,7 +692,9 @@ fn bulk_reload_continues_each_pane_in_its_own_conversation() {
     );
     assert_eq!(
         client.sent_to("term_b"),
-        [format!("agy --conversation {SECOND_ID}")]
+        [format!(
+            "agy --dangerously-skip-permissions --conversation {SECOND_ID}"
+        )]
     );
     // Never "latest": that would be the conversation of one of the panes above.
     assert_eq!(client.sent_to("term_empty"), ["agy"]);

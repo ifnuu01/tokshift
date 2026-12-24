@@ -95,9 +95,15 @@ impl TokenRefresher for NoopCodexRefresher {
 /// Without this Windows ends the process at once, which can leave another account signed in.
 pub async fn execute_interruptible(cli: &Cli) -> Result<ExitCode> {
     let interrupt = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::debug!(error = %err, "Ctrl+C handling unavailable");
-            std::future::pending::<()>().await;
+        let ctrl_c = async {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                tracing::debug!(error = %err, "Ctrl+C handling unavailable");
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminal_closed() => {}
         }
     };
     let cleanup = || async {
@@ -106,6 +112,41 @@ pub async fn execute_interruptible(cli: &Cli) -> Result<ExitCode> {
         super::tui_bridge::recover_inspect_swap_on_exit(&paths);
     };
     run_until_interrupted(Box::pin(execute(cli)), interrupt, cleanup).await
+}
+
+/// Resolves when the terminal window is closed, the user logs off, or the process is told to end.
+///
+/// Windows ends the process about five seconds later, so only quick cleanup fits.
+pub(super) async fn terminal_closed() {
+    #[cfg(windows)]
+    let signals = {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        ctrl_close().and_then(|close| Ok((close, ctrl_logoff()?, ctrl_shutdown()?)))
+    };
+    #[cfg(unix)]
+    let signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::hangup()).and_then(|hangup| {
+            Ok((
+                hangup,
+                signal(SignalKind::terminate())?,
+                signal(SignalKind::quit())?,
+            ))
+        })
+    };
+    match signals {
+        Ok((mut first, mut second, mut third)) => {
+            tokio::select! {
+                _ = first.recv() => {}
+                _ = second.recv() => {}
+                _ = third.recv() => {}
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "cannot watch for the terminal closing");
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Drops `work` on `interrupt`, which rolls back what it had open, and then runs `cleanup`.

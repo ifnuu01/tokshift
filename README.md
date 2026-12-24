@@ -50,7 +50,7 @@ Keep your terminal workflow moving without manually typing `/exit` and `agy -c`:
 
 1. **Shared `agy server` Auto-Reload:** When `agy server` is running, switching accounts automatically runs `agy server restart --wait` (`--force` with global `--force`, or skip via `--no-reload-server`) so conversations stay alive while credentials reload.
 2. **Seamless Auto-Resume (`--resume`):** Pass `--resume` (optionally `--conversation <ID>`) to `switch`, `best`, or `next` to launch the provider's native resume command in-place (`agy -c`, `claude --continue`, `codex resume --last`). Use `tokshift run -- <args...>` to run the active provider CLI with scrubbed environment variables.
-3. **Opt-In Orca Pane Reload (`--reload-orca` / TUI `l`):** Stop the agent in an Orca pane, even mid-task, and reopen it in the same conversation. In the TUI, `l` lists every pane running the current provider and reloads all checked ones at once; `--reload-orca` handles one pane (optionally `--orca-terminal <HANDLE>`). Extra flags the agent was started with, such as skipped permission prompts, are not carried over. Caller panes and worker/orchestrator agent panes are strictly excluded.
+3. **Opt-In Orca Pane Reload (`--reload-orca` / TUI `l`):** Stop the agent in an Orca pane, even mid-task, and reopen it in the same conversation. In the TUI, `l` lists every pane running the current provider and reloads all checked ones at once; `--reload-orca` handles one pane (optionally `--orca-terminal <HANDLE>`). Permission, sandbox and model options the agent was started with are kept. Caller panes and worker/orchestrator agent panes are strictly excluded.
 
 ---
 
