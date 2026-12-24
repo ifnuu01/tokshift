@@ -38,8 +38,8 @@ use crate::core::session::{
     classify_token_health, has_non_empty_refresh_token,
 };
 use crate::core::update::{
-    UpdateCache, UpdateEndpoints, check_for_update, detect_current_install_method,
-    is_update_check_disabled,
+    UpdateCache, UpdateCheckResult, UpdateEndpoints, check_for_update,
+    detect_current_install_method, is_update_check_disabled,
 };
 use crate::core::vault::{AccountRecord, AccountSource, VaultIntegrity, VaultStore};
 use crate::core::{
@@ -3107,11 +3107,19 @@ fn cmd_vault_check(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
 
 async fn cmd_update(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
     let endpoints = UpdateEndpoints::try_from_env_or_default()?;
+    let result = check_and_cache_update(&endpoints, paths).await?;
+    output::render_update(cli, &result)
+}
+
+async fn check_and_cache_update(
+    endpoints: &UpdateEndpoints,
+    paths: &RuntimePaths,
+) -> Result<UpdateCheckResult> {
     let http = HttpClient::new()?;
     let install_method = detect_current_install_method();
     let result = check_for_update(
         &http,
-        &endpoints,
+        endpoints,
         env!("CARGO_PKG_VERSION"),
         install_method,
         Utc::now(),
@@ -3126,8 +3134,30 @@ async fn cmd_update(cli: &Cli, paths: &RuntimePaths) -> Result<()> {
             "failed to persist update check cache"
         );
     }
+    Ok(result)
+}
 
-    output::render_update(cli, &result)
+/// Returns the newest released version when this one is older, asking GitHub at most once a day.
+///
+/// `None` as well when checks are turned off or GitHub cannot be reached.
+pub(super) async fn newer_version(
+    endpoints: &UpdateEndpoints,
+    paths: &RuntimePaths,
+) -> Option<String> {
+    if is_update_check_disabled(std::env::var(ENV_NO_UPDATE_CHECK).ok().as_deref()) {
+        return None;
+    }
+    let cache = UpdateCache::with_default_ttl(paths.update_cache.clone());
+    let result = match cache.read_fresh(Utc::now()) {
+        Some(cached) => cached,
+        None => check_and_cache_update(endpoints, paths)
+            .await
+            .inspect_err(|err| tracing::debug!(error = %err, "update check failed"))
+            .ok()?,
+    };
+    result
+        .is_update_available_for(env!("CARGO_PKG_VERSION"))
+        .then_some(result.latest_version)
 }
 
 fn maybe_print_update_hint(cli: &Cli, paths: &RuntimePaths) {
@@ -5344,6 +5374,45 @@ mod tests {
         ));
         let result = client.refresh_and_cache(&cache, rec, Utc::now()).await;
         (result, hits.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_newer_version_is_looked_up_once_a_day_and_failures_stay_quiet() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new().expect("tempdir");
+        let paths = RuntimePaths {
+            update_cache: dir.path().join("update_check.json"),
+            ..agy_test_paths(dir.path())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let endpoints = UpdateEndpoints {
+            github_latest_url: format!("http://{}/latest", listener.local_addr().expect("addr")),
+        };
+        let github = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await.expect("read");
+            let body = r#"{"tag_name":"v99.0.0"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.expect("write");
+        });
+
+        let first = newer_version(&endpoints, &paths).await;
+        // GitHub is gone now, so this answer can only come from the saved check.
+        github.await.expect("server");
+        let second = newer_version(&endpoints, &paths).await;
+        std::fs::remove_file(&paths.update_cache).expect("saved check");
+        let offline = newer_version(&endpoints, &paths).await;
+
+        assert_eq!(first.as_deref(), Some("99.0.0"));
+        assert_eq!(second, first);
+        assert_eq!(offline, None);
     }
 
     #[tokio::test]

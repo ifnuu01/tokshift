@@ -29,6 +29,7 @@ use crate::core::session::{
     CredentialStore, SwitchOptions, SwitchSource, capture_active_if_fresher,
     classify_account_health,
 };
+use crate::core::update::UpdateEndpoints;
 use crate::core::vault::{AccountRecord, AccountSource, VaultStore};
 use crate::core::{AccountId, AppConfig, ProviderKind};
 use crate::infra::crypto::KeyProvider;
@@ -107,6 +108,14 @@ fn build_app(
     Ok(app)
 }
 
+async fn announce_newer_version(paths: RuntimePaths, event_tx: mpsc::Sender<BgEvent>) {
+    let endpoints = UpdateEndpoints::from_env_or_default();
+    if let Some(version) = super::commands::newer_version(&endpoints, &paths).await {
+        // Fails only when the TUI has closed already.
+        let _ = event_tx.send(BgEvent::UpdateAvailable { version }).await;
+    }
+}
+
 /// Builds initial TUI state, spawns the bounded background worker, and runs the TUI.
 pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> Result<()> {
     super::commands::recover_stale_inspect_swap_if_needed(ProviderKind::Agy, paths, None);
@@ -119,6 +128,7 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
     let worker_paths = paths.clone();
     let worker_config = config.clone();
     let force = cli.force;
+    let update_tx = event_tx.clone();
 
     let worker = tokio::spawn(async move {
         let mut active_provider = provider;
@@ -189,6 +199,8 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
             }
         }
     });
+
+    tokio::spawn(announce_newer_version(paths.clone(), update_tx));
 
     let (tui_result, shutdown_timeout) = tokio::select! {
         result = crate::tui::run_tui(app, cmd_tx, event_rx) => (result, WORKER_SHUTDOWN_TIMEOUT),
@@ -2507,14 +2519,14 @@ mod tests {
             "C:/work/Script",
             Some("antigravity"),
         );
-        let groople = make_term(
-            "term_groople",
-            "Groople Project Context Introduction",
-            "C:/work/Groople-Brain",
+        let webshop = make_term(
+            "term_webshop",
+            "Webshop Project Context Introduction",
+            "C:/work/Webshop-Brain",
             Some("antigravity"),
         );
         let event = probe_orca_reload_with_client(
-            &StubOrca(vec![plain, groople, script]),
+            &StubOrca(vec![plain, webshop, script]),
             ProviderKind::Agy,
             None,
             Some(Path::new("C:/work/Script")),
@@ -2523,7 +2535,7 @@ mod tests {
             panic!("expected OrcaReloadCandidates, got {event:?}");
         };
         let handles: Vec<&str> = candidates.iter().map(|c| c.handle.as_str()).collect();
-        assert_eq!(handles, vec!["term_script", "term_groople"]);
+        assert_eq!(handles, vec!["term_script", "term_webshop"]);
         assert_eq!(candidates[0].branch.as_deref(), Some("refs/heads/main"));
 
         let done = |continued| {
@@ -2548,7 +2560,7 @@ mod tests {
             summarize_orca_reload(ProviderKind::Agy, &candidates, &[done(true), failed]);
         assert_eq!(severity, BannerSeverity::Warning);
         assert!(
-            message.contains("1 of 2 agy panes. Groople-Brain:"),
+            message.contains("1 of 2 agy panes. Webshop-Brain:"),
             "{message}"
         );
     }

@@ -180,6 +180,10 @@ pub enum BgEvent {
         message: Option<(BannerSeverity, String)>,
     },
     OrcaReloadCandidates(Vec<OrcaPaneCandidate>),
+    /// A newer tokshift was released.
+    UpdateAvailable {
+        version: String,
+    },
     ProviderSwitched {
         provider: ProviderKind,
         accounts: Vec<AccountView>,
@@ -234,6 +238,8 @@ pub struct App {
     /// Orca owns the Claude sign-ins, so adding an account happens there.
     pub claude_managed_by_orca: bool,
     pub last_error: Option<String>,
+    /// Newest released version, when this one is older.
+    pub newer_version: Option<String>,
     pub should_quit: bool,
     pub options: TuiOptions,
     pub scoring_config: ScoringConfig,
@@ -264,6 +270,7 @@ impl App {
             running_pids: Vec::new(),
             claude_managed_by_orca: false,
             last_error: None,
+            newer_version: None,
             should_quit: false,
             options,
             scoring_config,
@@ -878,6 +885,7 @@ impl App {
                     self.set_banner(BannerSeverity::Error, error);
                 }
             }
+            BgEvent::UpdateAvailable { version } => self.newer_version = Some(version),
             other if self.pending_provider_switches > 0 => {
                 let _ = other;
             }
@@ -952,7 +960,9 @@ impl App {
             BgEvent::OrcaReloadCandidates(candidates) => {
                 self.apply_orca_reload_candidates(candidates);
             }
-            BgEvent::ProviderSwitched { .. } | BgEvent::ProviderSwitchFailed { .. } => {}
+            BgEvent::ProviderSwitched { .. }
+            | BgEvent::ProviderSwitchFailed { .. }
+            | BgEvent::UpdateAvailable { .. } => {}
             BgEvent::StatusMessage { severity, message } => {
                 if matches!(severity, BannerSeverity::Warning | BannerSeverity::Error) {
                     self.mark_all_refreshing(false);

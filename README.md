@@ -103,7 +103,7 @@ Press `l` after switching to restart the agents in the panes you check. Each one
 | `tokshift watch [--interval 5m] [--threshold <pct>] [--dry-run] [--once]` | Run periodic background quota guard checks |
 | `tokshift vault check` | Verify encrypted vault decryption and backup integrity |
 | `tokshift config show \| path` | Show effective configuration or resolved file paths |
-| `tokshift update [--check]` | Check for newer releases on GitHub (24h passive hint; disable with `TOKSHIFT_NO_UPDATE_CHECK=1`) |
+| `tokshift update [--check]` | Check for a newer release and show where to download it. The TUI checks once a day by itself; turn that off with `TOKSHIFT_NO_UPDATE_CHECK=1` |
 
 Common global flags: `--provider agy|claude|codex`, `--json` / `--format json|text`, `--silent`, `--verbose`, `--force`, `--ascii`, `--no-color`.
 

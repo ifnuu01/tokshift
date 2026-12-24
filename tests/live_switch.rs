@@ -1085,9 +1085,9 @@ fn mode3_list_orca_candidates_for_provider_filters_strictly_and_orders_current_w
     claude_pane.agent_identity = Some("claude-code".to_owned());
 
     let other_ws_1 = interactive_terminal(
-        "term_groople",
-        "Groople Project Context Introduction",
-        "C:/work/Groople-Brain",
+        "term_webshop",
+        "Webshop Project Context Introduction",
+        "C:/work/Webshop-Brain",
     );
     let current_ws_1 = interactive_terminal(
         "term_script_1",
@@ -1121,7 +1121,7 @@ fn mode3_list_orca_candidates_for_provider_filters_strictly_and_orders_current_w
         vec![
             "term_script_1",
             "term_script_2",
-            "term_groople",
+            "term_webshop",
             "term_other_2"
         ]
     );
@@ -1158,8 +1158,8 @@ fn mode3_select_orca_target_multi_candidate_error_shortens_raw_windows_exe_paths
     );
     let pane_b = interactive_terminal(
         "term_7007bbbb",
-        "Groople Project Context Introduction",
-        r"C:\Users\dev\projects\Groople-Brain",
+        "Webshop Project Context Introduction",
+        r"C:\Users\dev\projects\Webshop-Brain",
     );
     let err = select_orca_target_for_provider(
         &[pane_a, pane_b],
@@ -1174,7 +1174,7 @@ fn mode3_select_orca_target_multi_candidate_error_shortens_raw_windows_exe_paths
     assert!(msg.contains("Script: pwsh.exe"), "{msg}");
     assert!(msg.contains("term_7007bbbb"), "{msg}");
     assert!(
-        msg.contains("Groople-Brain: Groople Project Context Introduction"),
+        msg.contains("Webshop-Brain: Webshop Project Context Introduction"),
         "{msg}"
     );
     assert!(

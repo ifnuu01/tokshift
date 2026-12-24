@@ -1566,8 +1566,8 @@ fn sample_orca_candidates() -> Vec<OrcaPaneCandidate> {
         },
         OrcaPaneCandidate {
             handle: "term_7007abcd-dddd-4eee-8fff-222222222222".to_owned(),
-            title: "Groople Project Context Introduction".to_owned(),
-            workspace_path: Some(r"C:\Users\dev\projects\Groople-Brain".to_owned()),
+            title: "Webshop Project Context Introduction".to_owned(),
+            workspace_path: Some(r"C:\Users\dev\projects\Webshop-Brain".to_owned()),
             branch: Some("refs/heads/main".to_owned()),
             agent_identity: Some("antigravity".to_owned()),
         },
@@ -1603,7 +1603,7 @@ fn orca_pane_picker_navigation_selection_confirm_and_cancel_flow() {
         InputMode::SelectOrcaPane { selected: 0, .. }
     ));
 
-    // Down moves to index 1 (Groople-Brain) and clamps on extra Down.
+    // Down moves to index 1 (Webshop-Brain) and clamps on extra Down.
     let down = map_key_event(
         key_event(KeyCode::Char('j'), KeyEventKind::Press),
         &app.mode,
@@ -1702,12 +1702,12 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
             "missing Script row at {width}x{height}:\n{rendered}"
         );
         assert!(
-            rendered.contains("Groople-Brain"),
-            "missing Groople-Brain row at {width}x{height}:\n{rendered}"
+            rendered.contains("Webshop-Brain"),
+            "missing Webshop-Brain row at {width}x{height}:\n{rendered}"
         );
         assert!(
-            rendered.contains("Groople Project"),
-            "missing descriptive title for Groople-Brain at {width}x{height}:\n{rendered}"
+            rendered.contains("Webshop Project"),
+            "missing descriptive title for Webshop-Brain at {width}x{height}:\n{rendered}"
         );
         assert!(
             !rendered.contains(r"C:\Program Files\WindowsApps"),
@@ -1733,7 +1733,7 @@ fn orca_pane_picker_snapshots_render_cleanly_at_80x24_120x24_and_tiny_40x12() {
     // Tiny 40x12 viewport renders cleanly without panic or leaking raw paths.
     let tiny_rendered = buffer_to_text(&render_buffer_snapshot(&mut app, 40, 12));
     assert!(tiny_rendered.contains("Script"), "{tiny_rendered}");
-    assert!(tiny_rendered.contains("Groople-Brain"), "{tiny_rendered}");
+    assert!(tiny_rendered.contains("Webshop-Brain"), "{tiny_rendered}");
     assert!(
         !tiny_rendered.contains(r"C:\Program Files\WindowsApps"),
         "{tiny_rendered}"
@@ -1869,4 +1869,36 @@ fn claude_in_orca_explains_where_to_sign_in_and_skips_ide_sync() {
     app.handle_action(Action::RequestAdd);
     let text = buffer_to_text(&render_buffer_snapshot(&mut app, 100, 24));
     assert!(text.contains("orca account add --agent claude"), "{text}");
+}
+
+#[test]
+fn a_new_version_is_announced_and_survives_switching_provider() {
+    let account = make_account(
+        "alex@example.com",
+        true,
+        TokenHealth::Healthy {
+            remaining_secs: 3600,
+        },
+        two_group_sample(),
+        false,
+    );
+    let mut app = App::new(
+        vec![account],
+        TuiOptions::default(),
+        ScoringConfig::default(),
+        fixed_now(),
+    );
+    let notice = "v99.0.0 is out: run tokshift update";
+    assert!(!buffer_to_text(&render_buffer_snapshot(&mut app, 80, 24)).contains("is out"));
+
+    // Arrives while a provider switch is still loading, when other events are dropped.
+    app.handle_action(Action::NextProvider);
+    app.apply_event(BgEvent::UpdateAvailable {
+        version: "99.0.0".to_owned(),
+    });
+
+    for (width, height) in [(80, 24), (110, 17), (60, 20)] {
+        let screen = buffer_to_text(&render_buffer_snapshot(&mut app, width, height));
+        assert!(screen.contains(notice), "{width}x{height}:\n{screen}");
+    }
 }

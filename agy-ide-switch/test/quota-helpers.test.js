@@ -27,7 +27,7 @@ describe('Status Bar Quota Helpers (v3)', () => {
   describe('formatUserDisplayName', () => {
     test('extracts prefix before @', () => {
       assert.equal(formatUserDisplayName('user1@gmail.com'), 'user1');
-      assert.equal(formatUserDisplayName('hayugasken310@gmail.com'), 'hayugasken310');
+      assert.equal(formatUserDisplayName('sample.user99@gmail.com'), 'sample.user99');
       assert.equal(formatUserDisplayName('john.doe@corporate.co.id'), 'john.doe');
     });
 

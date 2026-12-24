@@ -399,10 +399,16 @@ fn draw_account_list(
         | InputMode::Help => " Accounts ".to_owned(),
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.border_active))
         .title(title);
+    if let Some(version) = &app.newer_version {
+        block = block.title_bottom(Span::styled(
+            format!(" v{version} is out: run tokshift update "),
+            palette.level_style(palette.warn),
+        ));
+    }
 
     if app.accounts.is_empty() {
         let empty_text = if app.options.active_provider == ProviderKind::Agy {
