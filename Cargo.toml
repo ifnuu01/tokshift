@@ -1,6 +1,6 @@
 [package]
 name = "tokshift"
-version = "3.6.3"
+version = "3.6.4"
 edition = "2024"
 rust-version = "1.89"
 description = "Cross-platform multi-account switcher for Antigravity, Claude Code, and Codex"

@@ -1,6 +1,6 @@
 {
   "name": "tokshift-linux-x64-gnu",
-  "version": "3.6.3",
+  "version": "3.6.4",
   "description": "Prebuilt Linux x64 (glibc) binary for tokshift",
   "license": "MIT",
   "repository": {

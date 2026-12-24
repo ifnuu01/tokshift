@@ -1,6 +1,6 @@
 {
   "name": "tokshift-win32-x64",
-  "version": "3.6.3",
+  "version": "3.6.4",
   "description": "Prebuilt Windows x64 binary for tokshift",
   "license": "MIT",
   "repository": {
