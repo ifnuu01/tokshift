@@ -90,6 +90,40 @@ impl TokenRefresher for NoopCodexRefresher {
     }
 }
 
+/// Runs a non-interactive command, undoing half-done account changes on Ctrl+C.
+///
+/// Without this Windows ends the process at once, which can leave another account signed in.
+pub async fn execute_interruptible(cli: &Cli) -> Result<ExitCode> {
+    let interrupt = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::debug!(error = %err, "Ctrl+C handling unavailable");
+            std::future::pending::<()>().await;
+        }
+    };
+    let cleanup = || async {
+        finish_token_refreshes().await;
+        let paths = RuntimePaths::resolve();
+        super::tui_bridge::recover_inspect_swap_on_exit(&paths);
+    };
+    run_until_interrupted(Box::pin(execute(cli)), interrupt, cleanup).await
+}
+
+/// Drops `work` on `interrupt`, which rolls back what it had open, and then runs `cleanup`.
+async fn run_until_interrupted<C: Future<Output = ()>>(
+    work: impl Future<Output = Result<ExitCode>>,
+    interrupt: impl Future<Output = ()>,
+    cleanup: impl FnOnce() -> C,
+) -> Result<ExitCode> {
+    // Work comes first, so commands that never wait keep the normal Ctrl+C behaviour.
+    tokio::select! {
+        biased;
+        res = work => return res,
+        () = interrupt => {}
+    }
+    cleanup().await;
+    Ok(ExitCode::from(EXIT_CODE_INTERRUPTED))
+}
+
 /// Dispatches a parsed [`Cli`] invocation to its command handler.
 pub async fn execute(cli: &Cli) -> Result<ExitCode> {
     let provider = cli.provider.to_kind();
@@ -338,7 +372,7 @@ const REFRESH_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const LOCK_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Conventional exit code after Ctrl+C.
-const EXIT_CODE_INTERRUPTED: i32 = 130;
+const EXIT_CODE_INTERRUPTED: u8 = 130;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OAuthRefreshTrigger {
@@ -785,7 +819,7 @@ async fn try_refresh_oauth_account(
     let refresher = ctx.refresher.clone();
     let persist_storage = ctx.storage.clone();
     let account_id = rec.id.clone();
-    let mut refresh = tokio::spawn(async move {
+    let refresh = tokio::spawn(async move {
         let _in_flight = REFRESH_IN_FLIGHT.read().await;
         let (native_lock, _) = &locks;
         let new_envelope = keep_lock_alive(
@@ -808,14 +842,9 @@ async fn try_refresh_oauth_account(
         .await
         .map_err(|err| AppError::Transient(format!("OAuth refresh persist task failed: {err}")))?
     });
-    let joined = tokio::select! {
-        joined = &mut refresh => joined,
-        Ok(()) = tokio::signal::ctrl_c() => {
-            let _ = refresh.await;
-            std::process::exit(EXIT_CODE_INTERRUPTED);
-        }
-    };
-    joined.map_err(|err| AppError::Transient(format!("OAuth refresh task failed: {err}")))?
+    refresh
+        .await
+        .map_err(|err| AppError::Transient(format!("OAuth refresh task failed: {err}")))?
 }
 
 /// Renews `lock` while `work` runs.
@@ -1220,6 +1249,19 @@ fn resolve_target<'a>(accounts: &'a [AccountRecord], target: &str) -> Result<&'a
         })
 }
 
+fn ensure_not_signed_in(
+    provider: ProviderKind,
+    id: &AccountId,
+    active: Option<&AccountId>,
+) -> Result<(), AppError> {
+    if active != Some(id) {
+        return Ok(());
+    }
+    Err(AppError::Unsupported(format!(
+        "{id} is still signed in to {provider} and would come back; switch to another account or sign out of {provider} first"
+    )))
+}
+
 /// Tells the user how to sign in to a `provider` account again.
 fn sign_in_hint(provider: ProviderKind) -> String {
     if orca_claude_accounts(provider).is_some() {
@@ -1233,10 +1275,10 @@ fn sign_in_hint(provider: ProviderKind) -> String {
     }
 }
 
-/// Refuses to remove an account that would reappear because Orca still has it.
+/// Refuses to remove an account that would reappear because it is still signed in.
 pub(super) fn ensure_removable(provider: ProviderKind, id: &AccountId) -> Result<(), AppError> {
     let Some(orca) = orca_claude_accounts(provider) else {
-        return Ok(());
+        return ensure_not_signed_in(provider, id, read_active_email(provider).as_ref());
     };
     let Some(account) = orca.find(id) else {
         return Ok(());
@@ -1492,6 +1534,7 @@ fn cmd_best(
     let _ = build_live_switch_options(cli, provider, live)?;
     let config = load_config_or_default(paths)?;
     let vault = open_vault(paths)?;
+    recover_stale_inspect_swap_if_needed(provider, paths, Some(&vault));
     let accounts = load_accounts_or_empty(&vault, provider)?;
     let cache = open_cache(paths, &config);
     let now = Utc::now();
@@ -1499,7 +1542,7 @@ fn cmd_best(
     let prepared: Vec<(AccountId, TokenHealth, QuotaReport)> = accounts
         .iter()
         .filter_map(|acc| {
-            let report = cache.get_stale(provider, &acc.id)?;
+            let report = cache.get_stale(provider, &acc.id)?.with_passed_resets(now);
             let health = classify_account_health(
                 provider,
                 &acc.envelope,
@@ -1625,13 +1668,14 @@ async fn cmd_usage(
     all: bool,
 ) -> Result<()> {
     let init_paths = paths.clone();
-    let (config, vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
+    let (config, vault, accounts, active_id, agy_busy) = spawn_blocking(move || -> Result<_> {
         let config = load_config_or_default(&init_paths)?;
         let vault = Arc::new(open_vault(&init_paths)?);
+        let agy_busy = ensure_no_agy_quota_check(provider, &init_paths, &vault).is_err();
         auto_capture_active_if_missing(provider, &init_paths, &vault);
         let accounts = load_accounts_or_empty(&vault, provider)?;
         let active_id = read_active_email(provider);
-        Ok((config, vault, accounts, active_id))
+        Ok((config, vault, accounts, active_id, agy_busy))
     })
     .await
     .map_err(|err| AppError::Transient(format!("usage init task failed: {err}")))??;
@@ -1653,8 +1697,7 @@ async fn cmd_usage(
 
     let fetcher = AgyCliQuotaFetcher::default();
     let oauth_client = build_optional_oauth_client(provider);
-    let mut reports_by_id: std::collections::HashMap<AccountId, QuotaReport> =
-        std::collections::HashMap::new();
+    let mut reports_by_id = std::collections::HashMap::new();
     let mut inactive_needing_inspect: Vec<AccountRecord> = Vec::new();
 
     for acc in &selected {
@@ -1682,7 +1725,7 @@ async fn cmd_usage(
             continue;
         }
 
-        if is_active && provider == ProviderKind::Agy {
+        if is_active && provider == ProviderKind::Agy && !agy_busy {
             match fetcher.fetch_quota(&acc.id, now).await {
                 Ok(live) => {
                     let cache_clone = Arc::clone(&cache);
@@ -2218,10 +2261,7 @@ pub(super) fn agy_cli_required_error() -> AppError {
     )
 }
 
-/// Takes the `agy` switch lock for a login, refusing while a quota check has another
-/// account temporarily active (its restore would undo the new sign-in).
-fn lock_agy_for_login(paths: &RuntimePaths) -> Result<infra_fs::FileLock, AppError> {
-    let lock = acquire_switch_lock(ProviderKind::Agy, paths)?;
+fn ensure_no_live_inspect_swap(paths: &RuntimePaths) -> Result<(), AppError> {
     let coordinator = InspectSwapCoordinator::new(paths.inspect_swap_path());
     if coordinator.is_swap_active(Utc::now())? {
         return Err(AppError::Transient(
@@ -2229,6 +2269,30 @@ fn lock_agy_for_login(paths: &RuntimePaths) -> Result<infra_fs::FileLock, AppErr
                 .to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Makes sure the signed-in `agy` account is the user's own before it is read.
+///
+/// A quota check signs other accounts in for a moment. One that was killed is undone here;
+/// one still running in another tokshift would get its quota stored under the wrong account.
+pub(super) fn ensure_no_agy_quota_check(
+    provider: ProviderKind,
+    paths: &RuntimePaths,
+    vault: &VaultStore<RuntimeKeyProvider>,
+) -> Result<(), AppError> {
+    if provider != ProviderKind::Agy || !paths.inspect_swap_path().exists() {
+        return Ok(());
+    }
+    recover_stale_inspect_swap_if_needed(provider, paths, Some(vault));
+    ensure_no_live_inspect_swap(paths)
+}
+
+/// Takes the `agy` switch lock for a login, refusing while a quota check has another
+/// account temporarily active (its restore would undo the new sign-in).
+fn lock_agy_for_login(paths: &RuntimePaths) -> Result<infra_fs::FileLock, AppError> {
+    let lock = acquire_switch_lock(ProviderKind::Agy, paths)?;
+    ensure_no_live_inspect_swap(paths)?;
     Ok(lock)
 }
 
@@ -2565,6 +2629,7 @@ async fn run_guard_cycle(
     let init_paths = paths.clone();
     let (vault, accounts, active_id) = spawn_blocking(move || -> Result<_> {
         let vault = Arc::new(open_vault(&init_paths)?);
+        ensure_no_agy_quota_check(provider, &init_paths, &vault)?;
         auto_capture_active_if_missing(provider, &init_paths, &vault);
         let accounts = load_accounts_or_empty(&vault, provider)?;
         let active_id = read_active_email(provider).ok_or_else(|| {
@@ -2694,7 +2759,9 @@ async fn load_guard_prepared(
                 let report = if acc.id == active_clone {
                     active_rep_clone.clone()
                 } else {
-                    cache_clone.get_stale(provider, &acc.id)?
+                    cache_clone
+                        .get_stale(provider, &acc.id)?
+                        .with_passed_resets(now)
                 };
                 let health = classify_account_health(
                     provider,
@@ -2815,7 +2882,7 @@ async fn fetch_active_oauth_guard_report(
         .await
         .map_err(|err| AppError::Transient(format!("guard cache task failed: {err}")))?;
     if let Some(report) = cached {
-        return Ok(report);
+        return Ok(report.with_passed_resets(now));
     }
     if let Some(err) = last_err {
         return Err(err.into());
@@ -5291,6 +5358,44 @@ mod tests {
             .expect("record");
         assert_secret_eq(saved.envelope.refresh_token.as_ref(), "new-rt");
         assert_eq!(saved.envelope.extra.get(UNSAVED_REFRESH_KEY), None);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_rolls_back_the_command_before_cleaning_up() {
+        use std::sync::Mutex;
+        struct Rollback(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for Rollback {
+            fn drop(&mut self) {
+                self.0.lock().expect("steps").push("rolled back");
+            }
+        }
+
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let rollback = Rollback(Arc::clone(&steps));
+        let code = run_until_interrupted(
+            async move {
+                let _rollback = rollback;
+                std::future::pending::<()>().await;
+                Ok(ExitCode::SUCCESS)
+            },
+            std::future::ready(()),
+            || async { steps.lock().expect("steps").push("cleaned up") },
+        )
+        .await
+        .expect("interrupted");
+
+        assert_eq!(code, ExitCode::from(EXIT_CODE_INTERRUPTED));
+        assert_eq!(*steps.lock().expect("steps"), ["rolled back", "cleaned up"]);
+    }
+
+    #[test]
+    fn removing_the_signed_in_account_explains_why_it_would_come_back() {
+        let me = AccountId::parse("me@example.com").expect("id");
+        let other = AccountId::parse("other@example.com").expect("id");
+        assert!(ensure_not_signed_in(ProviderKind::Agy, &me, Some(&other)).is_ok());
+        assert!(ensure_not_signed_in(ProviderKind::Agy, &me, None).is_ok());
+        let err = ensure_not_signed_in(ProviderKind::Agy, &me, Some(&me)).expect_err("signed in");
+        assert!(err.to_string().contains("switch to another account"));
     }
 
     #[tokio::test]

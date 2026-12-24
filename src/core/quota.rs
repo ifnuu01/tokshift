@@ -13,7 +13,7 @@ use tokio::process::Command;
 
 use super::{AccountId, AppError, ProviderKind, QuotaBucket, QuotaGroup, QuotaReport, QuotaWindow};
 use crate::infra::fs as infra_fs;
-use crate::infra::http::HttpClient;
+use crate::infra::http::{HttpClient, is_blocked_by_network};
 
 /// Default timeout for running `agy usage --json` (or legacy `agy -p "/quota"`).
 pub const DEFAULT_QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -275,6 +275,9 @@ pub async fn fetch_oauth_usage_json(
     .map_err(|_| AppError::Transient(format!("{label} usage request timed out")))??;
 
     match resp.status {
+        status if is_blocked_by_network(status, &resp.body) => Err(AppError::Transient(format!(
+            "{label} usage request failed: the connection was blocked (HTTP 403); check your network or VPN and try again"
+        ))),
         401 | 403 => Err(AppError::AuthRequired(format!(
             "{label} usage endpoint rejected the access token (HTTP {}); sign in again via the native CLI",
             resp.status

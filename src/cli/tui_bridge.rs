@@ -197,7 +197,7 @@ pub async fn launch(cli: &Cli, provider: ProviderKind, paths: &RuntimePaths) -> 
         .await
         .is_err()
     {
-        tracing::warn!("background worker did not stop in time; aborting");
+        let _ = super::output::write_stderr_line("Finishing the last action before closing...");
         worker_handle.abort();
         let _ = worker_handle.await;
     }
@@ -249,7 +249,7 @@ where
     }
 }
 
-fn recover_inspect_swap_on_exit(paths: &RuntimePaths) {
+pub(super) fn recover_inspect_swap_on_exit(paths: &RuntimePaths) {
     if super::commands::is_isolated_mode() || !paths.inspect_swap_path().exists() {
         return;
     }
@@ -458,10 +458,28 @@ async fn handle_refresh_active(
         return handle_refresh_active_oauth(provider, paths, config).await;
     }
 
-    let active_id = spawn_blocking(move || read_active_email(provider))
-        .await
-        .ok()
-        .flatten();
+    let init_paths = paths.clone();
+    let init = spawn_blocking(move || -> Result<_> {
+        let vault = open_vault(&init_paths)?;
+        super::commands::ensure_no_agy_quota_check(provider, &init_paths, &vault)?;
+        Ok(read_active_email(provider))
+    })
+    .await;
+    let active_id = match init {
+        Ok(Ok(active_id)) => active_id,
+        Ok(Err(err)) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Failed to refresh quota: {err:#}"),
+            };
+        }
+        Err(join_err) => {
+            return BgEvent::ActionError {
+                account_id: None,
+                error: format!("Refresh init task failed: {join_err}"),
+            };
+        }
+    };
     let Some(account_id) = active_id else {
         let error = "No active account detected in OS keyring.".to_owned();
         let reload_paths = paths.clone();
@@ -776,7 +794,7 @@ async fn refresh_all_oauth_core(
     let cache = Arc::new(open_cache(paths, config));
     let mut refreshed_count = 0_usize;
     let mut skipped_count = 0_usize;
-    let mut error_count = 0_usize;
+    let mut errors: Vec<String> = Vec::new();
 
     if let Some(client) = client {
         for rec in accounts {
@@ -785,7 +803,12 @@ async fn refresh_all_oauth_core(
                 Ok(None) => skipped_count += 1,
                 Err(err) => {
                     tracing::warn!(account = %rec.id, error = %err, "quota refresh failed during refresh-all");
-                    error_count += 1;
+                    let reason = err.to_string();
+                    errors.push(if reason.contains(rec.id.as_str()) {
+                        reason
+                    } else {
+                        format!("{}: {reason}", rec.id)
+                    });
                 }
             }
         }
@@ -793,9 +816,24 @@ async fn refresh_all_oauth_core(
         skipped_count = accounts.len();
     }
 
-    let notice_msg = (refreshed_count == 0 && error_count == 0 && skipped_count > 0)
-        .then(|| format!("Live quota is N/A for {skipped_count} account(s)."));
-    (refreshed_count, error_count, notice_msg)
+    let notice_msg = failure_notice(refreshed_count, &errors).or_else(|| {
+        (refreshed_count == 0 && skipped_count > 0)
+            .then(|| format!("Live quota is N/A for {skipped_count} account(s)."))
+    });
+    (refreshed_count, errors.len(), notice_msg)
+}
+
+/// Says which account failed and why, not just how many did.
+fn failure_notice(refreshed_count: usize, errors: &[String]) -> Option<String> {
+    let first = errors.first()?;
+    let more = match errors.len() - 1 {
+        0 => String::new(),
+        rest => format!(" (+{rest} more)"),
+    };
+    Some(format!(
+        "Refreshed {refreshed_count} account(s), {} failed: {first}{more}",
+        errors.len()
+    ))
 }
 
 #[cfg(test)]
@@ -1037,7 +1075,7 @@ async fn handle_refresh_all(
     let cache = Arc::new(open_cache(paths, config));
     let fetcher = AgyCliQuotaFetcher::default();
     let mut refreshed_count = 0_usize;
-    let mut error_count = 0_usize;
+    let mut errors: Vec<String> = Vec::new();
 
     // 1. Refresh active account live first.
     match fetcher.fetch_quota(&orig_active, Utc::now()).await {
@@ -1053,7 +1091,7 @@ async fn handle_refresh_all(
         }
         Err(err) => {
             tracing::warn!(account = %orig_active, error = %err, "active refresh failed during refresh-all");
-            error_count += 1;
+            errors.push(format!("{orig_active}: {err}"));
         }
     }
 
@@ -1080,7 +1118,13 @@ async fn handle_refresh_all(
         match inspect_inactive_accounts(deps, &accounts).await {
             Ok(summary) => {
                 refreshed_count += summary.reports.len();
-                error_count += summary.errors.len();
+                errors.extend(
+                    summary
+                        .errors
+                        .iter()
+                        .map(|(id, err)| format!("{id}: {err}")),
+                );
+                let error_count = errors.len();
                 let needs_sign_in = summary.skipped_unhealthy.len();
                 let sign_in_notice = (needs_sign_in > 0).then(|| {
                     format!(
@@ -1099,6 +1143,7 @@ async fn handle_refresh_all(
                     )
                 })
                 .or(sign_in_notice)
+                .or_else(|| failure_notice(refreshed_count, &errors))
             }
             Err(err) => {
                 return BgEvent::ActionError {
@@ -1114,7 +1159,7 @@ async fn handle_refresh_all(
         paths,
         config,
         refreshed_count,
-        error_count,
+        errors.len(),
         blocked_msg,
     )
     .await
@@ -1134,6 +1179,7 @@ async fn load_refresh_all_init(
     let init_paths = paths.clone();
     let init = spawn_blocking(move || -> Result<_> {
         let vault = Arc::new(open_vault(&init_paths)?);
+        super::commands::ensure_no_agy_quota_check(provider, &init_paths, &vault)?;
         let accounts = if vault.path().exists() {
             vault.list(provider)?
         } else {
@@ -1335,7 +1381,7 @@ pub(crate) fn pick_best_account_id(
         .iter()
         .filter_map(|rec| {
             let health = classify_account_health(provider, &rec.envelope, now, threshold);
-            let quota = cache.get_stale(provider, &rec.id)?;
+            let quota = cache.get_stale(provider, &rec.id)?.with_passed_resets(now);
             Some((rec.id.clone(), health, quota))
         })
         .collect();
@@ -1945,6 +1991,68 @@ mod tests {
             }],
             fetched_at: now,
         }
+    }
+
+    #[test]
+    fn refresh_all_names_the_account_that_failed_and_why() {
+        assert_eq!(failure_notice(3, &[]), None);
+        let errors = ["a@example.com: timed out".to_owned(), "b".to_owned()];
+        assert_eq!(
+            failure_notice(1, &errors).as_deref(),
+            Some("Refreshed 1 account(s), 2 failed: a@example.com: timed out (+1 more)")
+        );
+    }
+
+    #[test]
+    fn best_account_counts_a_quota_whose_reset_has_passed_as_full() {
+        let now = Utc::now();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cache = QuotaCache::new(dir.path().join("cache.json"), Duration::from_secs(300));
+        let account = |email: &str, left: f64, reset: DateTime<Utc>| {
+            let id = AccountId::parse(email).expect("id");
+            let bucket =
+                QuotaBucket::new("5h", "5h", QuotaWindow::FiveHour, left, Some(reset), None);
+            let report = QuotaReport {
+                provider: ProviderKind::Codex,
+                account_id: id.clone(),
+                groups: vec![QuotaGroup {
+                    id: "g".to_owned(),
+                    name: "g".to_owned(),
+                    description: None,
+                    buckets: vec![bucket],
+                }],
+                fetched_at: now - ChronoDuration::hours(6),
+            };
+            cache
+                .insert(report, now - ChronoDuration::hours(6))
+                .expect("cache");
+            AccountRecord {
+                id,
+                provider: ProviderKind::Codex,
+                display_name: None,
+                source: AccountSource::Cli,
+                envelope: CredentialEnvelope {
+                    access_token: Some(SecretString::from("at".to_owned())),
+                    refresh_token: Some(SecretString::from("rt".to_owned())),
+                    id_token: None,
+                    expiry: Some(now + ChronoDuration::hours(1)),
+                    extra: serde_json::Map::new(),
+                },
+                last_updated: now,
+            }
+        };
+        let records = [
+            account("used-up@example.com", 0.0, now - ChronoDuration::hours(1)),
+            account("low@example.com", 0.1, now + ChronoDuration::hours(1)),
+        ];
+        let best = pick_best_account_id(
+            ProviderKind::Codex,
+            &records,
+            &cache,
+            &AppConfig::default(),
+            now,
+        );
+        assert_eq!(best.expect("best").as_str(), "used-up@example.com");
     }
 
     #[test]

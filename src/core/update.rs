@@ -392,6 +392,11 @@ async fn fetch_github_latest(
 ) -> Result<(SemVer, Option<String>), AppError> {
     let validated = validate_https_or_loopback_url(url)?;
     let resp = http.get(validated.as_str()).await?;
+    if resp.status == 404 {
+        return Err(AppError::NotFound(format!(
+            "no public release on GitHub (the project may be private); check {DEFAULT_GITHUB_RELEASES_PAGE} while signed in"
+        )));
+    }
     if !resp.is_success() {
         return Err(AppError::Transient(format!(
             "GitHub Releases API returned HTTP {}",

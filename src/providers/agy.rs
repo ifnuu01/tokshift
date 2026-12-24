@@ -29,7 +29,7 @@ use crate::core::{
     RefreshError, TokenRefresher,
 };
 use crate::infra::fs::scrub_sensitive_env_tokio;
-use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
+use crate::infra::http::{HttpClient, is_blocked_by_network, validate_https_or_loopback_url};
 
 pub const AGY_KEYRING_SERVICE: &str = "gemini:antigravity";
 pub const AGY_KEYRING_USER: &str = "antigravity";
@@ -1244,6 +1244,14 @@ pub fn classify_refresh_error(status: u16, body: &str) -> RefreshError {
         "unauthorized_client",
         "revoked",
     ];
+
+    if is_blocked_by_network(status, body) {
+        return RefreshError::Transient {
+            reason:
+                "the connection was blocked (HTTP 403); check your network or VPN and try again"
+                    .to_owned(),
+        };
+    }
 
     let parsed = serde_json::from_str::<OAuthErrorBody>(body).ok();
     let code = parsed

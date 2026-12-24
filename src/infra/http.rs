@@ -220,6 +220,11 @@ impl HttpClient {
     }
 }
 
+/// Whether a refusal is a web page from a firewall or VPN block rather than the API's answer.
+pub fn is_blocked_by_network(status: u16, body: &str) -> bool {
+    status == 403 && body.trim_start().starts_with('<')
+}
+
 /// Only HTTP 429 and 5xx are retryable. 400/401/403 are never retried.
 pub fn is_retryable_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)

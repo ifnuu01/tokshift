@@ -862,7 +862,12 @@ pub async fn run_entrypoint() -> ExitCode {
         }
     }
 
-    match commands::execute(&cli).await {
+    let outcome = if is_interactive_tui {
+        Box::pin(commands::execute(&cli)).await
+    } else {
+        commands::execute_interruptible(&cli).await
+    };
+    match outcome {
         Ok(code) => code,
         Err(err) => {
             output::write_error(&cli, &err);

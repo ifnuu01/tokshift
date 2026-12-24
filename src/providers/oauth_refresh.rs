@@ -12,7 +12,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::core::{AppError, CredentialEnvelope, ProviderKind, RefreshError};
-use crate::infra::http::{HttpClient, validate_https_or_loopback_url};
+use crate::infra::http::{HttpClient, is_blocked_by_network, validate_https_or_loopback_url};
 use crate::providers::claude::CLAUDE_REFRESH_EXPIRES_AT_KEY;
 
 /// Production Anthropic Claude OAuth token endpoint.
@@ -309,6 +309,14 @@ pub fn classify_oauth_refresh_error(status: u16, body: &str) -> RefreshError {
         "invalid_client",
         "revoked",
     ];
+
+    if is_blocked_by_network(status, body) {
+        return RefreshError::Transient {
+            reason:
+                "the connection was blocked (HTTP 403); check your network or VPN and try again"
+                    .to_owned(),
+        };
+    }
 
     let structured_code = extract_oauth_error_code(body);
     let body_lower = body.to_ascii_lowercase();
@@ -738,6 +746,11 @@ mod tests {
         assert!(matches!(
             classify_oauth_refresh_error(403, "{}"),
             RefreshError::NeedsReauth { .. }
+        ));
+        // A firewall page says nothing about the account, so it must not ask to sign in again.
+        assert!(matches!(
+            classify_oauth_refresh_error(403, "<!DOCTYPE html><title>access_denied</title>"),
+            RefreshError::Transient { .. }
         ));
         assert!(matches!(
             classify_oauth_refresh_error(429, r#"{"error":"rate_limit"}"#),

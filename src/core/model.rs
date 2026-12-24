@@ -356,6 +356,23 @@ pub struct QuotaReport {
     pub fetched_at: DateTime<Utc>,
 }
 
+impl QuotaReport {
+    /// Counts every quota whose reset time has passed as full again.
+    ///
+    /// For choosing an account from cached numbers, which still show the use before the reset.
+    #[must_use]
+    pub fn with_passed_resets(mut self, now: DateTime<Utc>) -> Self {
+        for bucket in self.groups.iter_mut().flat_map(|group| &mut group.buckets) {
+            if bucket.reset_at.is_some_and(|reset| reset <= now) {
+                bucket.remaining_fraction = 1.0;
+                bucket.remaining_pct = 100.0;
+                bucket.reset_at = None;
+            }
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret;

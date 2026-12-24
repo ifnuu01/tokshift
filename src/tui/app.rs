@@ -575,10 +575,7 @@ impl App {
             Action::ConfirmYes => {
                 self.mode = InputMode::Normal;
                 self.mark_all_refreshing(true);
-                self.set_banner(
-                    BannerSeverity::Warning,
-                    "Refreshing all accounts (inspect-swap enabled)...",
-                );
+                self.set_progress("Refreshing all accounts...");
                 Some(BgCommand::RefreshAll { force_swap: true })
             }
             Action::ConfirmNo | Action::Quit => {
